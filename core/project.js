@@ -1,0 +1,707 @@
+/**
+ * flatwrite.md - Minimalist Markdown Editor
+ * 
+ * Copyright (C) 2026 Mahesh Shantaram
+ * Sole Proprietary Owner. All Rights Reserved.
+ * 
+ * This file is part of flatwrite.md.
+ * flatwrite.md is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as published 
+ * by the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ * 
+ * For commercial, closed-source embedding, and SaaS deployment exemptions,
+ * a valid Commercial License Agreement is required. Contact: sales@flatwrite.md
+ */
+
+// core/project.js
+'use strict';
+
+const meter = require('./meter');
+
+const { WEIGHTS, quote: priceQuote, formatMinorAmount } = meter;
+
+/**
+ * The project state machine.
+ *
+ * A project is one document, from the moment an agent opens it (and gets
+ * a deterministic quote) to the moment it takes the PDF (and gets billed)
+ * — or the moment it walks away (and gets billed nothing).
+ *
+ *   OPEN ──────► DELIVERED   the only billable transition
+ *     │
+ *     ├────────► ABANDONED   the agent gave up: nothing is charged
+ *     │
+ *     └────────► EXPIRED     the TTL ran out: treated as abandonment
+ *
+ * Every transition is a pure function: it takes a project and returns a
+ * NEW project. No mutation, no clocks, no I/O, no I/O-dependent values.
+ * Illegal transitions throw. The Durable Object in
+ * workers/flatwrite-billing/src/project-do.js is the storage and the
+ * single writer; this file is the rules, and nothing else.
+ *
+ * The two rules that matter commercially:
+ *
+ *   1. PENDING USAGE IS NOT BILLABLE. Iteration is free until delivery.
+ *      Every pass adds to a PENDING ledger. Nothing is billable until the
+ *      project reaches DELIVERED.
+ *
+ *   2. A VOIDED PROJECT LEAVES NO TRACE. Abandonment and expiry both
+ *      clear the pending ledger and leave the billable ledger empty.
+ *      There is no negative event, no adjustment, no "credit note" —
+ *      a project that was never delivered was never billed.
+ */
+
+/** The four states. */
+const STATES = Object.freeze({
+  OPEN: 'OPEN',
+  DELIVERED: 'DELIVERED',
+  ABANDONED: 'ABANDONED',
+  EXPIRED: 'EXPIRED',
+});
+
+/** The two kinds of iteration pass. */
+const PASS_KINDS = Object.freeze({
+  STYLE: 'style',
+  CONTENT: 'content',
+});
+
+/** Default project TTL: 24 hours (PLAN-agent-pdf.md §5, "Caps"). */
+const DEFAULT_TTL_MS = 24 * 60 * 60 * 1000;
+
+/** Default number of passes allowed under the opening quote (20). */
+const DEFAULT_PASS_ALLOWANCE = 20;
+
+/**
+ * Default iteration allowance, in complexity units, that the opening
+ * quote covers on top of the document's own complexity. The agent
+ * commits to `document + allowance` and pays for what it used, up to
+ * that ceiling. Exceeding it is a RE-QUOTE, never a surprise bill.
+ */
+const DEFAULT_ALLOWANCE_UNITS = 10;
+
+/** Default renderer version, folded into the billable event id. */
+const DEFAULT_RENDERER_VERSION = '1';
+
+/** Default price: minor units (cents) per complexity unit. */
+const DEFAULT_RATE_PER_UNIT = 2;
+
+/** Default currency for the money model. */
+const DEFAULT_CURRENCY = 'USD';
+
+/** Prefix of every billable event id. */
+const EVENT_ID_PREFIX = 'evt_';
+
+/**
+ * A coded error. `code` is stable and machine-readable — the API layer
+ * turns it into a status code and an error body.
+ */
+class ProjectError extends Error {
+  constructor(code, message) {
+    super(message);
+    this.name = 'ProjectError';
+    this.code = code;
+  }
+}
+
+/* ── input guards ─────────────────────────────────────────────────────── */
+
+function requireId(id) {
+  if (typeof id !== 'string' || !id.trim()) {
+    throw new ProjectError('INVALID_INPUT', 'project id is required');
+  }
+  return id.trim();
+}
+
+function requireTimestamp(value, label) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n < 0) {
+    throw new ProjectError('INVALID_INPUT', `${label} must be a non-negative epoch millisecond number`);
+  }
+  return n;
+}
+
+function requirePositive(value, label) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) {
+    throw new ProjectError('INVALID_INPUT', `${label} must be a positive number`);
+  }
+  return n;
+}
+
+/**
+ * Validate and normalise a quote. The quote comes from core/meter.js —
+ * `units` is complexity, `amount` is integer minor units.
+ */
+function normaliseQuote(input, fallbackRate) {
+  if (!input || typeof input !== 'object') {
+    throw new ProjectError('INVALID_INPUT', 'quote is required');
+  }
+  const units = Number(input.units);
+  if (!Number.isFinite(units) || units < 0) {
+    throw new ProjectError('INVALID_INPUT', 'quote.units must be a non-negative number');
+  }
+  const amount = Number(input.amount);
+  if (!Number.isFinite(amount) || amount < 0 || !Number.isInteger(amount)) {
+    throw new ProjectError('INVALID_INPUT', 'quote.amount must be a non-negative integer (minor units)');
+  }
+  const ratePerUnit = Number.isFinite(Number(input.ratePerUnit))
+    ? Number(input.ratePerUnit)
+    : Number(fallbackRate);
+  if (ratePerUnit < 0) {
+    throw new ProjectError('INVALID_INPUT', 'quote.ratePerUnit must be non-negative');
+  }
+  const currency = typeof input.currency === 'string' && input.currency
+    ? input.currency
+    : DEFAULT_CURRENCY;
+
+  return {
+    units: meter.roundUnits(units),
+    amount,
+    ratePerUnit,
+    currency,
+    formatted: typeof input.formatted === 'string' && input.formatted
+      ? input.formatted
+      : formatMinorAmount(amount, currency),
+  };
+}
+
+function assertOpen(project, action) {
+  if (!project || typeof project !== 'object') {
+    throw new ProjectError('INVALID_INPUT', 'project is required');
+  }
+  if (project.state !== STATES.OPEN) {
+    throw new ProjectError(
+      'ILLEGAL_TRANSITION',
+      `cannot ${action} a project in state ${project.state}`,
+    );
+  }
+}
+
+/* ── billable event id ────────────────────────────────────────────────── */
+
+/**
+ * Derive the billable event id from the project id and the renderer
+ * version.
+ *
+ * The id is the idempotency key of the whole billing system: the same
+ * project, rendered by the same renderer version, always produces the
+ * same id, so a redelivery (a retry, a duplicated request, a replayed
+ * Durable Object message) can never produce a second bill. Changing the
+ * renderer version changes the id on purpose — a re-render with a new
+ * renderer is a new billable thing.
+ *
+ * The project id and the renderer version are joined unambiguously
+ * (JSON array) so that no pair of inputs can collide by concatenation.
+ */
+function billableEventId(projectId, rendererVersion) {
+  const id = String(projectId == null ? '' : projectId);
+  const version = String(rendererVersion == null ? DEFAULT_RENDERER_VERSION : rendererVersion);
+  return EVENT_ID_PREFIX + sha256Hex(JSON.stringify([id, version])).slice(0, 32);
+}
+
+/** The billable event of a delivered project, or null. */
+function getBillableEvent(project) {
+  if (!project || !Array.isArray(project.billableLedger)) return null;
+  return project.billableLedger.length > 0 ? project.billableLedger[0] : null;
+}
+
+/* ── the state machine ────────────────────────────────────────────────── */
+
+/**
+ * Open a project and issue its quote.
+ *
+ * The quote is deterministic and comes from the caller (core/meter.js),
+ * so the agent can compute the same number itself before committing.
+ * The project adds an iteration allowance on top of it and records the
+ * resulting ceiling — the maximum the agent can ever be charged for
+ * this project without agreeing to a new quote.
+ *
+ * @param {object} options
+ * @param {string} options.id
+ * @param {string} [options.markdown='']
+ * @param {object} options.quote           - from meter.quote()
+ * @param {number} options.now             - epoch ms
+ * @param {number} [options.ttlMs=86400000]
+ * @param {number} [options.allowanceUnits=10]
+ * @param {number} [options.passAllowance=20]
+ * @param {string} [options.customerId='anonymous']
+ * @param {string} [options.rendererVersion='1']
+ * @param {string} [options.rail='metronome']
+ * @returns {object} the new project
+ */
+function openProject(options) {
+  const opts = options && typeof options === 'object' ? options : {};
+
+  const id = requireId(opts.id);
+  const now = requireTimestamp(opts.now, 'now');
+  const ttlMs = opts.ttlMs == null ? DEFAULT_TTL_MS : requirePositive(opts.ttlMs, 'ttlMs');
+  const markdown = typeof opts.markdown === 'string' ? opts.markdown : '';
+  const quote = normaliseQuote(opts.quote, DEFAULT_RATE_PER_UNIT);
+
+  const allowanceUnits = opts.allowanceUnits == null
+    ? DEFAULT_ALLOWANCE_UNITS
+    : Math.max(0, Number(opts.allowanceUnits) || 0);
+  const passAllowance = opts.passAllowance == null
+    ? DEFAULT_PASS_ALLOWANCE
+    : Math.max(0, Math.floor(Number(opts.passAllowance) || 0));
+
+  const ceilingUnits = meter.roundUnits(quote.units + allowanceUnits);
+  const ceilingQuote = priceQuote(ceilingUnits, quote.ratePerUnit, { currency: quote.currency });
+
+  return {
+    id,
+    state: STATES.OPEN,
+    markdown,
+    customerId: typeof opts.customerId === 'string' && opts.customerId.trim()
+      ? opts.customerId.trim()
+      : 'anonymous',
+    rail: typeof opts.rail === 'string' && opts.rail ? opts.rail : 'metronome',
+    rendererVersion: typeof opts.rendererVersion === 'string' && opts.rendererVersion
+      ? opts.rendererVersion
+      : DEFAULT_RENDERER_VERSION,
+
+    // The quote the agent was shown: the document's own complexity,
+    // priced. `ceiling` is the most it can be charged for this project
+    // (document + iteration allowance).
+    quote,
+    baseUnits: quote.units,
+    ceiling: {
+      units: ceilingUnits,
+      amount: ceilingQuote.amount,
+      currency: ceilingQuote.currency,
+      formatted: ceilingQuote.formatted,
+    },
+    allowanceUnits,
+    passAllowance,
+
+    // The running total. Starts at the quoted complexity; every pass
+    // adds to it. PENDING — not billable until delivery.
+    units: quote.units,
+    counters: { stylePasses: 0, contentPasses: 0 },
+    passes: 0,
+    pendingReQuote: null,
+
+    // The pending ledger: usage that has happened but is not billable.
+    pendingLedger: [{ kind: 'open', units: quote.units, at: now }],
+    // The billable ledger: empty until delivery, empty forever if the
+    // project is abandoned or expires.
+    billableLedger: [],
+
+    openedAt: now,
+    expiresAt: now + ttlMs,
+    deliveredAt: null,
+    renderedAt: null,
+    endedAt: null,
+  };
+}
+
+/**
+ * Record one iteration pass.
+ *
+ * Increments the pass counters and the running total. Nothing is
+ * billed. When the project passes its allowance, the returned
+ * `reQuote` is a NEW CEILING that the agent must accept before the
+ * project can be delivered — it is never a bill.
+ *
+ * @param {object} project
+ * @param {object} options
+ * @param {'style'|'content'} options.kind
+ * @param {number} [options.now] - epoch ms; when given, an expired
+ *                                 project is rejected
+ * @returns {{ project: object, reQuote?: object }}
+ */
+function recordPass(project, options) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const kind = opts.kind;
+
+  if (kind !== PASS_KINDS.STYLE && kind !== PASS_KINDS.CONTENT) {
+    throw new ProjectError('INVALID_INPUT', 'pass kind must be "style" or "content"');
+  }
+  assertOpen(project, 'record a pass on');
+  if (opts.now != null) {
+    const now = requireTimestamp(opts.now, 'now');
+    if (isExpired(project, now)) {
+      throw new ProjectError('PROJECT_EXPIRED', 'project has expired');
+    }
+  }
+
+  const weight = kind === PASS_KINDS.STYLE ? WEIGHTS.STYLE_PASS : WEIGHTS.CONTENT_PASS;
+  const counters = {
+    stylePasses: project.counters.stylePasses + (kind === PASS_KINDS.STYLE ? 1 : 0),
+    contentPasses: project.counters.contentPasses + (kind === PASS_KINDS.CONTENT ? 1 : 0),
+  };
+  const passes = project.passes + 1;
+
+  // A CONTENT pass can change the document itself — more pages, more
+  // table rows, more images. The document's complexity is therefore
+  // RE-PRICED on every content pass, using the complexity the caller
+  // measured from the new markdown. Only a style pass carries nothing but
+  // its own iteration cost, because the text did not change.
+  //
+  // Without this, an agent could add a hundred pages in the first content
+  // pass and pay for the two pages it started with.
+  const documentUnits = (
+    kind === PASS_KINDS.CONTENT
+    && opts.document
+    && Number.isFinite(Number(opts.document.units))
+  )
+    ? meter.roundUnits(Number(opts.document.units))
+    : project.baseUnits;
+
+  const pendingLedger = project.pendingLedger.concat([
+    {
+      kind,
+      units: weight,
+      documentUnits,
+      at: opts.now == null ? null : requireTimestamp(opts.now, 'now'),
+    },
+  ]);
+
+  // The running total is the current document complexity plus every
+  // iteration pass taken so far. It is derived, never accumulated in
+  // place, so a re-priced document cannot leave a stale residue behind.
+  const units = meter.roundUnits(
+    documentUnits
+    + pendingLedger.reduce((acc, entry) => (
+      acc + (entry.kind === PASS_KINDS.STYLE || entry.kind === PASS_KINDS.CONTENT
+        ? entry.units
+        : 0)
+    ), 0),
+  );
+
+  let pendingReQuote = project.pendingReQuote;
+  const overUnits = units > project.ceiling.units;
+  const overPasses = passes > project.passAllowance;
+
+  if (overUnits || overPasses) {
+    // The new ceiling leaves the same allowance headroom above where we
+    // are now, so the agent can keep iterating after it accepts.
+    const newCeilingUnits = meter.roundUnits(units + project.allowanceUnits);
+    const priced = priceQuote(newCeilingUnits, project.quote.ratePerUnit, {
+      currency: project.quote.currency,
+    });
+    pendingReQuote = {
+      units: newCeilingUnits,
+      amount: priced.amount,
+      currency: priced.currency,
+      formatted: priced.formatted,
+      reason: overPasses && !overUnits ? 'PASS_ALLOWANCE' : 'UNIT_ALLOWANCE',
+      triggeredAtPass: passes,
+    };
+  }
+
+  const next = {
+    ...project,
+    units,
+    baseUnits: documentUnits,
+    counters,
+    passes,
+    pendingLedger,
+    pendingReQuote,
+  };
+
+  return { project: next, reQuote: pendingReQuote || undefined };
+}
+
+/**
+ * Accept a pending re-quote, raising the ceiling the agent committed to.
+ * The project stays OPEN; the agent may keep iterating inside the new
+ * ceiling.
+ *
+ * @param {object} project
+ * @param {object} [options]
+ * @param {number} [options.now]
+ * @returns {object} the new project
+ */
+function acceptReQuote(project, options) {
+  const opts = options && typeof options === 'object' ? options : {};
+  assertOpen(project, 'accept a re-quote on');
+  if (!project.pendingReQuote) {
+    throw new ProjectError('NO_RE_QUOTE', 'there is no pending re-quote to accept');
+  }
+  if (opts.now != null) {
+    const now = requireTimestamp(opts.now, 'now');
+    if (isExpired(project, now)) {
+      throw new ProjectError('PROJECT_EXPIRED', 'project has expired');
+    }
+  }
+
+  const reQuote = project.pendingReQuote;
+  return {
+    ...project,
+    ceiling: {
+      units: reQuote.units,
+      amount: reQuote.amount,
+      currency: reQuote.currency,
+      formatted: reQuote.formatted,
+    },
+    // Accepting buys another window of passes from here.
+    passAllowance: project.passes + DEFAULT_PASS_ALLOWANCE,
+    pendingReQuote: null,
+  };
+}
+
+/**
+ * Deliver the project. This is the ONLY billable transition.
+ *
+ * Produces exactly one billable event. The event id is derived from the
+ * project id and the renderer version, so delivering the same project
+ * twice cannot produce two bills — and the state machine refuses the
+ * second delivery anyway.
+ *
+ * Preconditions (all enforced):
+ *   - the project is OPEN;
+ *   - the project has not expired;
+ *   - there is no pending re-quote (the agent must accept the new
+ *     ceiling before the document is released);
+ *   - the amount is at or below the accepted ceiling.
+ *
+ * @param {object} project
+ * @param {object} options
+ * @param {number} options.now - epoch ms (the delivery instant)
+ * @param {number} [options.renderedAt] - epoch ms of the render
+ * @returns {{ project: object, event: object }}
+ */
+function deliverProject(project, options) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const now = requireTimestamp(opts.now, 'now');
+
+  assertOpen(project, 'deliver');
+  if (isExpired(project, now)) {
+    throw new ProjectError('PROJECT_EXPIRED', 'project has expired and cannot be delivered');
+  }
+  if (project.pendingReQuote) {
+    throw new ProjectError('RE_QUOTE_REQUIRED', 'a re-quote is pending and must be accepted first');
+  }
+
+  const units = project.units;
+  const priced = priceQuote(units, project.quote.ratePerUnit, { currency: project.quote.currency });
+
+  if (priced.amount > project.ceiling.amount) {
+    // Invariant: the bill can never exceed what the agent agreed to.
+    throw new ProjectError('CEILING_EXCEEDED', 'billable amount exceeds the accepted ceiling');
+  }
+
+  const event = {
+    eventId: billableEventId(project.id, project.rendererVersion),
+    customerId: project.customerId,
+    units,
+    amount: priced.amount,
+    projectId: project.id,
+    occurredAt: now,
+  };
+
+  const next = {
+    ...project,
+    state: STATES.DELIVERED,
+    deliveredAt: now,
+    renderedAt: opts.renderedAt == null ? null : requireTimestamp(opts.renderedAt, 'renderedAt'),
+    pendingLedger: [],
+    billableLedger: [event],
+  };
+
+  return { project: next, event };
+}
+
+/**
+ * Abandon the project. The agent gave up: the pending ledger is voided
+ * and NO billable event is produced.
+ *
+ * @param {object} project
+ * @param {object} options
+ * @param {number} options.now
+ * @returns {{ project: object, event: null }}
+ */
+function abandonProject(project, options) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const now = requireTimestamp(opts.now, 'now');
+  assertOpen(project, 'abandon');
+
+  const next = {
+    ...project,
+    state: STATES.ABANDONED,
+    endedAt: now,
+    pendingLedger: [],
+    billableLedger: [],
+  };
+
+  return { project: next, event: null };
+}
+
+/**
+ * Expire the project (the TTL ran out). Treated exactly as abandonment:
+ * the pending ledger is voided and NO billable event is produced.
+ *
+ * @param {object} project
+ * @param {object} options
+ * @param {number} options.now
+ * @returns {{ project: object, event: null }}
+ */
+function expireProject(project, options) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const now = requireTimestamp(opts.now, 'now');
+  assertOpen(project, 'expire');
+
+  const next = {
+    ...project,
+    state: STATES.EXPIRED,
+    endedAt: now,
+    pendingLedger: [],
+    billableLedger: [],
+  };
+
+  return { project: next, event: null };
+}
+
+/**
+ * Has this project passed its TTL? True for a project already in the
+ * EXPIRED state, and for an OPEN project whose `expiresAt` has passed.
+ *
+ * @param {object} project
+ * @param {number} now - epoch ms
+ * @returns {boolean}
+ */
+function isExpired(project, now) {
+  if (!project || typeof project !== 'object') return false;
+  if (project.state === STATES.EXPIRED) return true;
+  if (project.state !== STATES.OPEN) return false;
+  if (now == null) return false;
+  return Number(now) >= Number(project.expiresAt);
+}
+
+/**
+ * The pending (not yet billable) usage of a project.
+ *
+ * @param {object} project
+ * @returns {{ units: number, amount: number, formatted: string, passes: number,
+ *             counters: object, billable: boolean }}
+ */
+function pendingUsage(project) {
+  if (!project || typeof project !== 'object') {
+    throw new ProjectError('INVALID_INPUT', 'project is required');
+  }
+  const priced = priceQuote(project.units, project.quote.ratePerUnit, {
+    currency: project.quote.currency,
+  });
+  return {
+    units: project.units,
+    amount: priced.amount,
+    formatted: priced.formatted,
+    passes: project.passes,
+    counters: { ...project.counters },
+    billable: project.state === STATES.DELIVERED,
+  };
+}
+
+/* ── SHA-256 (self-contained, so this file stays dependency-free) ─────── */
+
+const SHA256_K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+
+function rotr(value, bits) {
+  return ((value >>> bits) | (value << (32 - bits))) >>> 0;
+}
+
+/**
+ * SHA-256 of a UTF-8 string, as lowercase hex.
+ *
+ * Implemented here rather than imported from node:crypto so that this
+ * file has NO dependencies at all — it runs unchanged in Node, in Bun and
+ * in a Cloudflare Worker, with no compatibility flags. The billable event
+ * id is the one thing in the billing path that must be byte-identical
+ * everywhere, so it is not allowed to depend on the platform.
+ */
+function sha256Hex(text) {
+  const bytes = new TextEncoder().encode(String(text));
+  const length = bytes.length;
+  const paddedLength = Math.ceil((length + 9) / 64) * 64;
+
+  const buffer = new Uint8Array(paddedLength);
+  buffer.set(bytes);
+  buffer[length] = 0x80;
+
+  const view = new DataView(buffer.buffer);
+  view.setUint32(paddedLength - 8, Math.floor(length / 0x20000000), false);
+  view.setUint32(paddedLength - 4, (length * 8) >>> 0, false);
+
+  const h = new Uint32Array([
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+  ]);
+  const w = new Uint32Array(64);
+
+  for (let offset = 0; offset < paddedLength; offset += 64) {
+    for (let i = 0; i < 16; i++) {
+      w[i] = view.getUint32(offset + i * 4, false);
+    }
+    for (let i = 16; i < 64; i++) {
+      const s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >>> 3);
+      const s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >>> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+    }
+
+    let a = h[0], b = h[1], c = h[2], d = h[3];
+    let e = h[4], f = h[5], g = h[6], hh = h[7];
+
+    for (let i = 0; i < 64; i++) {
+      const S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+      const ch = (e & f) ^ (~e & g);
+      const temp1 = (hh + S1 + ch + SHA256_K[i] + w[i]) >>> 0;
+      const S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const temp2 = (S0 + maj) >>> 0;
+      hh = g; g = f; f = e;
+      e = (d + temp1) >>> 0;
+      d = c; c = b; b = a;
+      a = (temp1 + temp2) >>> 0;
+    }
+
+    h[0] = (h[0] + a) >>> 0;
+    h[1] = (h[1] + b) >>> 0;
+    h[2] = (h[2] + c) >>> 0;
+    h[3] = (h[3] + d) >>> 0;
+    h[4] = (h[4] + e) >>> 0;
+    h[5] = (h[5] + f) >>> 0;
+    h[6] = (h[6] + g) >>> 0;
+    h[7] = (h[7] + hh) >>> 0;
+  }
+
+  let out = '';
+  for (let i = 0; i < 8; i++) {
+    out += h[i].toString(16).padStart(8, '0');
+  }
+  return out;
+}
+
+module.exports = {
+  STATES,
+  PASS_KINDS,
+  DEFAULT_TTL_MS,
+  DEFAULT_PASS_ALLOWANCE,
+  DEFAULT_ALLOWANCE_UNITS,
+  DEFAULT_RENDERER_VERSION,
+  DEFAULT_RATE_PER_UNIT,
+  DEFAULT_CURRENCY,
+  EVENT_ID_PREFIX,
+  ProjectError,
+  openProject,
+  recordPass,
+  acceptReQuote,
+  deliverProject,
+  abandonProject,
+  expireProject,
+  isExpired,
+  pendingUsage,
+  billableEventId,
+  getBillableEvent,
+  sha256Hex,
+};

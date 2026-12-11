@@ -1,0 +1,86 @@
+name = "flatwrite-billing"
+main = "src/index.js"
+compatibility_date = "2026-06-24"
+
+# ---------------------------------------------------------------------------
+# Durable Object namespace — one object per project.
+#
+# The object id is the project id (`idFromName(projectId)`), so there is
+# exactly ONE WRITER for a project's ledger. That is the whole reason
+# this is a Durable Object and not KV: the ledger is read-modify-write,
+# and KV's eventual consistency makes a lost update possible.
+# ---------------------------------------------------------------------------
+[[durable_objects.bindings]]
+name = "PROJECT_DO"
+class_name = "ProjectDO"
+
+# SQLite-backed Durable Object storage (the modern default).
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["ProjectDO"]
+
+# ---------------------------------------------------------------------------
+# R2 — the delivered PDF bytes. Short retention: the object is deleted
+# when the project is abandoned, when it expires, or when its retention
+# window closes. The DO alarm drives the expiry path.
+# ---------------------------------------------------------------------------
+[[r2_buckets]]
+binding = "PDF_BUCKET"
+bucket_name = "flatwrite-pdfs"
+
+[vars]
+# DRY_RUN=true keeps the worker from making ANY network call: quotes,
+# re-quotes, 402 challenges, usage events and PaymentIntents are all
+# produced, but nothing leaves the machine.
+#
+# It FAILS SAFE: with DRY_RUN unset the worker is still a dry run, so a
+# misconfigured deploy cannot move money. Set it to "false" only when the
+# credentials below are in place.
+DRY_RUN = "true"
+
+# The price. MINOR UNITS (cents) per complexity unit. The same rate on
+# both rails — a Metronome account and an anonymous x402 agent pay the
+# same for the same document.
+RATE_PER_UNIT_MINOR = "2"
+CURRENCY = "USD"
+
+# Metronome (account holders).
+METRONOME_BASE_URL = "https://api.metronome.com"
+METRONOME_EVENT_TYPE = "flatwrite_pdf_delivery"
+# The billable metric that SUMS complexity units. Set it after creating
+# the metric in your Metronome workspace (see README).
+METRONOME_BILLABLE_METRIC_ID = ""
+# JSON map: {"acct_42": {"metronomeCustomerId": "...", "contractId": "..."}}
+METRONOME_CUSTOMERS = "{}"
+
+# Stripe x402 (anonymous agents). The deposit address is the `payTo`
+# the agent pays on Base; the facilitator settles on-chain.
+X402_NETWORK = "eip155:8453"
+X402_FACILITATOR_URL = "https://x402.org/facilitator"
+X402_RESOURCE_BASE_URL = "https://billing.flatwrite.md"
+X402_DEPOSIT_ADDRESS = ""
+
+# Workers Logs (free tier).
+[observability]
+enabled = true
+
+[dev]
+port = 8788
+ip = "127.0.0.1"
+local = true
+
+# ---------------------------------------------------------------------------
+# Secrets (set via `wrangler secret put` — NEVER commit these):
+#
+#   API_KEY                   — server-to-server key callers send in X-Api-Key.
+#   METRONOME_API_TOKEN       — Metronome bearer token.
+#   STRIPE_SECRET_KEY         — Stripe secret key (machine payments).
+#   CDP_API_KEY_ID            — Coinbase Developer Platform facilitator key id.
+#   CDP_API_KEY_SECRET        — Coinbase Developer Platform facilitator secret.
+#
+# NOTE: deploy from this directory with `--config wrangler.toml`. The
+# repo root has a `wrangler.jsonc` for a different Worker (the static
+# site) that declares `assets.directory = "public"`; wrangler merges a
+# parent config when it walks up, and that would try to upload the
+# whole public/ tree with this Worker. See README → Deploy.
+# ---------------------------------------------------------------------------

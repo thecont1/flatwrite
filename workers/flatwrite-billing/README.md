@@ -1,0 +1,459 @@
+# flatwrite-billing Worker
+
+The metered, server-side PDF service for agents: a Durable Object per
+project, one billable event per delivered project, and two payment rails
+(Metronome for accounts, Stripe x402 for anonymous agents) landing in one
+ledger at the same unit price.
+
+This is the Phase 4 skeleton of `PLAN-agent-pdf.md`. The pricing rules
+live in `core/meter.js` and `core/project.js` — pure functions, shared
+with the client, so an agent can compute the price of its own document
+before it opens anything. This Worker is the storage, the single writer,
+and the two rails.
+
+---
+
+## The model, in one page
+
+**Meter the complexity of the task, never the wall clock.**
+
+```
+complexity_units = pages
+  + 0.5  × table_rows
+  + 0.25 × math_expressions
+  + 1    × images
+  + 0.5  × code_blocks
+  + 0.25 × style_passes
+  + 1    × content_passes
+
+price = complexity_units × rate_per_unit      (rate in MINOR UNITS)
+```
+
+The weights were calibrated offline against measured browser time over a
+fixture corpus. Browser seconds are the calibration *input* and nothing
+more: they must never enter a bill, because our cold starts and queue
+wait would end up on the customer's invoice, and the same document would
+cost different amounts on different days.
+
+**One quote, at open, deterministic.** The agent hands over markdown, we
+count what is in it, and the price follows. Same markdown, same price,
+every time, on any machine.
+
+**Iteration is free until delivery.** Passes add to a *pending* ledger.
+Nothing is billable until the PDF is delivered. The opening quote covers
+an iteration allowance; exceeding it is a **re-quote** the agent must
+accept — never a surprise bill. The bill can never exceed the ceiling
+the agent agreed to.
+
+**The billable event is the PDF leaving the building.** Exactly one per
+delivered project. The event id is derived from the project id and the
+renderer version, so a replayed delivery cannot produce a second bill.
+
+**Abandonment charges nothing.** Explicit abandon, or TTL expiry, voids
+the pending ledger. A voided project leaves *no trace* in the billable
+ledger — not a negative event, not an adjustment, nothing.
+
+### The state machine
+
+```
+OPEN ──────────► DELIVERED    the only billable transition
+  │
+  ├────────────► ABANDONED    the agent gave up — nothing charged
+  │
+  └────────────► EXPIRED      the TTL ran out — treated as abandonment
+```
+
+Illegal transitions throw. The Durable Object is the storage and the
+single writer; `core/project.js` is the rules and nothing else.
+
+### Money model
+
+- All amounts are **integer minor units** (cents for USD). No floats in
+  the money path.
+- `RATE_PER_UNIT_MINOR` is minor units per complexity unit. The same
+  rate on both rails.
+- A non-zero bill has a one-cent floor (`MIN_BILLABLE_MINOR_UNITS`),
+  which is the same floor x402 imposes at 0.01 USDC.
+
+---
+
+## The flow
+
+```
+POST /projects                →  quote + ceiling              (free)
+  POST /projects/:id/passes   →  running total + re-quote?    (free)
+  POST /projects/:id/accept   →  new ceiling                  (free)
+  POST /projects/:id/deliver  →  the ONE billable event       (billed)
+  POST /projects/:id/abandon  →  nothing                      (free)
+```
+
+1. **Open.** The Worker counts the document's complexity, prices it, and
+   opens a project in the Durable Object named after the project id. It
+   sets the TTL alarm. The agent gets the quote (the document's own
+   price) and the ceiling (the most it can be charged, including the
+   iteration allowance).
+2. **Iterate.** Each pass adds its weighted units to the running total
+   and to the pending ledger. When the project passes its allowance, the
+   response carries a `reQuote` — a new ceiling. The agent must POST
+   `/accept` before the project can be delivered.
+3. **Deliver.** The only billable transition. On the x402 rail the
+   delivery first returns a **402** carrying the price and the Stripe
+   deposit address; the agent pays USDC on Base and retries with the
+   payment proof; the facilitator settles on-chain and we record the
+   transaction as a Stripe PaymentIntent. Then the bytes go to R2, the
+   billable event is created, and exactly one usage event is ingested.
+4. **Abandon.** The pending ledger is voided and the R2 object is
+   deleted. Nothing is billed.
+
+### Endpoints
+
+| Method | Path | Purpose |
+|---|---|---|
+| `GET` | `/health` | boot check (open) |
+| `GET` | `/pricing` | the machine-readable price (open) |
+| `POST` | `/projects` | open a project → quote + ceiling |
+| `GET` | `/projects/:id` | status, pending usage, event, outbox |
+| `POST` | `/projects/:id/passes` | record a pass → running total |
+| `POST` | `/projects/:id/accept` | accept a pending re-quote |
+| `POST` | `/projects/:id/deliver` | deliver → the billable event |
+| `POST` | `/projects/:id/abandon` | abandon → nothing is charged |
+| `POST` | `/projects/:id/quote` | price a document without opening |
+
+Auth is `X-Api-Key` (server-to-server). `/health` and `/pricing` are
+open, because an agent needs the price before it has a credential.
+
+### The billable event
+
+```json
+{
+  "eventId": "evt_2f1c…",     // sha256(projectId + rendererVersion), stable
+  "customerId": "acct_42",
+  "units": 6.25,
+  "amount": 13,                // integer minor units
+  "projectId": "proj_1",
+  "occurredAt": 1700000000000
+}
+```
+
+`eventId` is the idempotency key on both rails: it is Metronome's
+`transaction_id` and the anchor for the x402 PaymentIntent.
+
+---
+
+## DRY_RUN vs live
+
+**DRY_RUN is the default, and it fails safe.** With `DRY_RUN` unset, the
+Worker is still a dry run. A billing endpoint that is misconfigured
+should not move money.
+
+| | DRY_RUN | live |
+|---|---|---|
+| Quotes, ceilings, re-quotes | yes | yes |
+| The whole project lifecycle | yes | yes |
+| 402 challenge with the price | yes (address `null`) | yes (real deposit address) |
+| Facilitator verify/settle | **no network call** | CDP facilitator |
+| Stripe PaymentIntent | **no network call** (the request is built and returned) | `POST /v1/payment_intents` |
+| Metronome usage event | **no network call** (the payload is built and returned) | `POST /v1/ingest` |
+| R2 bytes | stored in the real bucket | stored in the real bucket |
+
+In a dry run the artefacts that would have been sent are returned in the
+response (`outbox[].request`), so the shape of the calls is testable
+without credentials. No network call is made at all.
+
+Turn it on only when the credentials below are in place:
+
+```bash
+wrangler deploy --config wrangler.toml --var DRY_RUN:false
+```
+
+---
+
+## Environment
+
+### Vars (in `wrangler.toml`)
+
+| Var | Default | Meaning |
+|---|---|---|
+| `DRY_RUN` | `"true"` | `"false"` to go live. Unset ⇒ dry run. |
+| `RATE_PER_UNIT_MINOR` | `"2"` | minor units (cents) per complexity unit |
+| `CURRENCY` | `"USD"` | currency of the minor units |
+| `METRONOME_BASE_URL` | `https://api.metronome.com` | Metronome API host |
+| `METRONOME_EVENT_TYPE` | `flatwrite_pdf_delivery` | the event type the billable metric filters on |
+| `METRONOME_BILLABLE_METRIC_ID` | `""` | the billable metric that sums complexity units |
+| `METRONOME_CUSTOMERS` | `"{}"` | JSON map of our customer id → Metronome customer/contract |
+| `X402_NETWORK` | `eip155:8453` | CAIP-2 network (USDC on Base) |
+| `X402_FACILITATOR_URL` | `https://x402.org/facilitator` | facilitator endpoint |
+| `X402_RESOURCE_BASE_URL` | `https://billing.flatwrite.md` | base URL in the challenge's `resource` |
+| `X402_DEPOSIT_ADDRESS` | `""` | the Stripe deposit address (`payTo`) |
+
+### Secrets (`wrangler secret put` — never commit)
+
+| Secret | Used for |
+|---|---|
+| `API_KEY` | server-to-server key callers send in `X-Api-Key` |
+| `METRONOME_API_TOKEN` | Metronome bearer token |
+| `STRIPE_SECRET_KEY` | Stripe secret key (machine payments) |
+| `CDP_API_KEY_ID` | Coinbase Developer Platform facilitator key id |
+| `CDP_API_KEY_SECRET` | Coinbase Developer Platform facilitator secret |
+
+---
+
+## Metronome setup (account holders)
+
+Metronome separates **metering** (usage events) from **rating** (the
+contract and its rate card). We send exactly one usage event per
+delivered project and let Metronome aggregate.
+
+These objects must exist in your workspace before you set
+`DRY_RUN=false`.
+
+**1. Billable metric — sums complexity units.**
+
+```bash
+curl -X POST https://api.metronome.com/v1/billable-metrics/create \
+  -H "Authorization: Bearer $METRONOME_API_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "FlatWrite complexity units",
+    "aggregation_type": "SUM",
+    "aggregation_key": "units",
+    "event_type_filter": { "in_values": ["flatwrite_pdf_delivery"] }
+  }'
+```
+
+Put the returned id in `METRONOME_BILLABLE_METRIC_ID`. The metric sums
+the `units` property, which is the same complexity unit the quote was
+made in — one unit price on both rails.
+
+**2. Product — a presentation of that metric.**
+
+```bash
+curl -X POST https://api.metronome.com/v1/contract-pricing/products/create \
+  -H "Authorization: Bearer $METRONOME_API_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "FlatWrite PDF delivery",
+    "type": "usage",
+    "billable_metric_id": "<BILLABLE_METRIC_ID>",
+    "presentation_group_key": ["project_id"]
+  }'
+```
+
+**3. Rate card — the price per complexity unit.** A rate card carries
+the product with a per-unit price of `RATE_PER_UNIT_MINOR` minor units
+(2 cents by default) and the currency. The rate card is what makes the
+two rails agree: the x402 challenge charges the same number.
+
+**4. Prepaid commit and auto-recharge threshold.** A prepaid commit is
+attached to the **contract** (a committed spend that draws down first);
+the auto-recharge threshold is the point at which the customer's credits
+are topped up automatically. Both live on the contract and the customer's
+credit settings in the Metronome workspace, and their exact fields
+differ between workspace API versions — set them in the dashboard, and
+confirm them against your workspace's API reference before you rely on
+them programmatically.
+
+**5. Contract per customer.**
+
+```bash
+curl -X POST https://api.metronome.com/v1/contracts/create \
+  -H "Authorization: Bearer $METRONOME_API_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "customer_id": "<METRONOME_CUSTOMER_ID>",
+    "rate_card_id": "<RATE_CARD_ID>",
+    "starting_at": "2026-12-11T00:00:00.000Z"
+  }'
+```
+
+**6. Customer mapping.** Usage events are matched to a customer by
+Metronome customer UUID **or by ingest alias**. Set
+`METRONOME_CUSTOMERS` to map our ids to theirs:
+
+```toml
+METRONOME_CUSTOMERS = '{"acct_42": {"metronomeCustomerId": "uuid-or-alias", "contractId": "uuid"}}'
+```
+
+Without a mapping, our customer id is sent as the ingest alias — which
+works if you set the alias on the Metronome customer.
+
+### The usage event we send
+
+```json
+[
+  {
+    "transaction_id": "evt_2f1c…",
+    "timestamp": "2026-03-09T12:00:00.000Z",
+    "customer_id": "acct_42",
+    "event_type": "flatwrite_pdf_delivery",
+    "properties": {
+      "units": "6.25",
+      "amount_minor": "13",
+      "currency": "USD",
+      "project_id": "proj_1",
+      "renderer_version": "1",
+      "rail": "metronome",
+      "contract_id": "…"
+    }
+  }
+]
+```
+
+`transaction_id` is the billable event id, which makes ingest idempotent:
+a retried delivery cannot double-bill.
+
+---
+
+## Stripe x402 setup (anonymous agents)
+
+**1. Request access and configure machine payments.** In the Stripe
+Dashboard, request **Stablecoins and Crypto**, and create a **separate
+payment method configuration dedicated to machine payments** (do not reuse
+your card configuration).
+
+**2. Create the deposit address.** This is the `payTo` — the address on
+Base that the agent pays. Create a Stripe crypto deposit address in live
+mode and keep it out of the request path. Store it in
+`X402_DEPOSIT_ADDRESS`.
+
+- Network: Base, `eip155:8453`
+- USDC on Base: `0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913`
+
+**3. Choose a facilitator.** Mainnet settlement goes through the
+Coinbase Developer Platform (CDP) facilitator — `CDP_API_KEY_ID` and
+`CDP_API_KEY_SECRET`. The Worker posts the signed payment to
+`{X402_FACILITATOR_URL}/settle`.
+
+**4. The PaymentIntent is recorded in `transaction_verification` mode.**
+After the facilitator settles on-chain, the transaction hash is recorded
+as a Stripe PaymentIntent:
+
+```bash
+curl -X POST https://api.stripe.com/v1/payment_intents \
+  -H "Authorization: Bearer $STRIPE_SECRET_KEY" \
+  -H "Stripe-Version: 2026-05-27.preview" \
+  -H "Idempotency-Key: <transaction_hash>" \
+  -d amount=13 \
+  -d currency=usd \
+  -d confirm=true \
+  -d "payment_method_data[type]=crypto" \
+  -d "allowed_payment_method_types[]=crypto" \
+  -d "payment_method_options[crypto][mode]=transaction_verification" \
+  -d "payment_method_options[crypto][transaction_verification_options][network]=base" \
+  -d "payment_method_options[crypto][transaction_verification_options][transaction_hash]=<transaction_hash>"
+```
+
+The transaction hash is the idempotency key, so a retried settle cannot
+record the payment twice. The Worker sends exactly this request (the
+`Stripe-Version` is pinned to `2026-05-27.preview`).
+
+**5. Floors.** x402's floor is 0.01 USDC per payment, which is why
+`MIN_BILLABLE_MINOR_UNITS` is one cent. Card payments are not useful at
+this size — a card's floor is $0.50 — so the card rail belongs on credit
+top-ups, not on per-document pricing.
+
+### The 402 challenge
+
+The delivery call answers `402` with the price and the payment
+requirements, in the `PAYMENT-REQUIRED` header (base64 JSON) and in the
+body:
+
+```json
+{
+  "x402Version": 1,
+  "error": "payment required",
+  "accepts": [{
+    "scheme": "exact",
+    "network": "eip155:8453",
+    "maxAmountRequired": "130000",
+    "resource": "https://billing.flatwrite.md/projects/proj_1/document.pdf",
+    "description": "FlatWrite PDF delivery",
+    "mimeType": "application/pdf",
+    "payTo": "0x…",
+    "maxTimeoutSeconds": 60,
+    "extra": { "name": "USDC", "version": "2", "eventId": "evt_…", "amountMinor": 13, "currency": "USD", "units": 6.25 }
+  }]
+}
+```
+
+`maxAmountRequired` is atomic USDC (6 decimals): 13 cents = 130000.
+The agent pays, then retries the delivery with the proof in the
+`PAYMENT-SIGNATURE` header. Until the payment settles, nothing is
+delivered and nothing is billed.
+
+### No SDKs, on purpose
+
+This Worker ships with **no runtime dependencies**. The facilitator call
+and the PaymentIntent call are plain HTTP. The intended production path
+is the official SDKs — `@x402/core`, `@x402/evm`, `@coinbase/x402` and
+`stripe@private-preview` — which give you the exact-scheme signing and
+the typed PaymentIntent surface. Swap the two adapter methods for the
+SDK equivalents when you add them; the surrounding flow does not change.
+
+---
+
+## Deploy
+
+```bash
+cd workers/flatwrite-billing
+
+# secrets (once)
+wrangler secret put API_KEY --config wrangler.toml
+wrangler secret put METRONOME_API_TOKEN --config wrangler.toml
+wrangler secret put STRIPE_SECRET_KEY --config wrangler.toml
+wrangler secret put CDP_API_KEY_ID --config wrangler.toml
+wrangler secret put CDP_API_KEY_SECRET --config wrangler.toml
+
+# create the bucket (once)
+wrangler r2 bucket create flatwrite-pdfs
+
+# deploy
+wrangler deploy --config wrangler.toml
+```
+
+**Deploy from this directory, with `--config wrangler.toml`.** The repo
+root has a `wrangler.jsonc` for a different Worker (the static site) that
+declares `assets.directory = "public"`. When wrangler walks up and finds
+a parent config it merges it, and that would try to upload the whole
+`public/` tree with this Worker. The local `--config` keeps the deploy
+isolated. (The extract Worker solves the same problem with a `deploy.sh`
+that stashes `public/_redirects`; this Worker has no static assets, so
+the `--config` flag is enough.)
+
+Local development:
+
+```bash
+wrangler dev --config wrangler.toml
+# DRY_RUN is on by default — no credentials needed, nothing is sent.
+```
+
+---
+
+## Tests
+
+The pure logic is tested in the repo suite:
+
+```bash
+bun test ./test/meter.test.js ./test/project.test.js
+```
+
+`test/project.test.js` also boots the Worker in DRY_RUN with a stand-in
+Durable Object storage and a stand-in R2 bucket, and drives the whole
+lifecycle — open, pass, deliver, abandon, alarm-expiry, and the x402
+402 challenge — with no credentials and no network.
+
+---
+
+## What this is not
+
+- **Not the render pipeline.** Phase 3 owns producing the PDF bytes; this
+  Worker takes them (base64) and puts them in R2.
+- **Not the MCP surface.** Phase 5 projects the tool schemas; this
+  Worker is the HTTP surface underneath them.
+- **Not a reporting store.** The Durable Object is the ledger of record.
+  D1 is only worth adding if reporting queries are wanted later.
+- **Not the concurrency guard.** The caps (5 open projects per caller,
+  30 checks/min for accounts, 6/min for anonymous callers, a global
+  concurrency ceiling returning 429) live in the Worker that fronts this
+  one. The free-iteration exposure is browser concurrency, not ledger
+  correctness, and the ledger cannot close it.

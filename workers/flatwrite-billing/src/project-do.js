@@ -1,0 +1,1024 @@
+/**
+ * flatwrite.md - Minimalist Markdown Editor
+ * 
+ * Copyright (C) 2026 Mahesh Shantaram
+ * Sole Proprietary Owner. All Rights Reserved.
+ * 
+ * This file is part of flatwrite.md.
+ * flatwrite.md is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as published 
+ * by the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ * 
+ * For commercial, closed-source embedding, and SaaS deployment exemptions,
+ * a valid Commercial License Agreement is required. Contact: sales@flatwrite.md
+ */
+
+/**
+ * flatwrite-billing — one Durable Object per project, plus the two
+ * billing rails.
+ *
+ * Why a Durable Object and not KV or D1:
+ *
+ *   - ONE WRITER PER PROJECT. The ledger is read-modify-write: a pass
+ *     adds to the running total, a delivery converts the pending ledger
+ *     into exactly one billable event. With KV that read-modify-write is
+ *     a race. With a Durable Object the object IS the project, so the
+ *     concurrency is impossible rather than merely unlikely.
+ *   - The DO ALARM is the TTL. Cloudflare guarantees a single alarm
+ *     fires once; expiry is a state transition, not a cron sweep.
+ *   - R2 holds the delivered bytes. The object is deleted when the
+ *     project is abandoned, expired, or its retention window closes.
+ *
+ * The rules of the ledger live in core/project.js as pure functions.
+ * This file is the storage, the single writer, and the two rails. It
+ * does not decide what a project costs — core/meter.js does, and the
+ * agent can run the same calculation itself.
+ *
+ * DRY RUN: with DRY_RUN=true (or with no credentials configured) the
+ * worker boots, serves the whole lifecycle and produces every artefact
+ * — quotes, re-quotes, 402 challenges, usage events, PaymentIntents —
+ * without making a single network call. The live paths are the same
+ * code with the network calls uncommented.
+ */
+
+import projectCore from '../../../core/project.js';
+import meter from '../../../core/meter.js';
+
+const {
+  openProject,
+  recordPass,
+  acceptReQuote,
+  deliverProject,
+  abandonProject,
+  expireProject,
+  isExpired,
+  pendingUsage,
+  getBillableEvent,
+  ProjectError,
+  STATES,
+} = projectCore;
+
+const {
+  computeComplexity,
+  countDocumentComplexity,
+  estimatePages,
+  quote: priceQuote,
+  WEIGHTS,
+} = meter;
+
+/** Storage keys. */
+const KEY_PROJECT = 'project';
+const KEY_OUTBOX = 'outbox';
+const KEY_PDF = 'pdf';
+
+/** Default price: minor units (cents) per complexity unit. */
+const DEFAULT_RATE_PER_UNIT = 2;
+
+/** Default Metronome event type. */
+const DEFAULT_EVENT_TYPE = 'flatwrite_pdf_delivery';
+
+/** Metronome's default API host. */
+const DEFAULT_METRONOME_BASE_URL = 'https://api.metronome.com';
+
+/** x402 facilitator (Coinbase CDP on mainnet; this host is unauthenticated). */
+const DEFAULT_FACILITATOR_URL = 'https://x402.org/facilitator';
+
+/** Base mainnet, in CAIP-2 form. */
+const DEFAULT_X402_NETWORK = 'eip155:8453';
+
+/** USDC on Base has 6 decimals; 1 cent = 0.01 USDC = 10000 atomic units. */
+const ATOMIC_USDC_PER_CENT = 10000;
+
+/** Stripe's preview API version — required for crypto PaymentIntents. */
+const STRIPE_API_VERSION = '2026-05-27.preview';
+
+/**
+ * Is this a dry run? A dry run produces every artefact without touching
+ * the network, so the whole lifecycle can be exercised with no
+ * credentials, no Metronome workspace and no Stripe account.
+ *
+ * It FAILS SAFE: unless DRY_RUN is explicitly set to "false", this is a
+ * dry run. A billing worker that is misconfigured should not move money.
+ */
+export function isDryRun(env) {
+  const flag = String((env && env.DRY_RUN) ?? '').trim().toLowerCase();
+  if (flag === '') return true;
+  return flag !== 'false' && flag !== '0' && flag !== 'no';
+}
+
+/* ── rail adapters ────────────────────────────────────────────────────── */
+
+/**
+ * The Metronome adapter — account holders.
+ *
+ * Metronome separates metering (usage events) from rating (the contract
+ * and its rate card). We send exactly ONE usage event per delivered
+ * project; the aggregation is Metronome's job. We never send per-pass
+ * events and try to void them later — the pending ledger here is the
+ * source of truth.
+ *
+ * The event's `transaction_id` is the billable event id, which makes
+ * ingest idempotent: a retried delivery cannot double-bill.
+ */
+export function createMetronomeAdapter(env) {
+  const config = env || {};
+
+  return {
+    name: 'metronome',
+
+    /** Is this rail usable? */
+    available() {
+      return isDryRun(config) || Boolean(config.METRONOME_API_TOKEN);
+    },
+
+    /** The billable metric that sums complexity units. */
+    billableMetricId() {
+      return config.METRONOME_BILLABLE_METRIC_ID || null;
+    },
+
+    /** The event type the billable metric filters on. */
+    eventType() {
+      return config.METRONOME_EVENT_TYPE || DEFAULT_EVENT_TYPE;
+    },
+
+    /**
+     * Resolve our customer id to the ids Metronome needs: the customer
+     * (a Metronome UUID or an ingest alias) and, for reporting, the
+     * contract the usage lands on.
+     *
+     * `METRONOME_CUSTOMERS` is a JSON map, for example:
+     *   {"acct_42": {"metronomeCustomerId":"uuid-or-alias",
+     *                 "contractId":"uuid"}}
+     */
+    resolveCustomer(customerId) {
+      let mapping = {};
+      try {
+        mapping = JSON.parse(config.METRONOME_CUSTOMERS || '{}');
+      } catch {
+        mapping = {};
+      }
+      const entry = mapping && mapping[customerId] ? mapping[customerId] : {};
+      return {
+        metronomeCustomerId: entry.metronomeCustomerId || customerId,
+        contractId: entry.contractId || null,
+      };
+    },
+
+    /** The usage-event payload for a billable event. */
+    buildUsageEvent(event, context) {
+      const resolved = this.resolveCustomer(event.customerId);
+      return {
+        transaction_id: event.eventId,
+        timestamp: new Date(event.occurredAt).toISOString(),
+        customer_id: resolved.metronomeCustomerId,
+        event_type: this.eventType(),
+        properties: {
+          // The billable metric sums this property. It is the SAME
+          // complexity unit the quote was made in — one unit price on
+          // both rails.
+          units: String(event.units),
+          amount_minor: String(event.amount),
+          currency: context && context.currency ? context.currency : 'USD',
+          project_id: event.projectId,
+          renderer_version: (context && context.rendererVersion) || '',
+          rail: 'metronome',
+          contract_id: resolved.contractId || '',
+        },
+      };
+    },
+
+    /**
+     * Ingest one usage event. Idempotent on `transaction_id`.
+     * @returns {Promise<{ok: boolean, dryRun?: boolean, status?: number, request?: object, error?: string}>}
+     */
+    async ingestUsageEvent(event, context) {
+      const usage = [this.buildUsageEvent(event, context || {})];
+      const url = `${config.METRONOME_BASE_URL || DEFAULT_METRONOME_BASE_URL}/v1/ingest`;
+
+      if (isDryRun(config)) {
+        return {
+          ok: true,
+          dryRun: true,
+          request: {
+            url,
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: usage,
+          },
+        };
+      }
+
+      if (!config.METRONOME_API_TOKEN) {
+        return { ok: false, error: 'METRONOME_API_TOKEN is not configured' };
+      }
+
+      try {
+        const response = await fetch(url, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${config.METRONOME_API_TOKEN}`,
+          },
+          body: JSON.stringify(usage),
+        });
+        if (!response.ok) {
+          const detail = await response.text().catch(() => '');
+          return { ok: false, status: response.status, error: detail.slice(0, 500) };
+        }
+        return { ok: true, status: response.status };
+      } catch (err) {
+        return { ok: false, error: String((err && err.message) || err) };
+      }
+    },
+  };
+}
+
+/**
+ * The Stripe x402 adapter — anonymous agents.
+ *
+ * The agent asks for the PDF, gets a 402 with the price and a Stripe
+ * deposit address, pays USDC on Base, and retries with the payment
+ * proof. The facilitator settles on-chain; we then record the
+ * transaction as a Stripe PaymentIntent in `transaction_verification`
+ * mode, idempotent on the transaction hash.
+ *
+ * No x402 SDK is vendored here on purpose — this Worker ships with no
+ * runtime dependencies. The wire format is plain JSON over HTTP; see
+ * the README for the SDK path that replaces these two calls in
+ * production.
+ */
+export function createX402Adapter(env) {
+  const config = env || {};
+
+  return {
+    name: 'x402',
+
+    available() {
+      return isDryRun(config) || Boolean(config.X402_DEPOSIT_ADDRESS);
+    },
+
+    /** CAIP-2 network id. */
+    network() {
+      return config.X402_NETWORK || DEFAULT_X402_NETWORK;
+    },
+
+    /**
+     * Build the 402 challenge. The price travels with the challenge, so
+     * the agent always knows what it is paying for before it pays.
+     */
+    buildChallenge(event, context) {
+      const ctx = context || {};
+      const atomic = Math.round(event.amount) * ATOMIC_USDC_PER_CENT;
+      const baseUrl = (config.X402_RESOURCE_BASE_URL || 'https://billing.flatwrite.md')
+        .replace(/\/+$/, '');
+
+      return {
+        x402Version: 1,
+        error: 'payment required',
+        accepts: [{
+          scheme: 'exact',
+          network: this.network(),
+          // Atomic USDC (6 decimals). 1 cent = 0.01 USDC = 10000 atomic.
+          maxAmountRequired: String(atomic),
+          resource: `${baseUrl}/projects/${event.projectId}/document.pdf`,
+          description: 'FlatWrite PDF delivery',
+          mimeType: 'application/pdf',
+          payTo: config.X402_DEPOSIT_ADDRESS || null,
+          maxTimeoutSeconds: 60,
+          extra: {
+            name: 'USDC',
+            version: '2',
+            // The billable event id — the same id the ledger uses, so a
+            // payment can be tied back to exactly one project.
+            eventId: event.eventId,
+            amountMinor: event.amount,
+            currency: ctx.currency || 'USD',
+            units: event.units,
+          },
+        }],
+      };
+    },
+
+    /**
+     * Verify and settle a payment with the facilitator.
+     * @param {object} options
+     * @param {string} options.paymentHeader - the raw x402 payment header
+     * @param {object} options.requirements    - the challenge we issued
+     */
+    async settle(options) {
+      const opts = options || {};
+      const facilitator = config.X402_FACILITATOR_URL || DEFAULT_FACILITATOR_URL;
+
+      if (isDryRun(config)) {
+        return {
+          ok: true,
+          dryRun: true,
+          transaction: `dryrun_${opts.paymentHeader ? 'tx' : 'tx'}`,
+          facilitator: `${facilitator}/settle`,
+        };
+      }
+
+      if (!opts.paymentHeader) {
+        return { ok: false, error: 'missing payment proof' };
+      }
+
+      let payload;
+      try {
+        payload = JSON.parse(atobSafe(opts.paymentHeader));
+      } catch {
+        return { ok: false, error: 'payment proof is not valid base64 JSON' };
+      }
+
+      const body = {
+        x402Version: 1,
+        paymentPayload: payload,
+        paymentRequirements: opts.requirements,
+      };
+
+      try {
+        const response = await fetch(`${facilitator}/settle`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(config.CDP_API_KEY_ID && config.CDP_API_KEY_SECRET
+              ? { 'CDP-API-Key-Id': config.CDP_API_KEY_ID }
+              : {}),
+          },
+          body: JSON.stringify(body),
+        });
+        if (!response.ok) {
+          const detail = await response.text().catch(() => '');
+          return { ok: false, status: response.status, error: detail.slice(0, 500) };
+        }
+        const result = await response.json().catch(() => ({}));
+        if (result && result.success === false) {
+          return { ok: false, error: 'facilitator reported settlement failure', result };
+        }
+        return {
+          ok: true,
+          transaction: (result && (result.transaction || result.txHash)) || null,
+          result,
+        };
+      } catch (err) {
+        return { ok: false, error: String((err && err.message) || err) };
+      }
+    },
+
+    /**
+     * Record a settled on-chain transaction as a Stripe PaymentIntent in
+     * `transaction_verification` mode. The transaction hash is the
+     * idempotency key, so a retried settle cannot double-record.
+     */
+    async recordPaymentIntent(options) {
+      const opts = options || {};
+      const amount = Math.round(opts.amount || 0);
+      const transactionHash = opts.transactionHash || null;
+
+      // Under $0.01 there is nothing to record — Stripe's own sample
+      // skips sub-cent amounts, and x402's floor is 0.01 USDC anyway.
+      if (amount < 1 || !transactionHash) {
+        return { ok: false, error: 'nothing to record (amount < 1 cent or no transaction hash)' };
+      }
+
+      const form = new URLSearchParams();
+      form.set('amount', String(amount));
+      form.set('currency', (opts.currency || 'USD').toLowerCase());
+      form.set('confirm', 'true');
+      form.set('payment_method_data[type]', 'crypto');
+      form.set('allowed_payment_method_types[]', 'crypto');
+      form.set('payment_method_options[crypto][mode]', 'transaction_verification');
+      form.set('payment_method_options[crypto][transaction_verification_options][network]', 'base');
+      form.set('payment_method_options[crypto][transaction_verification_options][transaction_hash]', transactionHash);
+
+      const request = {
+        url: 'https://api.stripe.com/v1/payment_intents',
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          'Stripe-Version': STRIPE_API_VERSION,
+          'Idempotency-Key': transactionHash,
+        },
+        body: form.toString(),
+      };
+
+      if (isDryRun(config)) {
+        return { ok: true, dryRun: true, request };
+      }
+
+      if (!config.STRIPE_SECRET_KEY) {
+        return { ok: false, error: 'STRIPE_SECRET_KEY is not configured' };
+      }
+
+      try {
+        const response = await fetch(request.url, {
+          method: request.method,
+          headers: {
+            ...request.headers,
+            Authorization: `Bearer ${config.STRIPE_SECRET_KEY}`,
+          },
+          body: request.body,
+        });
+        const payload = await response.json().catch(() => ({}));
+        if (!response.ok) {
+          return {
+            ok: false,
+            status: response.status,
+            error: (payload && payload.error && payload.error.message) || 'stripe error',
+          };
+        }
+        return { ok: true, paymentIntentId: payload.id, status: response.status };
+      } catch (err) {
+        return { ok: false, error: String((err && err.message) || err) };
+      }
+    },
+  };
+}
+
+/** base64 that never throws on bad input. */
+function atobSafe(value) {
+  const raw = String(value || '');
+  if (typeof atob === 'function') {
+    try {
+      return atob(raw);
+    } catch {
+      return '';
+    }
+  }
+  // Node/Bun fallback.
+  try {
+    return Buffer.from(raw, 'base64').toString('utf8');
+  } catch {
+    return '';
+  }
+}
+
+/* ── the Durable Object ───────────────────────────────────────────────── */
+
+/**
+ * The complexity of a document, and where its page count came from.
+ *
+ * The page count MUST be the paginated count when the caller has one — a
+ * word-count estimate is a fallback for a preview, and the source is
+ * reported so a quote never quietly guesses. A quote that guesses the
+ * page count cannot price a lengthy document honestly.
+ *
+ * @param {string} markdown
+ * @param {number} [pages] the authoritative, paginated page count
+ */
+function documentComplexityFor(markdown, pages) {
+  const counts = countDocumentComplexity(markdown);
+  const authoritative = Number(pages);
+  const pageCountSource = Number.isFinite(authoritative) && authoritative > 0
+    ? 'paginated'
+    : 'estimated';
+  if (pageCountSource === 'paginated') {
+    counts.pages = Math.floor(authoritative);
+  }
+  return { counts, complexity: computeComplexity(counts), pageCountSource };
+}
+
+/**
+ * One Durable Object per project. The object id is the project id, so
+ * there is exactly one writer for a project's ledger.
+ */
+export class ProjectDO {
+  constructor(state, env) {
+    this.state = state;
+    this.env = env || {};
+  }
+
+  /* ── storage helpers ─────────────────────────────────────────────── */
+
+  async load() {
+    return (await this.state.storage.get(KEY_PROJECT)) || null;
+  }
+
+  async save(project) {
+    await this.state.storage.put(KEY_PROJECT, project);
+  }
+
+  async loadOutbox() {
+    return (await this.state.storage.get(KEY_OUTBOX)) || [];
+  }
+
+  async saveOutbox(outbox) {
+    await this.state.storage.put(KEY_OUTBOX, outbox);
+  }
+
+  /** The R2 key of a project's delivered bytes. */
+  r2Key(projectId) {
+    return `projects/${projectId}/document.pdf`;
+  }
+
+  /* ── HTTP surface (called by the worker, and by tests) ───────────── */
+
+  async fetch(request) {
+    const url = new URL(request.url);
+    const action = url.pathname.replace(/^\/+|\/+$/g, '') || 'status';
+
+    try {
+      switch (action) {
+        case 'open':
+          return await this.handleOpen(request);
+        case 'pass':
+          return await this.handlePass(request);
+        case 'accept':
+          return await this.handleAccept(request);
+        case 'deliver':
+          return await this.handleDeliver(request);
+        case 'abandon':
+          return await this.handleAbandon(request);
+        case 'status':
+          return await this.handleStatus(request);
+        default:
+          return jsonResponse(404, { error: 'unknown action', code: 'NOT_FOUND' });
+      }
+    } catch (err) {
+      if (err instanceof ProjectError) {
+        return jsonResponse(statusForCode(err.code), {
+          error: err.message,
+          code: err.code,
+        });
+      }
+      return jsonResponse(500, {
+        error: String((err && err.message) || err),
+        code: 'INTERNAL_ERROR',
+      });
+    }
+  }
+
+  /* ── actions ─────────────────────────────────────────────────────── */
+
+  async handleOpen(request) {
+    const body = await readJson(request);
+    const projectId = String(body.id || '').trim();
+    if (!projectId) {
+      return jsonResponse(400, { error: 'id is required', code: 'INVALID_INPUT' });
+    }
+
+    const existing = await this.load();
+    if (existing) {
+      if (existing.state === STATES.OPEN) {
+        // Idempotent open: the same project id returns the same quote.
+        return jsonResponse(200, { project: summarise(existing), created: false });
+      }
+      return jsonResponse(409, {
+        error: `project ${projectId} is ${existing.state}`,
+        code: 'ILLEGAL_TRANSITION',
+      });
+    }
+
+    const markdown = typeof body.markdown === 'string' ? body.markdown : '';
+    const ratePerUnit = Number.isFinite(Number(this.env.RATE_PER_UNIT_MINOR))
+      ? Number(this.env.RATE_PER_UNIT_MINOR)
+      : DEFAULT_RATE_PER_UNIT;
+    const currency = this.env.CURRENCY || 'USD';
+
+    const { counts, complexity, pageCountSource } = documentComplexityFor(markdown, body.pages);
+    const priced = priceQuote(complexity.units, ratePerUnit, { currency });
+
+    const now = Number.isFinite(Number(body.now)) ? Number(body.now) : Date.now();
+    const ttlMs = Number.isFinite(Number(body.ttlMs)) ? Number(body.ttlMs) : undefined;
+
+    const project = {
+      ...openProject({
+        id: projectId,
+        markdown,
+        quote: priced,
+        now,
+        ttlMs,
+        customerId: body.customerId,
+        rail: body.rail,
+        rendererVersion: body.rendererVersion,
+        allowanceUnits: body.allowanceUnits,
+        passAllowance: body.passAllowance,
+      }),
+      pageCountSource,
+    };
+
+    await this.save(project);
+    // The alarm IS the TTL. It fires once, and expiry is a transition.
+    await this.state.storage.setAlarm(project.expiresAt);
+
+    return jsonResponse(201, {
+      project: summarise(project),
+      created: true,
+      quote: project.quote,
+      ceiling: project.ceiling,
+      complexity: {
+        units: complexity.units,
+        breakdown: complexity.breakdown,
+        formula: complexity.formula,
+        counts,
+        pageCountSource,
+      },
+    });
+  }
+
+  async handlePass(request) {
+    const body = await readJson(request);
+    const project = await this.load();
+    if (!project) {
+      return jsonResponse(404, { error: 'no such project', code: 'NOT_FOUND' });
+    }
+
+    const now = Number.isFinite(Number(body.now)) ? Number(body.now) : Date.now();
+    const markdown = typeof body.markdown === 'string' ? body.markdown : project.markdown;
+
+    // A CONTENT pass re-prices the document from its new complexity, so a
+    // document that grows during iteration costs what it now is rather
+    // than what it was when the project opened.
+    const { complexity } = documentComplexityFor(markdown, body.pages);
+    const result = recordPass(project, {
+      kind: body.kind,
+      now,
+      document: { units: complexity.units },
+    });
+    const next = { ...result.project, markdown };
+    await this.save(next);
+
+    return jsonResponse(200, {
+      project: summarise(next),
+      pending: pendingUsage(next),
+      reQuote: result.reQuote || null,
+      // A pass is never a bill. This is here so the invariant is visible
+      // in the response, not just in the rules.
+      billed: false,
+    });
+  }
+
+  async handleAccept(request) {
+    const project = await this.load();
+    if (!project) {
+      return jsonResponse(404, { error: 'no such project', code: 'NOT_FOUND' });
+    }
+    const next = acceptReQuote(project, {});
+    await this.save(next);
+    return jsonResponse(200, {
+      project: summarise(next),
+      ceiling: next.ceiling,
+    });
+  }
+
+  async handleDeliver(request) {
+    const body = await readJson(request);
+    const project = await this.load();
+    if (!project) {
+      return jsonResponse(404, { error: 'no such project', code: 'NOT_FOUND' });
+    }
+
+    const now = Number.isFinite(Number(body.now)) ? Number(body.now) : Date.now();
+    if (isExpired(project, now)) {
+      return jsonResponse(410, { error: 'project has expired', code: 'PROJECT_EXPIRED' });
+    }
+    if (project.pendingReQuote) {
+      return jsonResponse(409, {
+        error: 'a re-quote is pending and must be accepted first',
+        code: 'RE_QUOTE_REQUIRED',
+        reQuote: project.pendingReQuote,
+      });
+    }
+
+    const priced = priceQuote(project.units, project.quote.ratePerUnit, {
+      currency: project.quote.currency,
+    });
+
+    // ── the x402 rail: payment first, bytes second ───────────────────
+    const outbox = await this.loadOutbox();
+    if (project.rail === 'x402') {
+      const x402 = createX402Adapter(this.env);
+      const requirements = x402.buildChallenge(
+        {
+          eventId: projectCore.billableEventId(project.id, project.rendererVersion),
+          customerId: project.customerId,
+          units: project.units,
+          amount: priced.amount,
+          projectId: project.id,
+          occurredAt: now,
+        },
+        { currency: project.quote.currency, rendererVersion: project.rendererVersion },
+      );
+
+      if (!body.payment) {
+        // No proof yet: answer 402 with the price. Nothing is delivered,
+        // nothing is billed, the project stays OPEN.
+        return jsonResponse(402, {
+          error: 'payment required',
+          code: 'PAYMENT_REQUIRED',
+          x402: requirements,
+          price: {
+            amount: priced.amount,
+            currency: priced.currency,
+            formatted: priced.formatted,
+            units: project.units,
+          },
+        });
+      }
+
+      const settlement = await x402.settle({
+        paymentHeader: body.payment,
+        requirements,
+      });
+      if (!settlement.ok) {
+        return jsonResponse(402, {
+          error: settlement.error || 'payment could not be settled',
+          code: 'PAYMENT_FAILED',
+          x402: requirements,
+        });
+      }
+
+      const recorded = await x402.recordPaymentIntent({
+        amount: priced.amount,
+        currency: priced.currency,
+        transactionHash: settlement.transaction,
+      });
+      outbox.push({
+        rail: 'x402',
+        kind: 'payment_intent',
+        eventId: projectCore.billableEventId(project.id, project.rendererVersion),
+        amount: priced.amount,
+        currency: priced.currency,
+        transactionHash: settlement.transaction || null,
+        recorded: recorded.ok,
+        detail: recorded.ok ? (recorded.paymentIntentId || null) : (recorded.error || 'not recorded'),
+        at: now,
+      });
+      await this.saveOutbox(outbox);
+    }
+
+    // ── the bytes ────────────────────────────────────────────────────
+    let pdfMeta = null;
+    if (typeof body.bytesBase64 === 'string' && body.bytesBase64.length > 0) {
+      const key = this.r2Key(project.id);
+      const bytes = base64ToBytes(body.bytesBase64);
+      if (this.env.PDF_BUCKET) {
+        await this.env.PDF_BUCKET.put(key, bytes, {
+          httpMetadata: { contentType: 'application/pdf' },
+          customMetadata: {
+            projectId: project.id,
+            eventId: projectCore.billableEventId(project.id, project.rendererVersion),
+            units: String(project.units),
+          },
+        });
+      }
+      pdfMeta = {
+        key,
+        stored: Boolean(this.env.PDF_BUCKET),
+        size: bytes.byteLength,
+        sha256: body.sha256 || null,
+        pageCount: Number.isFinite(Number(body.pageCount)) ? Number(body.pageCount) : null,
+      };
+      await this.state.storage.put(KEY_PDF, pdfMeta);
+    }
+
+    // ── the billable event ───────────────────────────────────────────
+    const result = deliverProject(project, {
+      now,
+      renderedAt: Number.isFinite(Number(body.renderedAt)) ? Number(body.renderedAt) : undefined,
+    });
+    await this.save(result.project);
+
+    // One usage event per delivered project. The pending ledger here is
+    // the source of truth — Metronome is told once, at delivery.
+    const metronome = createMetronomeAdapter(this.env);
+    if (project.rail !== 'x402') {
+      const ingest = await metronome.ingestUsageEvent(result.event, {
+        currency: project.quote.currency,
+        rendererVersion: project.rendererVersion,
+      });
+      outbox.push({
+        rail: 'metronome',
+        kind: 'usage_event',
+        eventId: result.event.eventId,
+        amount: result.event.amount,
+        units: result.event.units,
+        recorded: ingest.ok,
+        detail: ingest.dryRun ? 'dry-run' : (ingest.error || 'ingested'),
+        request: ingest.request || null,
+        at: now,
+      });
+      await this.saveOutbox(outbox);
+    }
+
+    await this.flushOutbox();
+
+    return jsonResponse(200, {
+      project: summarise(result.project),
+      event: result.event,
+      receipt: {
+        eventId: result.event.eventId,
+        amount: result.event.amount,
+        currency: project.quote.currency,
+        formatted: priceQuote(result.event.units, project.quote.ratePerUnit, {
+          currency: project.quote.currency,
+        }).formatted,
+      },
+      pdf: pdfMeta,
+      rail: project.rail,
+    });
+  }
+
+  async handleAbandon(request) {
+    const body = await readJson(request).catch(() => ({}));
+    const project = await this.load();
+    if (!project) {
+      return jsonResponse(404, { error: 'no such project', code: 'NOT_FOUND' });
+    }
+    const now = Number.isFinite(Number(body.now)) ? Number(body.now) : Date.now();
+    const result = abandonProject(project, { now });
+    await this.save(result.project);
+    await this.deletePdf();
+    return jsonResponse(200, {
+      project: summarise(result.project),
+      event: null,
+      billed: false,
+    });
+  }
+
+  async handleStatus(request) {
+    const project = await this.load();
+    if (!project) {
+      return jsonResponse(404, { error: 'no such project', code: 'NOT_FOUND' });
+    }
+    const outbox = await this.loadOutbox();
+    /* The document itself is not part of the public shape — but the caller
+     * that owns the project may need it back to render a delivery, and the
+     * same credential guards both. Ask for it explicitly. */
+    const include = request
+      ? new URL(request.url).searchParams.get('include')
+      : null;
+    const payload = {
+      project: summarise(project),
+      pending: pendingUsage(project),
+      event: getBillableEvent(project),
+      outbox,
+    };
+    if (include === 'markdown') payload.markdown = project.markdown;
+    return jsonResponse(200, payload);
+  }
+
+  /* ── the alarm: TTL expiry ───────────────────────────────────────── */
+
+  /**
+   * The alarm fires at the project's TTL. Expiry is treated as
+   * abandonment: the pending ledger is voided, no billable event is
+   * produced, and the delivered bytes are deleted.
+   */
+  async alarm() {
+    const project = await this.load();
+    if (!project) return;
+    if (project.state !== STATES.OPEN) return;
+
+    const now = Date.now();
+    const result = expireProject(project, { now });
+    await this.save(result.project);
+    await this.deletePdf();
+  }
+
+  /** Delete the delivered bytes from R2. */
+  async deletePdf() {
+    const pdf = await this.state.storage.get(KEY_PDF);
+    if (!pdf || !this.env.PDF_BUCKET) return;
+    try {
+      await this.env.PDF_BUCKET.delete(pdf.key);
+    } catch {
+      // A failed delete must not stop the state transition — the
+      // retention sweep will try again.
+    }
+    await this.state.storage.delete(KEY_PDF);
+  }
+
+  /**
+   * Try to deliver anything still sitting in the outbox. The ledger
+   * event is authoritative: if Metronome is down when a project is
+   * delivered, the event stays queued and is retried rather than lost.
+   */
+  async flushOutbox() {
+    const outbox = await this.loadOutbox();
+    if (!outbox.length) return;
+
+    const metronome = createMetronomeAdapter(this.env);
+    let changed = false;
+
+    for (const entry of outbox) {
+      if (entry.recorded) continue;
+      if (entry.rail !== 'metronome') continue;
+
+      const ingest = await metronome.ingestUsageEvent(
+        {
+          eventId: entry.eventId,
+          customerId: 'retry',
+          units: entry.units,
+          amount: entry.amount,
+          projectId: entry.projectId || '',
+          occurredAt: entry.at,
+        },
+        { currency: entry.currency || 'USD' },
+      );
+      if (ingest.ok) {
+        entry.recorded = true;
+        entry.detail = ingest.dryRun ? 'dry-run' : 'ingested';
+        changed = true;
+      } else {
+        entry.attempts = (entry.attempts || 0) + 1;
+        changed = true;
+      }
+    }
+
+    if (changed) await this.saveOutbox(outbox);
+  }
+}
+
+/* ── helpers ──────────────────────────────────────────────────────────── */
+
+function jsonResponse(status, payload) {
+  return new Response(JSON.stringify(payload), {
+    status,
+    headers: { 'Content-Type': 'application/json; charset=utf-8' },
+  });
+}
+
+async function readJson(request) {
+  try {
+    const text = await request.text();
+    if (!text) return {};
+    return JSON.parse(text);
+  } catch {
+    return {};
+  }
+}
+
+function statusForCode(code) {
+  switch (code) {
+    case 'INVALID_INPUT':
+      return 400;
+    case 'ILLEGAL_TRANSITION':
+      return 409;
+    case 'PROJECT_EXPIRED':
+      return 410;
+    case 'RE_QUOTE_REQUIRED':
+      return 409;
+    case 'NO_RE_QUOTE':
+      return 409;
+    case 'CEILING_EXCEEDED':
+      return 500;
+    default:
+      return 400;
+  }
+}
+
+/** The public shape of a project — no markdown, no internals. */
+function summarise(project) {
+  return {
+    id: project.id,
+    state: project.state,
+    customerId: project.customerId,
+    rail: project.rail,
+    rendererVersion: project.rendererVersion,
+    quote: project.quote,
+    ceiling: project.ceiling,
+    pageCountSource: project.pageCountSource || 'estimated',
+    units: project.units,
+    baseUnits: project.baseUnits,
+    counters: project.counters,
+    passes: project.passes,
+    pendingReQuote: project.pendingReQuote,
+    openedAt: project.openedAt,
+    expiresAt: project.expiresAt,
+    deliveredAt: project.deliveredAt,
+    endedAt: project.endedAt,
+  };
+}
+
+function base64ToBytes(b64) {
+  const raw = String(b64 || '');
+  if (typeof atob === 'function') {
+    try {
+      const binary = atob(raw);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+      return bytes;
+    } catch {
+      return new Uint8Array(0);
+    }
+  }
+  try {
+    return new Uint8Array(Buffer.from(raw, 'base64'));
+  } catch {
+    return new Uint8Array(0);
+  }
+}
+
+export {
+  DEFAULT_RATE_PER_UNIT,
+  DEFAULT_EVENT_TYPE,
+  DEFAULT_METRONOME_BASE_URL,
+  DEFAULT_FACILITATOR_URL,
+  DEFAULT_X402_NETWORK,
+  ATOMIC_USDC_PER_CENT,
+  STRIPE_API_VERSION,
+  WEIGHTS,
+  estimatePages,
+  documentComplexityFor,
+};
