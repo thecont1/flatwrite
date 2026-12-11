@@ -35,15 +35,19 @@ more: they must never enter a bill, because our cold starts and queue
 wait would end up on the customer's invoice, and the same document would
 cost different amounts on different days.
 
-**One quote, at open, deterministic.** The agent hands over markdown, we
-count what is in it, and the price follows. Same markdown, same price,
-every time, on any machine.
+**One rate, metered from open, deterministic.** The agent hands over
+markdown, we count what is in it, and the *rate* follows: the same
+document always costs the same per complexity unit, on any machine.
+The total is not quoted — it depends on how much work the user asks
+for once iteration starts, and nobody can know that in advance. Open
+returns the rate, a non-binding estimate for the document alone, and
+the budget.
 
 **Iteration is free until delivery.** Passes add to a *pending* ledger.
-Nothing is billable until the PDF is delivered. The opening quote covers
-an iteration allowance; exceeding it is a **re-quote** the agent must
-accept — never a surprise bill. The bill can never exceed the ceiling
-the agent agreed to.
+Nothing is billable until the PDF is delivered. The budget bounds the
+work: a pass that would take the running total past it is refused, and
+the caller raises the budget or delivers what it has. The bill at
+delivery is the metered total, and it can never exceed the budget.
 
 **The billable event is the PDF leaving the building.** Exactly one per
 delivered project. The event id is derived from the project id and the
@@ -80,22 +84,24 @@ single writer; `core/project.js` is the rules and nothing else.
 ## The flow
 
 ```
-POST /projects                →  quote + ceiling              (free)
-  POST /projects/:id/passes   →  running total + re-quote?    (free)
-  POST /projects/:id/accept   →  new ceiling                  (free)
+POST /projects                →  rate + estimate + budget     (free)
+  POST /projects/:id/passes   →  running total (refused past budget) (free)
+  POST /projects/:id/budget   →  raise the budget             (free)
   POST /projects/:id/deliver  →  the ONE billable event       (billed)
   POST /projects/:id/abandon  →  nothing                      (free)
+POST /checkout/credit-pack    →  Stripe Checkout session      (credits)
 ```
 
-1. **Open.** The Worker counts the document's complexity, prices it, and
-   opens a project in the Durable Object named after the project id. It
-   sets the TTL alarm. The agent gets the quote (the document's own
-   price) and the ceiling (the most it can be charged, including the
-   iteration allowance).
+1. **Open.** The Worker counts the document's complexity, prices the
+   estimate, and opens a project in the Durable Object named after the
+   project id. It sets the TTL alarm. The agent gets the rate, the
+   estimate (the document's own price today, not a promise about the
+   total) and the budget — the work limit for this project.
 2. **Iterate.** Each pass adds its weighted units to the running total
-   and to the pending ledger. When the project passes its allowance, the
-   response carries a `reQuote` — a new ceiling. The agent must POST
-   `/accept` before the project can be delivered.
+   and to the pending ledger. A pass that would take the total past
+   the budget is refused with `BUDGET_EXCEEDED`; the caller raises the
+   budget on the next pass or delivers what it has. There is no
+   mid-ride renegotiation and no re-quote.
 3. **Deliver.** The only billable transition. On the x402 rail the
    delivery first returns a **402** carrying the price and the Stripe
    deposit address; the agent pays USDC on Base and retries with the
@@ -111,16 +117,22 @@ POST /projects                →  quote + ceiling              (free)
 |---|---|---|
 | `GET` | `/health` | boot check (open) |
 | `GET` | `/pricing` | the machine-readable price (open) |
-| `POST` | `/projects` | open a project → quote + ceiling |
+| `GET` | `/checkout/packs` | the credit-pack catalogue (open) |
+| `POST` | `/projects` | open a project → rate + estimate + budget |
 | `GET` | `/projects/:id` | status, pending usage, event, outbox |
 | `POST` | `/projects/:id/passes` | record a pass → running total |
-| `POST` | `/projects/:id/accept` | accept a pending re-quote |
+| `POST` | `/projects/:id/budget` | raise the project's budget |
 | `POST` | `/projects/:id/deliver` | deliver → the billable event |
 | `POST` | `/projects/:id/abandon` | abandon → nothing is charged |
 | `POST` | `/projects/:id/quote` | price a document without opening |
+| `POST` | `/checkout/credit-pack` | Stripe Checkout session for a credit pack |
+| `POST` | `/webhooks/stripe` | `checkout.session.completed` → fund credits (signature-verified) |
+| `GET` | `/customers/:id/credits` | prepaid balance, grants and spends |
 
-Auth is `X-Api-Key` (server-to-server). `/health` and `/pricing` are
-open, because an agent needs the price before it has a credential.
+Auth is `X-Api-Key` (server-to-server). `/health`, `/pricing` and
+`/checkout/packs` are open, because an agent needs the price before it
+has a credential. The webhook carries no API key: its HMAC signature
+is the auth (see Stripe Checkout below).
 
 ### The billable event
 
@@ -148,8 +160,10 @@ should not move money.
 
 | | DRY_RUN | live |
 |---|---|---|
-| Quotes, ceilings, re-quotes | yes | yes |
-| The whole project lifecycle | yes | yes |
+| Rates, estimates, budgets                       | yes | yes |
+| Whole project lifecycle                         | yes | yes |
+| Checkout sessions for credit packs              | yes (request captured) | `POST /v1/checkout/sessions` |
+| Webhook funding of credits                      | signature-checked if a secret is set; no network either way | signature required |
 | 402 challenge with the price | yes (address `null`) | yes (real deposit address) |
 | Facilitator verify/settle | **no network call** | CDP facilitator |
 | Stripe PaymentIntent | **no network call** (the request is built and returned) | `POST /v1/payment_intents` |
@@ -185,6 +199,8 @@ wrangler deploy --config wrangler.toml --var DRY_RUN:false
 | `X402_FACILITATOR_URL` | `https://x402.org/facilitator` | facilitator endpoint |
 | `X402_RESOURCE_BASE_URL` | `https://billing.flatwrite.md` | base URL in the challenge's `resource` |
 | `X402_DEPOSIT_ADDRESS` | `""` | the Stripe deposit address (`payTo`) |
+| `STRIPE_CHECKOUT_SUCCESS_URL` | `""` | buyer redirect after paying; empty builds it from the request with the literal `{CHECKOUT_SESSION_ID}` template |
+| `STRIPE_CHECKOUT_CANCEL_URL` | `""` | buyer redirect after cancelling; empty builds it from the request |
 
 ### Secrets (`wrangler secret put` — never commit)
 
@@ -193,6 +209,7 @@ wrangler deploy --config wrangler.toml --var DRY_RUN:false
 | `API_KEY` | server-to-server key callers send in `X-Api-Key` |
 | `METRONOME_API_TOKEN` | Metronome bearer token |
 | `STRIPE_SECRET_KEY` | Stripe secret key (machine payments) |
+| `STRIPE_WEBHOOK_SECRET` | Checkout webhook signing secret (`whsec_...`) |
 | `CDP_API_KEY_ID` | Coinbase Developer Platform facilitator key id |
 | `CDP_API_KEY_SECRET` | Coinbase Developer Platform facilitator secret |
 
@@ -304,6 +321,60 @@ a retried delivery cannot double-bill.
 
 ---
 
+## Stripe Checkout credit packs (the card rail)
+
+How a customer prepaid balance is born: buy a pack by card at Checkout,
+let the webhook fund it, then every delivery draws it down through
+Metronome. Packs are sold at the same rate the meter charges — at the
+default 2c per complexity unit: **starter $5 = 250 units, growth
+$20 = 1000 units, scale $50 = 2500 units** (`GET /checkout/packs`).
+
+**Setup (sandbox, ~5 minutes, no dashboard objects needed):**
+
+1. Create a Stripe account and switch to test mode; copy the test
+   secret key (`sk_test_...`) into `STRIPE_SECRET_KEY`. There is no
+   Product/Price to create — sessions use inline `price_data`.
+2. Start the webhook forwarder and copy its signing secret:
+   `stripe listen --forward-to localhost:8789/webhooks/stripe`
+   prints a `whsec_...` secret. Put it in `STRIPE_WEBHOOK_SECRET`,
+   then (re)start the billing service with `FLATWRITE_DRY_RUN=false`.
+   Order matters: the secret exists only while `stripe listen` runs.
+3. Create a session and pay it:
+
+```bash
+curl -s -X POST http://127.0.0.1:8789/checkout/credit-pack \
+  -H 'Content-Type: application/json' \
+  -H "X-Api-Key: $FLATWRITE_BILLING_API_KEY" \
+  -d '{"customerId":"acct_demo","packId":"starter"}'
+# -> open session.url in a browser, pay with 4242 4242 4242 4242
+curl -s http://127.0.0.1:8789/customers/acct_demo/credits
+# -> balanceMinor: 500, one grant keyed by the checkout session id
+```
+
+How it stays honest:
+
+- Our `customerId` rides on the session as `client_reference_id` and
+  `metadata[customer_id]`; the webhook credits that account, never
+  anything the buyer typed into the page.
+- The webhook handler verifies `Stripe-Signature` (HMAC-SHA256 over
+  `timestamp.payload`, 5-minute tolerance) before touching the ledger.
+  Bad signature → 400. Live mode with no secret configured → 503:
+  an unverifiable webhook would be a free-credits endpoint.
+- Funding is idempotent on the Checkout session id, because Stripe
+  delivers webhooks at least once. A duplicate delivery returns
+  `duplicate: true` and the balance does not move.
+- Only `checkout.session.completed` with `payment_status=paid`
+  funds anything; everything else is acknowledged and ignored.
+- A delivery spends from the same ledger, idempotent on the billable
+  event id, so the balance a judge reads at
+  `GET /customers/:id/credits` is granted − delivered, always.
+
+In `DRY_RUN` the whole loop still runs — session request captured,
+webhook accepted (signature-checked when a secret is set) — with no
+network call and no money moved. Tests: `test/stripe-checkout.test.js`.
+
+---
+
 ## Stripe x402 setup (anonymous agents)
 
 **1. Request access and configure machine payments.** In the Stripe
@@ -401,6 +472,7 @@ cd workers/flatwrite-billing
 wrangler secret put API_KEY --config wrangler.toml
 wrangler secret put METRONOME_API_TOKEN --config wrangler.toml
 wrangler secret put STRIPE_SECRET_KEY --config wrangler.toml
+wrangler secret put STRIPE_WEBHOOK_SECRET --config wrangler.toml
 wrangler secret put CDP_API_KEY_ID --config wrangler.toml
 wrangler secret put CDP_API_KEY_SECRET --config wrangler.toml
 
