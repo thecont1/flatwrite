@@ -201,6 +201,8 @@ amount = round(units × ratePerUnit)     // minor units
 
 **Both rails land in one Stripe ledger.** x402's 0.01 USDC floor suits per-unit pricing; the card rail (MPP) has a 0.50 floor and is therefore for credit top-ups only, not for individual deliveries.
 
+**The showcase runs on cards.** The x402 rail stays in the code and works, but it is not the demonstration path: the card rail is the one an ordinary account holder uses, it is what the prepaid wallet is topped up with, and it is the only rail that needs no non-card payment method configuration. Everything about the pricing — the wallet, the drawdown, the re-quote, the abandonment — is identical on both rails, so the card rail demonstrates the whole model.
+
 ---
 
 ## 6. Layout report and lint codes
