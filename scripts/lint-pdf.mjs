@@ -158,6 +158,13 @@ function checkEmbeddedFonts(pdfPath) {
 function markdownToPlainText(markdown) {
   let text = String(markdown || '');
   text = text.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '');       // frontmatter
+  /* FlatWrite's own directives never reach the page: the column-width
+     comment is consumed before rendering and the break tags become
+     layout elements. They are not text, so they must not count as
+     missing words — otherwise the gate fails on every document that
+     uses the very conventions the skill recommends. */
+  text = text.replace(/<!--[\s\S]*?-->/g, ' ');                      // fw-cols and friends
+  text = text.replace(/<\/?fw-[a-z-]+\b[^>]*>/g, ' ');              // fw-break, fw-pagebreak, fw-hl
   text = text.replace(/```[^\n]*\n?/g, ' ');                          // fence markers
   text = text.replace(/<\/?[a-zA-Z][^>]*>/g, ' ');                    // raw HTML
   text = text.replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1');               // images → alt text

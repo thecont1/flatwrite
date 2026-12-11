@@ -531,6 +531,8 @@ export class ProjectDO {
           return await this.handleAbandon(request);
         case 'status':
           return await this.handleStatus(request);
+        case 'document':
+          return await this.handleDocument();
         default:
           return jsonResponse(404, { error: 'unknown action', code: 'NOT_FOUND' });
       }
@@ -805,6 +807,12 @@ export class ProjectDO {
         }).formatted,
       },
       pdf: pdfMeta,
+      // The artifact URL, when the deployment publishes one. The MCP
+      // tool hands this to the agent, which is what makes the delivered
+      // PDF openable rather than a hash in a receipt.
+      url: this.env.PUBLIC_BASE_URL
+        ? `${String(this.env.PUBLIC_BASE_URL).replace(/\/+$/, '')}/projects/${project.id}/document.pdf`
+        : null,
       rail: project.rail,
     });
   }
@@ -823,6 +831,27 @@ export class ProjectDO {
       project: summarise(result.project),
       event: null,
       billed: false,
+    });
+  }
+
+  /** The delivered bytes, for the artifact URL. */
+  async handleDocument() {
+    const project = await this.load();
+    const pdf = await this.state.storage.get(KEY_PDF);
+    if (!project || !pdf || !this.env.PDF_BUCKET) {
+      return jsonResponse(404, { error: 'no document', code: 'NOT_FOUND' });
+    }
+    const object = await this.env.PDF_BUCKET.get(pdf.key);
+    if (!object) {
+      return jsonResponse(404, { error: 'the document has been deleted', code: 'NOT_FOUND' });
+    }
+    const bytes = typeof object?.arrayBuffer === 'function' ? await object.arrayBuffer() : object;
+    return new Response(bytes, {
+      headers: {
+        'Content-Type': 'application/pdf',
+        'Content-Disposition': `inline; filename="${project.id}.pdf"`,
+        'Cache-Control': 'private, max-age=300',
+      },
     });
   }
 

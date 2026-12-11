@@ -69,6 +69,9 @@ beforeAll(async () => {
   await new Promise((resolve) => billingServer.listen(0, resolve));
   renderUrl = `http://127.0.0.1:${renderServer.address().port}`;
   billingUrl = `http://127.0.0.1:${billingServer.address().port}`;
+  // Publish the artifact URL the way the demo does, so a delivered
+  // document is openable rather than a hash in a receipt.
+  billingServer.runtimeEnv.PUBLIC_BASE_URL = billingUrl;
 
   const server = fakeServer();
   registerPdfProjectTools(server, { renderUrl, billingUrl });
@@ -176,6 +179,13 @@ describe("the metered PDF tools", () => {
     expect(data.ok).toBe(true);
     expect(data.artifact.pages).toBeGreaterThan(0);
     expect(data.artifact.sha256).toMatch(/^[0-9a-f]{64}$/);
+    // The artifact is openable: the URL serves the delivered bytes.
+    expect(data.artifact.url).toContain("/document.pdf");
+    const fetched = await fetch(data.artifact.url);
+    expect(fetched.status).toBe(200);
+    expect(fetched.headers.get("content-type")).toContain("application/pdf");
+    const bytes = new Uint8Array(await fetched.arrayBuffer());
+    expect(String.fromCharCode(bytes[0], bytes[1], bytes[2], bytes[3])).toBe("%PDF");
     expect(data.receipt.amount).toBeGreaterThan(0);
     expect(data.receipt.eventId).toMatch(/^evt_/);
 

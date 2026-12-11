@@ -215,6 +215,15 @@ export default {
       return jsonResponse(result.status, result.payload);
     }
 
+    // The delivered artifact. This is the URL the MCP tool hands back.
+    const docMatch = /^\/projects\/([^/]+)\/document\.pdf$/.exec(path);
+    if (docMatch && method === 'GET') {
+      const projectId = decodeURIComponent(docMatch[1]);
+      const stub = projectStub(env, projectId);
+      const response = await stub.fetch(new Request('https://do.internal/document', { method: 'GET' }));
+      return response;
+    }
+
     // /projects/:id/...
     const match = /^\/projects\/([^/]+)(?:\/([a-z]+))?$/.exec(path);
     if (match) {

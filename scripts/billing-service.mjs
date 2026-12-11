@@ -76,14 +76,28 @@ export function createBillingService(env = {}) {
     },
   };
 
+  /* Live configuration comes from the environment, so the same adapter
+   * runs the demo against a real Stripe sandbox and the tests against
+   * nothing. DRY_RUN defaults to true: a misconfigured start must not
+   * move money. */
   const runtimeEnv = {
-    DRY_RUN: "true",
+    DRY_RUN: process.env.FLATWRITE_DRY_RUN ?? "true",
+    METRONOME_API_TOKEN: process.env.METRONOME_API_TOKEN,
+    METRONOME_BASE_URL: process.env.METRONOME_BASE_URL,
+    METRONOME_BILLABLE_METRIC_ID: process.env.METRONOME_BILLABLE_METRIC_ID,
+    METRONOME_EVENT_TYPE: process.env.METRONOME_EVENT_TYPE,
+    METRONOME_CUSTOMERS: process.env.METRONOME_CUSTOMERS,
+    STRIPE_SECRET_KEY: process.env.STRIPE_SECRET_KEY,
+    X402_DEPOSIT_ADDRESS: process.env.X402_DEPOSIT_ADDRESS,
+    RATE_PER_UNIT_MINOR: process.env.RATE_PER_UNIT_MINOR,
+    CURRENCY: process.env.CURRENCY,
+    API_KEY: process.env.FLATWRITE_BILLING_API_KEY,
     PDF_BUCKET: bucket,
     PROJECT_DO: binding,
     ...env,
   };
 
-  return createServer(async (req, res) => {
+  const server = createServer(async (req, res) => {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
     const body = chunks.length ? Buffer.concat(chunks) : undefined;
@@ -109,6 +123,8 @@ export function createBillingService(env = {}) {
       res.end(JSON.stringify({ error: String(err && err.message ? err.message : err), code: 'INTERNAL_ERROR' }));
     }
   });
+  server.runtimeEnv = runtimeEnv;
+  return server;
 }
 
 const invokedDirectly = process.argv[1] &&
@@ -119,6 +135,12 @@ if (invokedDirectly) {
   const port = portArg !== -1 ? Number(process.argv[portArg + 1]) : DEFAULT_PORT;
   const server = createBillingService();
   server.listen(port, () => {
-    process.stdout.write(`flatwrite billing service listening on http://127.0.0.1:${port} (DRY_RUN)\n`);
+    // The artifact URL the MCP tool hands back points here unless the
+    // deployment publishes one of its own.
+    server.runtimeEnv.PUBLIC_BASE_URL = process.env.PUBLIC_BASE_URL || `http://127.0.0.1:${port}`;
+    const live = String(server.runtimeEnv.DRY_RUN).toLowerCase() === 'false';
+    process.stdout.write(
+      `flatwrite billing service listening on http://127.0.0.1:${port} (${live ? 'LIVE — Stripe/Metronome' : 'DRY_RUN'})\n`,
+    );
   });
 }
