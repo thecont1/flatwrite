@@ -56,6 +56,7 @@ import {
   ALLOWED_PAGE_SIZES,
   ALLOWED_SURFACE_MODES,
 } from "../../../public/webmcp-shared.js";
+import { registerPdfProjectTools } from "./pdfProject.js";
 
 // Origins allowed to call this Worker over the browser-side path
 // (Streamable HTTP from a browser tab, not a server-to-server MCP
@@ -254,6 +255,10 @@ function createMcpServer() {
     },
   );
 
+  /* The metered PDF tools. Their definitions come from the shared
+     module, so this surface and the stdio server cannot drift. */
+  registerPdfProjectTools(server, () => currentEnv);
+
   return server;
 }
 
@@ -337,6 +342,11 @@ export default {
     // Auth — rejects X-Api-Key from browser callers.
     const cors = corsFor(req);
     const auth = await authenticateRequest(req, env);
+    /* Remember how the caller authenticated: the metered PDF tools must
+     * not be reachable with the short-lived, origin-minted browser
+     * token. A browser session is the free tier, and the free tier is
+     * for humans. */
+    currentEnv = { ...env, authKind: auth.kind };
     if (!auth.ok) {
       return new Response(
         JSON.stringify(auth.body),

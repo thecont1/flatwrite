@@ -1,0 +1,361 @@
+/**
+ * flatwrite.md - Minimalist Markdown Editor
+ *
+ * Copyright (C) 2026 Mahesh Shantaram
+ * Sole Proprietary Owner. All Rights Reserved.
+ *
+ * This file is part of flatwrite.md.
+ * flatwrite.md is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as published
+ * by the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * For commercial, closed-source embedding, and SaaS deployment exemptions,
+ * a valid Commercial License Agreement is required. Contact: sales@flatwrite.md
+ */
+
+/**
+ * The metered PDF tools on the hosted MCP surface.
+ *
+ * The tool definitions come from the shared module, so this file and the
+ * stdio server cannot drift apart: same names, same fields, same
+ * descriptions. Only the transport differs — the Worker calls the render
+ * and billing services over HTTPS instead of over localhost.
+ */
+
+import { z } from "zod";
+import { PDF_PROJECT_TOOLS } from "../../../public/webmcp-shared.js";
+
+const DEFAULT_RENDER_URL = "http://127.0.0.1:8788";
+const DEFAULT_BILLING_URL = "http://127.0.0.1:8789";
+
+/** Build a Zod schema from a shared field spec. */
+function zodField(field) {
+  switch (field.type) {
+    case "string":
+      return z.string();
+    case "number":
+      return z.number();
+    case "boolean":
+      return z.boolean();
+    case "enum":
+      return z.enum(field.enumValues);
+    default:
+      return z.string();
+  }
+}
+
+function zodShape(spec) {
+  const shape = {};
+  for (const field of spec.inputFields) {
+    let type = zodField(field);
+    if (field.required) {
+      type = field.type === "string" ? type.min(1) : type;
+    } else {
+      type = type.optional();
+    }
+    shape[field.name] = type.describe(field.description);
+  }
+  return shape;
+}
+
+function stylePayload(args) {
+  const out = {};
+  if (args.fontFamily) out.font = args.fontFamily;
+  if (args.docEngine) out.engine = args.docEngine === "none" ? "pagedjs" : args.docEngine;
+  if (args.pageSize) out.pageSize = args.pageSize;
+  if (args.orientation) out.orientation = args.orientation;
+  if (args.footer !== undefined) out.footer = args.footer;
+  return out;
+}
+
+async function callService(url, path, body, headers = {}, method = "POST") {
+  let response;
+  try {
+    response = await fetch(url.replace(/\/+$/, "") + path, {
+      method,
+      headers: { "Content-Type": "application/json", ...headers },
+      body: method === "GET" ? undefined : JSON.stringify(body ?? {}),
+    });
+  } catch (err) {
+    // A service that is down is a typed error, not an exception thrown
+    // out of a tool handler.
+    return {
+      status: 503,
+      payload: {
+        error: `the service at ${url} is unreachable: ${String((err && err.message) || err)}`,
+        code: "SERVICE_UNAVAILABLE",
+      },
+    };
+  }
+  const text = await response.text();
+  let payload = null;
+  try {
+    payload = text ? JSON.parse(text) : null;
+  } catch {
+    payload = { error: text };
+  }
+  return { status: response.status, payload };
+}
+
+function errorResult(code, message, extra) {
+  return {
+    isError: true,
+    content: [{ type: "text", text: `${message} [${code}]` }],
+    structuredContent: { ok: false, error: { code, message, ...(extra || {}) } },
+  };
+}
+
+function okResult(payload, summary) {
+  return {
+    content: [{ type: "text", text: summary }],
+    structuredContent: { ok: true, ...payload },
+  };
+}
+
+/**
+ * Register the four metered PDF tools on an MCP server.
+ * @param {object} server  an McpServer instance
+ * @param {function} env   returns the per-request environment
+ */
+export function registerPdfProjectTools(server, env) {
+  const specs = new Map(PDF_PROJECT_TOOLS.map((t) => [t.name, t]));
+
+  const config = () => {
+    const e = env() || {};
+    return {
+      renderUrl: e.RENDER_PDF_URL || DEFAULT_RENDER_URL,
+      billingUrl: e.BILLING_URL || DEFAULT_BILLING_URL,
+      apiKey: e.BILLING_API_KEY || "",
+      customerId: e.CUSTOMER_ID || undefined,
+      rail: e.RAIL || "metronome",
+    };
+  };
+
+  const register = (name, handler) => {
+    const spec = specs.get(name);
+    if (!spec) return;
+    server.registerTool(
+      name,
+      { title: spec.title, description: spec.description, inputSchema: zodShape(spec) },
+      async (args) => {
+        /* The metered PDF service is for agents running unattended. The
+         * 60-second browser token is for the free tier, which is for
+         * humans — it must not become a free agent tier. */
+        const kind = env().authKind;
+        if (kind === "token") {
+          return errorResult(
+            "ACCOUNT_REQUIRED",
+            "the metered PDF tools need an account key, not a browser token — " +
+            "the browser tier stays free for people",
+          );
+        }
+        return handler(args);
+      },
+    );
+  };
+
+  register("open_project", async (args) => {
+    const cfg = config();
+    const markdown = String(args.markdown || "");
+    if (!markdown.trim()) return errorResult("INVALID_INPUT", "markdown is required");
+
+    const layout = await callService(cfg.renderUrl, "/layout", { markdown, ...stylePayload(args) });
+    if (layout.status !== 200) {
+      return errorResult(
+        (layout.payload && layout.payload.code) || "RENDER_FAILED",
+        (layout.payload && layout.payload.error) || "the document could not be laid out",
+      );
+    }
+
+    const projectId = `p_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+    const opened = await callService(
+      cfg.billingUrl,
+      "/projects",
+      {
+        id: projectId,
+        markdown,
+        pages: layout.payload.pageCount,
+        customerId: cfg.customerId,
+        rail: cfg.rail,
+      },
+      cfg.apiKey ? { "X-Api-Key": cfg.apiKey } : {},
+    );
+    if (opened.status >= 400) {
+      const payload = opened.payload || {};
+      return errorResult(payload.code || "PROJECT_OPEN_FAILED", payload.error || "the project could not be opened");
+    }
+
+    const project = opened.payload.project || {};
+    return okResult(
+      {
+        projectId,
+        quote: opened.payload.complexity && opened.payload.complexity.breakdown
+          ? { ...opened.payload.quote, breakdown: opened.payload.complexity.breakdown, formula: opened.payload.complexity.formula }
+          : opened.payload.quote,
+        ceiling: opened.payload.ceiling,
+        allowance: { maxPasses: 20, maxUnits: 10 },
+        expiresAt: project.expiresAt,
+        pageCount: layout.payload.pageCount,
+        pageCountSource: (opened.payload.complexity && opened.payload.complexity.pageCountSource) || "paginated",
+        report: layout.payload.layout,
+        findings: layout.payload.lint ? layout.payload.lint.findings : [],
+        billing: "free",
+      },
+      `Project ${projectId} opened. Iteration is free until you deliver.`,
+    );
+  });
+
+  register("check_pdf_layout", async (args) => {
+    const cfg = config();
+    const projectId = String(args.projectId || "");
+    const project = await callService(cfg.billingUrl, `/projects/${encodeURIComponent(projectId)}?include=markdown`, undefined, {
+      "X-Api-Key": cfg.apiKey,
+    }, "GET");
+    if (project.status === 404) return errorResult("PROJECT_NOT_FOUND", `no project ${projectId}`);
+    const current = (project.payload && project.payload.project) || {};
+    const currentMarkdown = (project.payload && project.payload.markdown) || "";
+
+    const kind = typeof args.markdown === "string" && args.markdown !== "" ? "content" : "style";
+    const markdown = kind === "content" ? args.markdown : undefined;
+
+    const layout = await callService(cfg.renderUrl, "/layout", {
+      markdown: markdown !== undefined ? markdown : currentMarkdown,
+      ...stylePayload(args),
+    });
+    if (layout.status !== 200) {
+      return errorResult(
+        (layout.payload && layout.payload.code) || "RENDER_FAILED",
+        (layout.payload && layout.payload.error) || "the document could not be laid out",
+      );
+    }
+
+    const passed = await callService(
+      cfg.billingUrl,
+      `/projects/${encodeURIComponent(projectId)}/passes`,
+      { kind, markdown, pages: layout.payload.pageCount },
+      cfg.apiKey ? { "X-Api-Key": cfg.apiKey } : {},
+    );
+    if (passed.status >= 400) {
+      const payload = passed.payload || {};
+      return errorResult(payload.code || "PASS_FAILED", payload.error || "the pass could not be recorded");
+    }
+
+    const pending = passed.payload.pending || {};
+    return okResult(
+      {
+        projectId,
+        report: layout.payload.layout,
+        findings: layout.payload.lint ? layout.payload.lint.findings : [],
+        runningTotal: { units: pending.units, amount: pending.amount, currency: pending.currency },
+        passCount: pending.passes,
+        reQuote: passed.payload.reQuote || undefined,
+        billed: false,
+      },
+      "Checked. Nothing billed.",
+    );
+  });
+
+  register("render_pdf", async (args) => {
+    const cfg = config();
+    const projectId = String(args.projectId || "");
+    const project = await callService(cfg.billingUrl, `/projects/${encodeURIComponent(projectId)}?include=markdown`, undefined, {
+      "X-Api-Key": cfg.apiKey,
+    }, "GET");
+    if (project.status === 404) return errorResult("PROJECT_NOT_FOUND", `no project ${projectId}`);
+    const current = (project.payload && project.payload.project) || {};
+    const currentMarkdown = (project.payload && project.payload.markdown) || "";
+
+    const rendered = await callService(cfg.renderUrl, "/render", {
+      markdown: typeof args.markdown === "string" && args.markdown !== "" ? args.markdown : currentMarkdown,
+      ...stylePayload(args),
+    });
+    if (rendered.status !== 200) {
+      return errorResult(
+        (rendered.payload && rendered.payload.code) || "RENDER_FAILED",
+        (rendered.payload && rendered.payload.error) || "the document could not be rendered",
+      );
+    }
+
+    const delivered = await callService(
+      cfg.billingUrl,
+      `/projects/${encodeURIComponent(projectId)}/deliver`,
+      {
+        bytesBase64: rendered.payload.pdfBase64,
+        sha256: rendered.payload.sha256,
+        pageCount: rendered.payload.pageCount,
+        payment: args.payment || undefined,
+        filename: args.filename || undefined,
+      },
+      cfg.apiKey ? { "X-Api-Key": cfg.apiKey } : {},
+    );
+
+    if (delivered.status === 402) {
+      const challenge = delivered.payload.x402 || {};
+      return {
+        isError: true,
+        content: [
+          {
+            type: "text",
+            text: `Payment required: ${JSON.stringify(challenge.accepts || [])} [PAYMENT_REQUIRED]`,
+          },
+        ],
+        structuredContent: {
+          ok: false,
+          error: {
+            code: "PAYMENT_REQUIRED",
+            message: "pay the challenge and call render_pdf again with the proof in `payment`",
+            retryable: true,
+          },
+          price: delivered.payload.price,
+          x402: challenge,
+        },
+      };
+    }
+
+    if (delivered.status >= 400) {
+      const payload = delivered.payload || {};
+      return errorResult(payload.code || "DELIVERY_FAILED", payload.error || "the document could not be delivered");
+    }
+
+    const receipt = delivered.payload.receipt || {};
+    return okResult(
+      {
+        projectId,
+        artifact: {
+          url: delivered.payload.url || null,
+          sha256: rendered.payload.sha256,
+          bytes: rendered.payload.bytes,
+          pages: rendered.payload.pageCount,
+        },
+        report: rendered.payload.layout,
+        findings: rendered.payload.lint ? rendered.payload.lint.findings : [],
+        receipt: {
+          eventId: receipt.eventId,
+          amount: receipt.amount,
+          currency: receipt.currency,
+          formatted: receipt.formatted,
+          rail: delivered.payload.rail,
+        },
+      },
+      `Delivered ${rendered.payload.pageCount} page(s). Charged ${receipt.formatted || receipt.amount}.`,
+    );
+  });
+
+  register("abandon_project", async (args) => {
+    const cfg = config();
+    const projectId = String(args.projectId || "");
+    const abandoned = await callService(
+      cfg.billingUrl,
+      `/projects/${encodeURIComponent(projectId)}/abandon`,
+      {},
+      cfg.apiKey ? { "X-Api-Key": cfg.apiKey } : {},
+    );
+    if (abandoned.status === 404) return errorResult("PROJECT_NOT_FOUND", `no project ${projectId}`);
+    if (abandoned.status >= 400) {
+      const payload = abandoned.payload || {};
+      return errorResult(payload.code || "ABANDON_FAILED", payload.error || "the project could not be abandoned");
+    }
+    return okResult({ projectId, voided: true, charged: false, billed: false }, "Project abandoned. Nothing was charged.");
+  });
+}

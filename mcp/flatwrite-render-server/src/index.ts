@@ -32,6 +32,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { registerRenderMarkdownTool } from './tools/renderMarkdown.js';
 import { registerRenderMarkdownFromUrlTool } from './tools/renderMarkdownFromUrl.js';
 import { registerAssistDocumentTool } from './tools/assistDocument.js';
+import { registerPdfProjectTools, DEFAULT_RENDER_URL, DEFAULT_BILLING_URL } from './tools/pdfProject.js';
 
 const RENDER_URL_DEFAULT = 'https://render.flatwrite.md/render';
 const ASSIST_URL_DEFAULT = 'https://assist.flatwrite.md/assist';
@@ -48,6 +49,18 @@ function main(): void {
   const baseUrl = process.env.FLATWRITE_RENDER_BASE_URL ?? RENDER_URL_DEFAULT;
   const assistUrl = process.env.FLATWRITE_ASSIST_BASE_URL ?? ASSIST_URL_DEFAULT;
 
+  /* The metered PDF service. The render service turns markdown into
+   * pages; the billing service owns the quote, the meter and the rails.
+   * Both are separate so the price can be checked independently of the
+   * bytes. */
+  const pdfConfig = {
+    renderUrl: process.env.FLATWRITE_RENDER_PDF_URL ?? DEFAULT_RENDER_URL,
+    billingUrl: process.env.FLATWRITE_BILLING_URL ?? DEFAULT_BILLING_URL,
+    apiKey: process.env.FLATWRITE_BILLING_API_KEY,
+    customerId: process.env.FLATWRITE_CUSTOMER_ID,
+    rail: (process.env.FLATWRITE_RAIL as 'metronome' | 'x402' | undefined) ?? 'metronome',
+  };
+
   const server = new McpServer(
     {
       name: 'flatwrite-render',
@@ -62,13 +75,18 @@ function main(): void {
         'Use render_markdown for raw markdown and render_markdown_from_url ' +
         'when the markdown is hosted at a URL on an allowlisted host ' +
         '(raw.githubusercontent.com, raw.gitlab.com, bitbucket.org). ' +
-        'Use assist_document to rewrite/shorten/fix markdown via Morph-powered Assist.',
+        'Use assist_document to rewrite/shorten/fix markdown via Morph-powered Assist. ' +
+        'To produce a finished PDF, use open_project to get a price quote, then ' +
+        'check_pdf_layout to see what is wrong with the pagination (free, and as often ' +
+        'as you like), then render_pdf once the findings are clean. render_pdf is the ' +
+        'only billed call. abandon_project costs nothing.',
     },
   );
 
   registerRenderMarkdownTool(server, apiKey, baseUrl);
   registerRenderMarkdownFromUrlTool(server, apiKey, baseUrl);
   registerAssistDocumentTool(server, apiKey, assistUrl);
+  registerPdfProjectTools(server, pdfConfig);
 
   const transport = new StdioServerTransport();
   server

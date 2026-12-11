@@ -1,0 +1,218 @@
+/**
+ * flatwrite.md - Minimalist Markdown Editor
+ *
+ * Copyright (C) 2026 Mahesh Shantaram
+ * Sole Proprietary Owner. All Rights Reserved.
+ *
+ * This file is part of flatwrite.md.
+ * flatwrite.md is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as published
+ * by the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * For commercial, closed-source embedding, and SaaS deployment exemptions,
+ * a valid Commercial License Agreement is required. Contact: sales@flatwrite.md
+ */
+
+/**
+ * The metered PDF flow, end to end.
+ *
+ * Both surfaces — the stdio MCP server and the hosted Worker — register
+ * the same four tools from the same shared definitions, so this test
+ * drives one of them and pins the parity of the other.
+ *
+ * The stack under test is the real one: the render service produces the
+ * pages, the billing worker owns the ledger and the meter.
+ */
+
+import { describe, test, expect, beforeAll, afterAll } from "bun:test";
+
+import { createRenderService } from "../scripts/render-service.mjs";
+import { createBillingService } from "../scripts/billing-service.mjs";
+import { registerPdfProjectTools } from "../mcp/flatwrite-render-server/src/tools/pdfProject.js";
+import { registerPdfProjectTools as registerWorkerTools } from "../workers/flatwrite-mcp/src/pdfProject.js";
+import { PDF_PROJECT_TOOLS } from "../public/webmcp-shared.js";
+
+const MARKDOWN = [
+  "# Quarterly note",
+  "",
+  "Payable **₹1,20,000** — due 06.08.2026.",
+  "",
+  "| Date | Event |",
+  "|---|---|",
+  "| 06.01.2022 | Invoice issued |",
+  "| 20.04.2022 | Return filed |",
+].join("\n");
+
+/** A stand-in for the MCP server that just records the registrations. */
+function fakeServer() {
+  const tools = new Map();
+  return {
+    tools,
+    registerTool(name, config, handler) {
+      tools.set(name, { config, handler });
+    },
+  };
+}
+
+let renderServer;
+let billingServer;
+let renderUrl;
+let billingUrl;
+let tools;
+
+beforeAll(async () => {
+  renderServer = createRenderService();
+  billingServer = createBillingService();
+
+  await new Promise((resolve) => renderServer.listen(0, resolve));
+  await new Promise((resolve) => billingServer.listen(0, resolve));
+  renderUrl = `http://127.0.0.1:${renderServer.address().port}`;
+  billingUrl = `http://127.0.0.1:${billingServer.address().port}`;
+
+  const server = fakeServer();
+  registerPdfProjectTools(server, { renderUrl, billingUrl });
+  tools = server.tools;
+});
+
+afterAll(async () => {
+  await new Promise((resolve) => renderServer?.close(resolve));
+  await new Promise((resolve) => billingServer?.close(resolve));
+});
+
+describe("the metered PDF tools", () => {
+  test("both surfaces register the same four tools with the same fields", () => {
+    const stdioServer = fakeServer();
+    registerPdfProjectTools(stdioServer, { renderUrl: "http://127.0.0.1:1", billingUrl: "http://127.0.0.1:1" });
+
+    const workerServer = fakeServer();
+    registerWorkerTools(workerServer, () => ({}));
+
+    const expected = ["abandon_project", "check_pdf_layout", "open_project", "render_pdf"];
+    expect([...stdioServer.tools.keys()].sort()).toEqual(expected);
+    expect([...workerServer.tools.keys()].sort()).toEqual(expected);
+
+    for (const name of expected) {
+      const a = Object.keys(stdioServer.tools.get(name).config.inputSchema).sort();
+      const b = Object.keys(workerServer.tools.get(name).config.inputSchema).sort();
+      expect(a).toEqual(b);
+      expect(stdioServer.tools.get(name).config.description).toBe(
+        workerServer.tools.get(name).config.description,
+      );
+    }
+
+    // The shared definitions are the source of truth for both.
+    expect(PDF_PROJECT_TOOLS.map((t) => t.name).sort()).toEqual(expected);
+  });
+
+  test("open_project quotes a price and charges nothing", async () => {
+    const result = await tools.get("open_project").handler({ markdown: MARKDOWN, footer: true });
+    const data = result.structuredContent;
+
+    expect(data.ok).toBe(true);
+    expect(data.projectId).toBeTruthy();
+    expect(data.quote.amount).toBeGreaterThan(0);
+    expect(data.ceiling.amount).toBeGreaterThanOrEqual(data.quote.amount);
+    expect(data.pageCount).toBeGreaterThan(0);
+    // The page count is the paginated one, not a word-count guess.
+    expect(data.pageCountSource).toBe("paginated");
+    expect(data.billing).toBe("free");
+    expect(result.structuredContent.quote.breakdown).toBeTruthy();
+  });
+
+  test("check_pdf_layout reports findings and bills nothing", async () => {
+    const opened = await tools.get("open_project").handler({ markdown: MARKDOWN });
+    const projectId = opened.structuredContent.projectId;
+
+    const checked = await tools.get("check_pdf_layout").handler({
+      projectId,
+      markdown: MARKDOWN,
+    });
+    const data = checked.structuredContent;
+
+    expect(data.ok).toBe(true);
+    expect(data.billed).toBe(false);
+    expect(Array.isArray(data.findings)).toBe(true);
+    expect(data.report.pages.length).toBeGreaterThan(0);
+    expect(data.runningTotal.units).toBeGreaterThanOrEqual(data.report.pages.length);
+    expect(data.passCount).toBe(1);
+
+    await tools.get("abandon_project").handler({ projectId });
+  });
+
+  test("render_pdf delivers a PDF and a receipt, and bills exactly once", async () => {
+    const opened = await tools.get("open_project").handler({ markdown: MARKDOWN });
+    const projectId = opened.structuredContent.projectId;
+
+    await tools.get("check_pdf_layout").handler({ projectId, markdown: MARKDOWN });
+    const delivered = await tools.get("render_pdf").handler({ projectId });
+    const data = delivered.structuredContent;
+
+    expect(data.ok).toBe(true);
+    expect(data.artifact.pages).toBeGreaterThan(0);
+    expect(data.artifact.sha256).toMatch(/^[0-9a-f]{64}$/);
+    expect(data.receipt.amount).toBeGreaterThan(0);
+    expect(data.receipt.eventId).toMatch(/^evt_/);
+
+    // The ledger holds exactly one billable event, and a second delivery
+    // of the same project is refused.
+    const status = await fetch(`${billingUrl}/projects/${projectId}`).then((r) => r.json());
+    expect(status.event).toBeTruthy();
+    expect(status.pending.billable).toBe(true);
+
+    const again = await tools.get("render_pdf").handler({ projectId });
+    expect(again.structuredContent.ok).toBe(false);
+  });
+
+  test("abandon_project charges nothing", async () => {
+    const opened = await tools.get("open_project").handler({ markdown: MARKDOWN });
+    const projectId = opened.structuredContent.projectId;
+    await tools.get("check_pdf_layout").handler({ projectId, markdown: MARKDOWN });
+
+    const abandoned = await tools.get("abandon_project").handler({ projectId });
+    expect(abandoned.structuredContent.ok).toBe(true);
+    expect(abandoned.structuredContent.charged).toBe(false);
+
+    const status = await fetch(`${billingUrl}/projects/${projectId}`).then((r) => r.json());
+    expect(status.event).toBe(null);
+    expect(status.pending.billable).toBe(false);
+  });
+
+  test("an unknown project is a typed error, not a crash", async () => {
+    const result = await tools.get("check_pdf_layout").handler({ projectId: "nope" });
+    expect(result.structuredContent.ok).toBe(false);
+    expect(result.structuredContent.error.code).toBe("PROJECT_NOT_FOUND");
+  });
+
+  test("the browser token cannot reach the metered tools", async () => {
+    // The 60-second, origin-minted token is the free tier, which is for
+    // humans. It must not become a free agent tier.
+    const tokenServer = fakeServer();
+    registerWorkerTools(tokenServer, () => ({ authKind: "token" }));
+
+    for (const name of ["open_project", "check_pdf_layout", "render_pdf", "abandon_project"]) {
+      const result = await tokenServer.tools.get(name).handler({ projectId: "x", markdown: "# hi" });
+      expect(result.structuredContent.ok).toBe(false);
+      expect(result.structuredContent.error.code).toBe("ACCOUNT_REQUIRED");
+    }
+
+    // An account key reaches them.
+    const keyServer = fakeServer();
+    registerWorkerTools(keyServer, () => ({ authKind: "key", RENDER_PDF_URL: renderUrl, BILLING_URL: billingUrl }));
+    const allowed = await keyServer.tools.get("open_project").handler({ markdown: "# hi" });
+    expect(allowed.structuredContent.ok).toBe(true);
+    expect(allowed.structuredContent.projectId).toBeTruthy();
+  });
+
+  test("a service that is down is a typed error, not a crash", async () => {
+    const brokenServer = fakeServer();
+    registerWorkerTools(brokenServer, () => ({
+      authKind: "key",
+      RENDER_PDF_URL: "http://127.0.0.1:1",
+      BILLING_URL: "http://127.0.0.1:1",
+    }));
+    const result = await brokenServer.tools.get("open_project").handler({ markdown: "# hi" });
+    expect(result.structuredContent.ok).toBe(false);
+    expect(result.structuredContent.error.code).toBe("SERVICE_UNAVAILABLE");
+  });
+});
