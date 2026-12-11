@@ -9,9 +9,10 @@ This file is the source of truth for tool behaviour. The skill, the MCP surfaces
 
 | Term | Meaning |
 |---|---|
-| **Project** | One document being worked on. Owns the markdown, the style, the pass history and the quote. |
+| **Project** | One document being worked on. Owns the markdown, the style, the pass history, the running total and the budget. |
 | **Pass** | One layout attempt: a content pass (markdown or content changed) or a style pass (typography or geometry changed). |
-| **Quote** | The committed maximum price of a project, computed from complexity at open. |
+| **Estimate** | What the document alone costs today. Not binding — a content pass re-prices it, and every pass adds to the meter. |
+| **Budget** | How much work a project may consume before it stops. The work limit, not a price. |
 | **Delivery** | The moment PDF bytes are handed to the caller. The only billable event. |
 | **Report** | The layout report describing where blocks landed. Free. |
 | **Abandonment** | Explicit abandon, or TTL expiry. Voids the project. Charges nothing. |
@@ -34,6 +35,7 @@ Four operations. Free operations return a report and never any part of the PDF.
 ```ts
 {
   markdown: string,              // required, non-empty
+  budget?: number,               // the work limit, in minor units
   style?: {                      // optional; same fields as render_markdown
     fontFamily?, fontSize?, fontWeight?, lineHeight?,
     docEngine?, pageSize?, orientation?, marginsLR?, marginsTB?, footer?
@@ -47,25 +49,29 @@ Four operations. Free operations return a report and never any part of the PDF.
 {
   ok: true,
   projectId: string,
-  quote: {
+  rate: { perUnit: number, currency: "usd" },
+  estimate: {
     units: number,               // complexity units
     amount: number,              // minor units (cents)
     currency: "usd",
     breakdown: { pages, tableRows, mathExpressions, images, codeBlocks, stylePasses, contentPasses },
-    pageCountSource: "paginated" | "estimated"
+    formula: string
   },
-  ceiling: {
-    units: number,               // the most this project can ever cost
-    amount: number,
-    currency: "usd"
+  budget: {
+    units: number | null,        // null when the rate is zero
+    amount: number,              // minor units
+    currency: "usd",
+    formatted: string
   },
-  allowance: { maxPasses: number, maxUnits: number, stylePasses: number, contentPasses: number },
+  pageCountSource: "paginated" | "estimated",
   expiresAt: string,             // ISO 8601
   warnings: string[]
 }
 ```
 
-Opens a project, runs one pagination to get the authoritative page count, and commits a quote and a ceiling. The quote prices the document's own complexity; the ceiling is the maximum the project can cost without a re-quote — the quote plus the iteration allowance. The bill at delivery is what was actually used, and never more than the ceiling. **Free.** Gated: an account caller must be able to cover the ceiling (credit balance at or above `ceiling.amount`, or a payment method on file). An anonymous caller is admitted without a balance but at a tighter rate cap.
+Opens a project and starts the meter. **There is no price to quote.** Nobody can know how much work the user will ask for once the agent starts changing things — the total depends on the route, and the route is not knowable in advance. What is deterministic is the *rate*: the same document always costs the same per unit.
+
+So the response carries three numbers, none of them a promise about the total: the **rate**, an **estimate** of what the document alone costs (a cab shows an estimate too, and it is not binding), and the **budget** — how much work this project may consume before it stops. **Free.** Gated: an account caller must be able to cover the budget (credit balance at or above `budget.amount`, or a payment method on file). An anonymous caller is admitted without a balance but at a tighter rate cap.
 
 ### `check_pdf_layout`
 
@@ -75,6 +81,7 @@ Opens a project, runs one pagination to get the authoritative page count, and co
 {
   projectId: string,             // required
   markdown?: string,             // content pass
+  budget?: number,               // raise the work limit to this many minor units
   style?: { ... }                // style pass
 }
 ```
@@ -89,11 +96,14 @@ Opens a project, runs one pagination to get the authoritative page count, and co
   findings: LintFinding[],
   runningTotal: { units, amount, currency },
   passCount: number,
-  reQuote?: { units, amount, currency }   // present only when the allowance was exceeded
+  budget: { units, amount, currency, formatted },
+  billed: false
 }
 ```
 
-Lays the document out and reports. **Free.** Never returns page images, HTML, or anything a human could use in place of the PDF. If the pass allowance is exceeded, the response carries a `reQuote`; the caller must accept it before the next pass. Re-quoting never bills.
+Lays the document out and reports. **Free.** Never returns page images, HTML, or anything a human could use in place of the PDF.
+
+The meter keeps running. If a pass would take the running total past the budget, the pass is **refused** with `BUDGET_EXCEEDED` — the way a cab stops when the card declines. There is no mid-ride renegotiation: the caller raises the budget (by passing a higher `budget` on this call) or delivers what it has.
 
 ### `render_pdf`
 
@@ -160,8 +170,9 @@ amount = round(units × ratePerUnit)     // minor units
 ```
 
 - **Deterministic.** Same input, same units, same amount. No wall-clock, no browser time, no machine-dependent input ever enters the computation.
-- **The page count is the paginated count.** The `pages` term in the quote must be the number of pages the document actually lays out to, measured by pagination. A heuristic word-count estimate is a fallback for a pre-pagination preview only, and any quote computed from one must say so with `pageCountSource: "estimated"`. A quote that guesses the page count cannot price a lengthy document honestly, which is the whole point of the meter.
-- **The quote is a floor; the ceiling is the commitment.** At open, the quote prices the document's own complexity and the ceiling adds the iteration allowance on top. The bill at delivery is the units actually used, which is at or below the ceiling. The agent therefore always knows the maximum before it commits, and a project that iterates less than it was allowed pays less.
+- **The rate is deterministic; the total is not.** The same document always costs the same per unit, so the price of any given piece of work is predictable. The total depends on how much the user asks for, which nobody can know in advance — so it is metered, not quoted. An estimate is shown at open and is not binding.
+- **The page count is the paginated count.** The `pages` term in the estimate must be the number of pages the document actually lays out to, measured by pagination. A heuristic word-count estimate is a fallback for a pre-pagination preview only, and any estimate computed from one must say so with `pageCountSource: "estimated"`.
+- **The budget is a work limit, not a price.** It bounds how much work a project may consume; the bill is the metered total at delivery, which can never exceed it. A pass that would take the running total past the budget is refused, and the caller raises the budget or delivers what it has.
 - **A content pass re-prices the document.** If a content pass changes the markdown, the document's complexity is measured again from the new text and the running total moves with it — so a document that grows from six pages to sixty during iteration costs what it now is, not what it was when the project opened. A style pass changes the typography, not the document, so it never re-prices the content. The running total is always derived from the current document plus the passes taken, never accumulated in place, so a re-price cannot leave a stale residue behind.
 - **Explainable.** `breakdown` must sum to `units` and is returned in every response, so an agent can always answer "why does this cost what it costs".
 - **Weights live in one place** (`core/meter.js`) and are calibrated offline against measured browser time over a fixture corpus. Browser seconds are an input to calibration, never to a bill.
@@ -178,7 +189,7 @@ amount = round(units × ratePerUnit)     // minor units
                  ▼
                OPEN ──────────────────────────────┐
                  │                                │
-   recordPass ───┤  (free; may trigger reQuote)  │
+   recordPass ───┤  (free; refused past budget) │
                  │                                │
    deliverProject│                                │ abandonProject / expireProject
                  ▼                                ▼
@@ -201,7 +212,7 @@ amount = round(units × ratePerUnit)     // minor units
 
 **Both rails land in one Stripe ledger.** x402's 0.01 USDC floor suits per-unit pricing; the card rail (MPP) has a 0.50 floor and is therefore for credit top-ups only, not for individual deliveries.
 
-**The showcase runs on cards.** The x402 rail stays in the code and works, but it is not the demonstration path: the card rail is the one an ordinary account holder uses, it is what the prepaid wallet is topped up with, and it is the only rail that needs no non-card payment method configuration. Everything about the pricing — the wallet, the drawdown, the re-quote, the abandonment — is identical on both rails, so the card rail demonstrates the whole model.
+**The showcase runs on cards.** The x402 rail stays in the code and works, but it is not the demonstration path: the card rail is the one an ordinary account holder uses, it is what the prepaid wallet is topped up with, and it is the only rail that needs no non-card payment method configuration. Everything about the pricing — the wallet, the drawdown, the budget, the abandonment — is identical on both rails, so the card rail demonstrates the whole model.
 
 ---
 
@@ -257,9 +268,8 @@ The existing envelope is preserved: `{ ok: false, error: { code, message, retrya
 | `UNSUPPORTED_ENGINE` | 400 | no | The requested document engine is not available. |
 | `PROJECT_NOT_FOUND` | 404 | no | Unknown project ID. |
 | `PROJECT_CLOSED` | 409 | no | The project is already delivered, abandoned or expired. |
-| `QUOTE_EXPIRED` | 409 | no | The quote is stale; re-open the project. |
-| `PASS_ALLOWANCE_EXCEEDED` | 409 | no | The allowance is exhausted and no re-quote was accepted. |
-| `INSUFFICIENT_CREDITS` | 402 | yes | The balance cannot cover the quote. |
+| `BUDGET_EXCEEDED` | 402 | yes | A pass would take the running total past the budget. Raise the budget or deliver. |
+| `INSUFFICIENT_CREDITS` | 402 | yes | The balance cannot cover the budget. |
 | `PAYMENT_REQUIRED` | 402 | yes | An x402 challenge is attached. |
 | `TOO_MANY_PAGES` | 413 | no | The document exceeds the page cap. |
 | `RATE_LIMITED` | 429 | yes | The caller's cap was hit. |
@@ -285,8 +295,8 @@ The browser tier stays free, and the free HTML render stays free. The paid produ
 
 | Limit | Account | Anonymous |
 |---|---:|---:|
-| Passes per project (before re-quote) | 20 | 20 |
-| Iteration allowance per project (complexity units) | 10 | 10 |
+| Default budget per project (minor units) | 500 | 500 |
+| Budget overridable per project | yes | yes |
 | Layout checks per minute | 30 | 6 |
 | Open projects per caller | 5 | 2 |
 | Project TTL | 24 h | 24 h |
@@ -330,4 +340,5 @@ Scripts outside the bundled coverage — Indic languages, most CJK, most emoji �
 - The report's findings carry a `fix` string, so the loop is "read finding, apply fix, check again".
 - Iteration is free, so the correct behaviour is to iterate until the findings are clean, then deliver once.
 - Abandoning is free, so a caller that decides not to proceed simply stops; there is no cost to walk away.
-- The price cannot change without a re-quote appearing in a response.
+- The meter runs and the budget bounds it. A response always carries the running total and the budget, so the caller can see where it stands.
+- Walking away is free, and the work an abandoned project consumed is absorbed within its budget.

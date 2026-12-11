@@ -69,10 +69,11 @@ curl -X POST https://render.flatwrite.md/render \
 ### Producing a PDF from an agent
 
 The MCP server exposes four tools for turning markdown into a finished PDF:
-`open_project` quotes a deterministic price, `check_pdf_layout` reports what
-is wrong with the pagination (free, and repeatable), `render_pdf` delivers the
-file, and `abandon_project` closes the project for nothing. Iteration is free;
-a document is charged once, when the PDF is delivered.
+`open_project` starts the meter and returns the rate, an estimate and a budget,
+`check_pdf_layout` reports what is wrong with the pagination (free, and
+repeatable), `render_pdf` delivers the file, and `abandon_project` closes the
+project for nothing. Iteration is free; a document is charged once, when the
+PDF is delivered, and the total is whatever the meter recorded.
 
 The [skill](./skills/flatwrite-pdf/SKILL.md) teaches an agent how to use
 them well — structure, table chunking, column widths, page breaks, and how to

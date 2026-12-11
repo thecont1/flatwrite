@@ -55,8 +55,9 @@ All from the 11 December 2026 reply letter (`FULL & FINAL REPLY TO SCN (FORM GST
 | Order of work | Renderer fixes (fonts, pagination) before the paid path opens |
 | Timeline | No deadline; build properly |
 | Meter | Complexity of the task, via Metronome — not flat per document, not browser seconds |
-| Quote | Issued at project open, deterministic, from the input |
-| Iteration | Free until delivery, rate-capped. No tail billing on abandonment |
+| Price | No quote. The rate is deterministic; the total is metered, because nobody can know how much the user will ask for |
+| Bound | The budget is a work limit, not a price: a pass past it is refused, like a cab when the card declines |
+| Iteration | Free until delivery. No tail billing on abandonment |
 | Billable event | PDF bytes leave the building. One event per delivered project |
 | Abandonment | Explicit `abandon_project` or TTL expiry voids the pending ledger; nothing charged |
 | Rails | Metronome credits for accounts; Stripe x402 for anonymous agents, paying at the delivery call |
@@ -140,6 +141,8 @@ Weights are calibrated offline against measured browser time over a fixture corp
 **Caps** (starting numbers, all tunable): 20 passes per project before re-quote; 24-hour project TTL; 5 open projects per caller; 30 checks/min for accounts and 6/min for anonymous callers; a global concurrency ceiling returning 429.
 
 **Done when:** an account and an anonymous agent each complete open → iterate → deliver, with one billable event each, and an abandoned project leaves nothing behind.
+
+**Revised after review.** The first build quoted a deterministic price with a ceiling and a re-quote when the ceiling was crossed. That was a prediction dressed as a promise: the total is not knowable in advance, and a cab does not stop mid-ride to renegotiate. The meter now runs from open, the budget bounds the work (a pass that would exceed it is refused), and `open_project` returns a rate, a non-binding estimate and the budget — no quote. The re-quote machinery is gone. Abandonment still voids, so the absorbed work is bounded by the budget.
 
 ### Phase 5 — MCP surface
 
