@@ -107,6 +107,311 @@ export function isDryRun(env) {
   return flag !== 'false' && flag !== '0' && flag !== 'no';
 }
 
+/* ── Stripe Checkout: the card rail for buying credits ──────────────── */
+
+/**
+ * Credit packs, sold at the SAME rate the meter charges (2 minor units
+ * per complexity unit by default): $5 = 250 units, $20 = 1000, $50 =
+ * 2500. The pack is a prepaid balance; the meter still prices every
+ * delivery, and a delivery still bills exactly once.
+ */
+const CREDIT_PACKS = [
+  { id: 'starter', label: 'Starter', amountMinor: 500 },
+  { id: 'growth', label: 'Growth', amountMinor: 2000 },
+  { id: 'scale', label: 'Scale', amountMinor: 5000 },
+];
+
+/** Stripe cards have a $0.50 floor; a credit pack below it cannot be bought by card. */
+const MIN_CREDIT_PACK_MINOR = 50;
+
+function ratePerUnitMinor(config) {
+  const n = Number(config && config.RATE_PER_UNIT_MINOR);
+  return Number.isFinite(n) && n >= 0 ? n : DEFAULT_RATE_PER_UNIT;
+}
+
+/** The packs, priced at this deployment's rate. Public pricing information. */
+export function listCreditPacks(env) {
+  const config = env || {};
+  const rate = ratePerUnitMinor(config);
+  const currency = config.CURRENCY || 'USD';
+  return CREDIT_PACKS.map((pack) => ({
+    ...pack,
+    currency,
+    ratePerUnitMinor: rate,
+    unitsAtRate: rate > 0 ? Math.floor(pack.amountMinor / rate) : null,
+  }));
+}
+
+/**
+ * Resolve a requested pack: a named pack, or a custom amount. A custom
+ * amount is still a pack — the caller names the price, the meter keeps
+ * the rate.
+ */
+export function resolveCreditPack(input) {
+  const opts = input || {};
+  if (opts.packId) {
+    const pack = CREDIT_PACKS.find((p) => p.id === String(opts.packId));
+    if (!pack) {
+      return {
+        error: `unknown pack "${opts.packId}" (expected one of: ${CREDIT_PACKS.map((p) => p.id).join(', ')})`,
+      };
+    }
+    return { pack: { ...pack } };
+  }
+  const amount = Number(opts.amountMinor);
+  if (opts.amountMinor === undefined) {
+    // No pack named and no amount given: the Starter pack is the default buy.
+    return { pack: { ...CREDIT_PACKS[0] } };
+  }
+  if (!Number.isFinite(amount)) return { error: 'amountMinor must be a number' };
+  const amountMinor = Math.round(amount);
+  if (amountMinor < MIN_CREDIT_PACK_MINOR) {
+    return { error: `amountMinor must be at least ${MIN_CREDIT_PACK_MINOR} (card minimum)` };
+  }
+  return { pack: { id: 'custom', label: 'Custom', amountMinor } };
+}
+
+function randomId() {
+  try {
+    return crypto.randomUUID().replace(/-/g, '');
+  } catch {
+    return `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
+  }
+}
+
+/**
+ * The Stripe Checkout adapter — how a customer buys credits with a card.
+ *
+ * Inline `price_data` on purpose: no dashboard Product/Price objects are
+ * needed to take the first payment, which is what a sandbox demo needs.
+ * `client_reference_id` and `metadata.customer_id` carry OUR customer
+ * id onto the session, so the webhook can credit the right account
+ * without trusting anything the buyer typed into the page.
+ */
+export function createStripeCheckoutAdapter(env) {
+  const config = env || {};
+
+  return {
+    name: 'stripe-checkout',
+
+    available() {
+      return isDryRun(config) || Boolean(config.STRIPE_SECRET_KEY);
+    },
+
+    packs() {
+      return listCreditPacks(config);
+    },
+
+    buildSessionForm(options) {
+      const opts = options || {};
+      const pack = opts.pack;
+      const currency = String(opts.currency || config.CURRENCY || 'USD').toLowerCase();
+      const rate = ratePerUnitMinor(config);
+      const units = rate > 0 ? Math.floor(pack.amountMinor / rate) : 0;
+
+      const form = new URLSearchParams();
+      form.set('mode', 'payment');
+      // Cards only: this is the rail the showcase runs on, and a card
+      // needs no non-card payment method configuration.
+      form.set('payment_method_types[]', 'card');
+      form.set('success_url', opts.successUrl);
+      form.set('cancel_url', opts.cancelUrl);
+      form.set('client_reference_id', String(opts.customerId));
+      form.set('line_items[0][quantity]', '1');
+      form.set('line_items[0][price_data][currency]', currency);
+      form.set('line_items[0][price_data][unit_amount]', String(pack.amountMinor));
+      form.set(
+        'line_items[0][price_data][product_data][name]',
+        `FlatWrite credits — ${pack.label} pack`,
+      );
+      form.set(
+        'line_items[0][price_data][product_data][description]',
+        `${units} complexity units at ${rate}c per unit. Iterate freely; you are charged once, when the PDF is delivered.`,
+      );
+      form.set('metadata[customer_id]', String(opts.customerId));
+      form.set('metadata[pack_id]', String(pack.id));
+      form.set('metadata[amount_minor]', String(pack.amountMinor));
+      form.set('metadata[currency]', currency.toUpperCase());
+      if (opts.stripeCustomerId) form.set('customer', String(opts.stripeCustomerId));
+      else if (opts.customerEmail) form.set('customer_email', String(opts.customerEmail));
+      return form;
+    },
+
+    /**
+     * Create a Checkout session for a credit pack.
+     * @returns {Promise<{ok:boolean, dryRun?:boolean, status?:number, pack?:object,
+     *   customerId?:string, session?:object, request?:object, error?:string}>}
+     */
+    async createSession(options) {
+      const opts = options || {};
+      const customerId = String(opts.customerId || '').trim();
+      if (!customerId) return { ok: false, error: 'customerId is required' };
+
+      const resolved = resolveCreditPack(opts);
+      if (resolved.error) return { ok: false, error: resolved.error };
+      const pack = resolved.pack;
+
+      const currency = opts.currency || config.CURRENCY || 'USD';
+      const rate = ratePerUnitMinor(config);
+      const packInfo = {
+        ...pack,
+        currency,
+        ratePerUnitMinor: rate,
+        unitsAtRate: rate > 0 ? Math.floor(pack.amountMinor / rate) : null,
+      };
+
+      const base = String(opts.baseUrl || config.PUBLIC_BASE_URL || 'http://127.0.0.1:8789')
+        .replace(/\/+$/, '');
+      const successUrl = opts.successUrl
+        || config.STRIPE_CHECKOUT_SUCCESS_URL
+        || `${base}/checkout/success?session_id={CHECKOUT_SESSION_ID}`;
+      const cancelUrl = opts.cancelUrl
+        || config.STRIPE_CHECKOUT_CANCEL_URL
+        || `${base}/checkout/cancel`;
+
+      const form = this.buildSessionForm({
+        customerId,
+        pack,
+        currency,
+        successUrl,
+        cancelUrl,
+        customerEmail: opts.customerEmail,
+        stripeCustomerId: opts.stripeCustomerId,
+      });
+
+      const request = {
+        url: 'https://api.stripe.com/v1/checkout/sessions',
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          'Idempotency-Key': opts.idempotencyKey || `fw_checkout_${randomId()}`,
+        },
+        body: form.toString(),
+      };
+
+      if (isDryRun(config)) {
+        const id = `cs_test_dryrun_${randomId()}`;
+        return {
+          ok: true,
+          dryRun: true,
+          pack: packInfo,
+          customerId,
+          session: {
+            id,
+            url: `https://checkout.stripe.com/c/pay/${id}`,
+            status: 'open',
+            paymentStatus: 'unpaid',
+          },
+          request,
+        };
+      }
+
+      if (!config.STRIPE_SECRET_KEY) {
+        return { ok: false, error: 'STRIPE_SECRET_KEY is not configured' };
+      }
+
+      try {
+        const response = await fetch(request.url, {
+          method: request.method,
+          headers: {
+            ...request.headers,
+            Authorization: `Bearer ${config.STRIPE_SECRET_KEY}`,
+          },
+          body: request.body,
+        });
+        const payload = await response.json().catch(() => ({}));
+        if (!response.ok) {
+          return {
+            ok: false,
+            status: response.status,
+            error: (payload && payload.error && payload.error.message) || 'stripe error',
+            request,
+          };
+        }
+        return {
+          ok: true,
+          pack: packInfo,
+          customerId,
+          session: {
+            id: payload.id,
+            url: payload.url,
+            status: payload.status,
+            paymentStatus: payload.payment_status,
+          },
+        };
+      } catch (err) {
+        return { ok: false, error: String((err && err.message) || err) };
+      }
+    },
+  };
+}
+
+/**
+ * Verify a Stripe webhook signature (HMAC-SHA256 over
+ * `${timestamp}.${rawBody}`, the `Stripe-Signature` header scheme).
+ * WebCrypto, so this runs unchanged in Workers and in Bun/Node tests.
+ * Any matching `v1` signature passes; timestamps outside the tolerance
+ * window are rejected so a captured payload cannot be replayed later.
+ */
+export async function verifyStripeSignature(rawBody, signatureHeader, secret, options) {
+  const opts = options || {};
+  const tolerance = Number.isFinite(Number(opts.toleranceSeconds))
+    ? Number(opts.toleranceSeconds) : 300;
+  const now = Number.isFinite(Number(opts.nowSeconds))
+    ? Number(opts.nowSeconds) : Math.floor(Date.now() / 1000);
+
+  if (!secret) return { ok: false, error: 'webhook secret is not configured' };
+
+  let timestamp = '';
+  const signatures = [];
+  for (const part of String(signatureHeader || '').split(',')) {
+    const idx = part.indexOf('=');
+    if (idx < 1) continue;
+    const key = part.slice(0, idx).trim();
+    const value = part.slice(idx + 1).trim();
+    if (key === 't') timestamp = value;
+    if (key === 'v1') signatures.push(value);
+  }
+  if (!timestamp || !signatures.length) {
+    return { ok: false, error: 'missing stripe signature' };
+  }
+
+  const t = Number(timestamp);
+  if (!Number.isFinite(t)) return { ok: false, error: 'invalid stripe signature timestamp' };
+  if (Math.abs(now - t) > tolerance) {
+    return { ok: false, error: 'stripe signature timestamp outside tolerance' };
+  }
+  if (!globalThis.crypto || !crypto.subtle) {
+    return { ok: false, error: 'WebCrypto is not available' };
+  }
+
+  const key = await crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign'],
+  );
+  const mac = await crypto.subtle.sign(
+    'HMAC',
+    key,
+    new TextEncoder().encode(`${timestamp}.${rawBody}`),
+  );
+  const expected = [...new Uint8Array(mac)]
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+
+  const ok = signatures.some((s) => timingSafeEqualHex(s.toLowerCase(), expected));
+  return ok ? { ok: true, timestamp: t } : { ok: false, error: 'stripe signature mismatch' };
+}
+
+function timingSafeEqualHex(a, b) {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
 /* ── rail adapters ────────────────────────────────────────────────────── */
 
 /**
@@ -793,6 +1098,55 @@ export class ProjectDO {
       await this.saveOutbox(outbox);
     }
 
+    // The local credits mirror. A Checkout webhook funds this balance;
+    // a delivery spends from it. Metronome remains the rating source of
+    // truth — this record exists so a funder, an agent and a judge can
+    // SEE the balance move. A failure here does not unwind a delivery
+    // that Metronome has already ingested; it is queued in the outbox.
+    if (project.rail !== 'x402' && project.customerId && this.env.CUSTOMER_DO) {
+      try {
+        const stub = this.env.CUSTOMER_DO.get(
+          this.env.CUSTOMER_DO.idFromName(String(project.customerId)),
+        );
+        const spendResponse = await stub.fetch(new Request('https://do.internal/spend', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            customerId: project.customerId,
+            eventId: result.event.eventId,
+            amountMinor: result.event.amount,
+            currency: project.rate.currency,
+            projectId: project.id,
+            at: now,
+          }),
+        }));
+        const spendPayload = await spendResponse.json().catch(() => ({}));
+        if (!spendResponse.ok) {
+          outbox.push({
+            rail: 'credits',
+            kind: 'spend',
+            eventId: result.event.eventId,
+            amount: result.event.amount,
+            recorded: false,
+            detail: (spendPayload && spendPayload.error) || 'spend was not recorded',
+            at: now,
+          });
+          await this.saveOutbox(outbox);
+        }
+      } catch (err) {
+        outbox.push({
+          rail: 'credits',
+          kind: 'spend',
+          eventId: result.event.eventId,
+          amount: result.event.amount,
+          recorded: false,
+          detail: String((err && err.message) || err),
+          at: now,
+        });
+        await this.saveOutbox(outbox);
+      }
+    }
+
     await this.flushOutbox();
 
     return jsonResponse(200, {
@@ -949,6 +1303,180 @@ export class ProjectDO {
   }
 }
 
+/**
+ * One Durable Object per customer: the prepaid credits ledger.
+ *
+ * The Stripe webhook funds it (idempotent on the Checkout session id —
+ * Stripe delivers webhooks at least once, so a duplicate delivery must
+ * not double-credit), and a delivery spends from it (idempotent on the
+ * billable event id). Metronome's prepaid commit is the rating truth in
+ * production; this is the local, inspectable mirror of that balance,
+ * and it is what the demo shows moving.
+ */
+export class CustomerDO {
+  constructor(state, env) {
+    this.state = state;
+    this.env = env || {};
+  }
+
+  async load() {
+    return (await this.state.storage.get('credits')) || null;
+  }
+
+  async save(record) {
+    await this.state.storage.put('credits', record);
+  }
+
+  summarise(record, fallbackCustomerId) {
+    const grants = (record && record.grants) || [];
+    const spends = (record && record.spends) || [];
+    const grantedMinor = grants.reduce((sum, g) => sum + Number(g.amountMinor || 0), 0);
+    const spentMinor = spends.reduce((sum, s) => sum + Number(s.amountMinor || 0), 0);
+    return {
+      customerId: (record && record.customerId) || fallbackCustomerId || null,
+      currency: (record && record.currency) || this.env.CURRENCY || 'USD',
+      grantedMinor,
+      spentMinor,
+      balanceMinor: grantedMinor - spentMinor,
+      grants,
+      spends,
+      createdAt: (record && record.createdAt) || null,
+      updatedAt: (record && record.updatedAt) || null,
+    };
+  }
+
+  async emptyRecord(customerId, currency, now) {
+    return {
+      customerId,
+      currency: currency || this.env.CURRENCY || 'USD',
+      grants: [],
+      spends: [],
+      createdAt: now,
+      updatedAt: now,
+    };
+  }
+
+  async fetch(request) {
+    const url = new URL(request.url);
+    const action = url.pathname.replace(/^\/+|\/+$/g, '') || 'status';
+
+    try {
+      switch (action) {
+        case 'fund':
+          return await this.handleFund(request);
+        case 'spend':
+          return await this.handleSpend(request);
+        case 'status':
+          return await this.handleStatus(request);
+        default:
+          return jsonResponse(404, { error: 'unknown action', code: 'NOT_FOUND' });
+      }
+    } catch (err) {
+      return jsonResponse(500, {
+        error: String((err && err.message) || err),
+        code: 'INTERNAL_ERROR',
+      });
+    }
+  }
+
+  async handleFund(request) {
+    const body = await readJson(request);
+    const customerId = String(body.customerId || '').trim();
+    const creditId = String(body.creditId || body.sessionId || '').trim();
+    const amountMinor = Math.round(Number(body.amountMinor));
+    if (!customerId) {
+      return jsonResponse(400, { error: 'customerId is required', code: 'INVALID_INPUT' });
+    }
+    if (!creditId) {
+      return jsonResponse(400, { error: 'creditId (checkout session id) is required', code: 'INVALID_INPUT' });
+    }
+    if (!Number.isFinite(amountMinor) || amountMinor <= 0) {
+      return jsonResponse(400, { error: 'amountMinor must be a positive integer', code: 'INVALID_INPUT' });
+    }
+
+    const now = Number.isFinite(Number(body.at)) ? Number(body.at) : Date.now();
+    const record = (await this.load()) || (await this.emptyRecord(customerId, body.currency, now));
+
+    if (record.grants.some((g) => g.creditId === creditId)) {
+      return jsonResponse(200, {
+        customer: this.summarise(record),
+        credited: false,
+        duplicate: true,
+      });
+    }
+
+    record.grants.push({
+      creditId,
+      sessionId: body.sessionId || creditId,
+      paymentIntentId: body.paymentIntentId || null,
+      stripeCustomerId: body.stripeCustomerId || null,
+      packId: body.packId || null,
+      amountMinor,
+      currency: body.currency || record.currency,
+      at: now,
+    });
+    record.updatedAt = now;
+    await this.save(record);
+
+    return jsonResponse(200, {
+      customer: this.summarise(record),
+      credited: true,
+      duplicate: false,
+    });
+  }
+
+  async handleSpend(request) {
+    const body = await readJson(request);
+    const customerId = String(body.customerId || '').trim();
+    const eventId = String(body.eventId || '').trim();
+    const amountMinor = Math.round(Number(body.amountMinor));
+    if (!customerId) {
+      return jsonResponse(400, { error: 'customerId is required', code: 'INVALID_INPUT' });
+    }
+    if (!eventId) {
+      return jsonResponse(400, { error: 'eventId is required', code: 'INVALID_INPUT' });
+    }
+    if (!Number.isFinite(amountMinor) || amountMinor < 0) {
+      return jsonResponse(400, { error: 'amountMinor must be a non-negative integer', code: 'INVALID_INPUT' });
+    }
+
+    const now = Number.isFinite(Number(body.at)) ? Number(body.at) : Date.now();
+    const record = (await this.load()) || (await this.emptyRecord(customerId, body.currency, now));
+
+    if (record.spends.some((s) => s.eventId === eventId)) {
+      return jsonResponse(200, {
+        customer: this.summarise(record),
+        spent: false,
+        duplicate: true,
+      });
+    }
+
+    record.spends.push({
+      eventId,
+      projectId: body.projectId || null,
+      amountMinor,
+      currency: body.currency || record.currency,
+      at: now,
+    });
+    record.updatedAt = now;
+    await this.save(record);
+
+    return jsonResponse(200, {
+      customer: this.summarise(record),
+      spent: true,
+      duplicate: false,
+    });
+  }
+
+  async handleStatus(request) {
+    const customerId = request
+      ? new URL(request.url).searchParams.get('customerId')
+      : null;
+    const record = await this.load();
+    return jsonResponse(200, { customer: this.summarise(record, customerId) });
+  }
+}
+
 /* ── helpers ──────────────────────────────────────────────────────────── */
 
 function jsonResponse(status, payload) {
@@ -1036,6 +1564,8 @@ export {
   DEFAULT_X402_NETWORK,
   ATOMIC_USDC_PER_CENT,
   STRIPE_API_VERSION,
+  CREDIT_PACKS,
+  MIN_CREDIT_PACK_MINOR,
   WEIGHTS,
   estimatePages,
   documentComplexityFor,

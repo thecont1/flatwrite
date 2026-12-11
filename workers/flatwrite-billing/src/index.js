@@ -26,6 +26,10 @@
  *   POST /projects/:id/abandon  abandon the project → nothing is charged
  *   GET  /projects/:id          status
  *   GET  /pricing               the machine-readable price
+ *   GET  /checkout/packs        the credit packs (open, like pricing)
+ *   POST /checkout/credit-pack  a Stripe Checkout session for a pack
+ *   POST /webhooks/stripe       Stripe webhook -> funds the credits
+ *   GET  /customers/:id/credits the prepaid balance, grants and spends
  *
  * Every response carries the running total and the pass count, so the
  * agent always knows what it has spent and what it has done.
@@ -46,8 +50,12 @@
 
 import {
   ProjectDO,
+  CustomerDO,
   createMetronomeAdapter,
   createX402Adapter,
+  createStripeCheckoutAdapter,
+  verifyStripeSignature,
+  listCreditPacks,
   isDryRun,
   documentComplexityFor,
   DEFAULT_RATE_PER_UNIT,
@@ -63,7 +71,7 @@ import projectCore from '../../../core/project.js';
 const { computeComplexity, countDocumentComplexity, estimatePages, quote: priceQuote, WEIGHTS } = meter;
 const { DEFAULT_TTL_MS, DEFAULT_BUDGET_MINOR_UNITS, DEFAULT_RENDERER_VERSION } = projectCore;
 
-export { ProjectDO };
+export { ProjectDO, CustomerDO };
 
 const JSON_HEADERS = { 'Content-Type': 'application/json; charset=utf-8' };
 
@@ -125,6 +133,14 @@ function pricingPayload(env) {
         atomicUsdcPerCent: ATOMIC_USDC_PER_CENT,
         stripeApiVersion: STRIPE_API_VERSION,
       },
+      stripeCheckout: {
+        product: 'checkout',
+        packs: listCreditPacks(env),
+        creditPackEndpoint: 'POST /checkout/credit-pack',
+        webhookPath: '/webhooks/stripe',
+        webhookEvent: 'checkout.session.completed',
+        dryRun: isDryRun(env),
+      },
     },
     dryRun: isDryRun(env),
     notes: [
@@ -164,6 +180,172 @@ async function forward(env, projectId, action, method, body) {
   return { status: response.status, payload };
 }
 
+/** Get the Durable Object stub for a customer credits ledger. */
+function customerStub(env, customerId) {
+  if (!env || !env.CUSTOMER_DO) {
+    throw new Error('CUSTOMER_DO binding is not configured');
+  }
+  const id = env.CUSTOMER_DO.idFromName(String(customerId));
+  return env.CUSTOMER_DO.get(id);
+}
+
+/** Forward a request to a customer's credits DO and pass the answer on. */
+async function forwardCustomer(env, customerId, action, method, body) {
+  const stub = customerStub(env, customerId);
+  const request = new Request(`https://do.internal/${action}`, {
+    method,
+    headers: { 'Content-Type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const response = await stub.fetch(request);
+  const text = await response.text();
+  let payload;
+  try {
+    payload = JSON.parse(text);
+  } catch {
+    payload = { error: text };
+  }
+  return { status: response.status, payload };
+}
+
+function escapeHtml(value) {
+  return String(value || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+/** The page Stripe redirects the buyer to after paying (or not). */
+function checkoutLandingResponse(kind, url) {
+  const sessionId = escapeHtml(url.searchParams.get('session_id') || '');
+  const body = kind === 'success'
+    ? `<h1>Payment received</h1><p>Checkout session <code>${sessionId}</code> is complete.</p>`
+      + '<p>Your credits are applied when the Stripe webhook lands — usually within a '
+      + 'second or two. You can now go back to your agent and deliver your PDF.</p>'
+    : '<h1>Checkout cancelled</h1><p>No payment was taken and no credits were granted. '
+      + 'You can start again whenever you are ready.</p>';
+  return new Response(
+    `<!doctype html><html lang="en"><head><meta charset="utf-8">`
+      + `<title>FlatWrite credits</title></head><body>${body}</body></html>`,
+    { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } },
+  );
+}
+
+/**
+ * The Stripe webhook. Stripe does not send our API key, so the
+ * signature IS the auth — verify it over the raw body, then fund the
+ * credits. Verification rules, mirroring authenticate():
+ * secret configured -> always verify, in both modes; no secret and
+ * dry-run -> accept unverified (local development only); no secret
+ * and live -> refuse, because an unverifiable webhook in production
+ * is a free-credits endpoint.
+ */
+async function handleStripeWebhook(request, env) {
+  const rawBody = await request.text();
+  const secret = env && env.STRIPE_WEBHOOK_SECRET;
+  let verified = false;
+
+  if (secret) {
+    const verdict = await verifyStripeSignature(
+      rawBody,
+      request.headers.get('Stripe-Signature'),
+      secret,
+    );
+    if (!verdict.ok) {
+      return jsonResponse(400, { error: verdict.error, code: 'INVALID_SIGNATURE' });
+    }
+    verified = true;
+  } else if (!isDryRun(env)) {
+    return jsonResponse(503, {
+      error: 'STRIPE_WEBHOOK_SECRET is not configured',
+      code: 'WEBHOOK_NOT_CONFIGURED',
+    });
+  }
+
+  let event;
+  try {
+    event = JSON.parse(rawBody);
+  } catch {
+    return jsonResponse(400, { error: 'webhook body is not JSON', code: 'INVALID_INPUT' });
+  }
+
+  if (!event || event.type !== 'checkout.session.completed') {
+    return jsonResponse(200, {
+      received: true,
+      handled: false,
+      reason: 'unhandled_event',
+      eventType: (event && event.type) || null,
+      verified,
+    });
+  }
+
+  const session = (event.data && event.data.object) || {};
+  if (session.payment_status && session.payment_status !== 'paid') {
+    return jsonResponse(200, {
+      received: true,
+      handled: false,
+      reason: 'payment_not_paid',
+      paymentStatus: session.payment_status,
+      verified,
+    });
+  }
+
+  const customerId = String(
+    session.client_reference_id
+      || (session.metadata && session.metadata.customer_id)
+      || '',
+  ).trim();
+  if (!customerId) {
+    return jsonResponse(422, {
+      error: 'checkout session carries no customer_id',
+      code: 'MISSING_CUSTOMER_ID',
+    });
+  }
+
+  const amountMinor = Math.round(Number(session.amount_total));
+  if (!Number.isFinite(amountMinor) || amountMinor <= 0) {
+    return jsonResponse(422, {
+      error: 'checkout session carries no positive amount_total',
+      code: 'INVALID_INPUT',
+    });
+  }
+
+  if (!env || !env.CUSTOMER_DO) {
+    return jsonResponse(503, {
+      error: 'CUSTOMER_DO binding is not configured',
+      code: 'CUSTOMER_DO_NOT_CONFIGURED',
+    });
+  }
+
+  const result = await forwardCustomer(env, customerId, 'fund', 'POST', {
+    customerId,
+    creditId: session.id,
+    sessionId: session.id,
+    paymentIntentId: session.payment_intent || null,
+    stripeCustomerId: session.customer || null,
+    packId: (session.metadata && session.metadata.pack_id) || null,
+    amountMinor,
+    currency: ((session.currency || (env && env.CURRENCY) || 'USD') + '').toUpperCase(),
+    at: Number.isFinite(Number(event.created)) ? Number(event.created) * 1000 : undefined,
+  });
+
+  if (result.status !== 200) {
+    return jsonResponse(result.status, result.payload);
+  }
+
+  return jsonResponse(200, {
+    received: true,
+    handled: true,
+    verified,
+    credited: Boolean(result.payload.credited),
+    duplicate: Boolean(result.payload.duplicate),
+    customer: result.payload.customer,
+    sessionId: session.id || null,
+  });
+}
+
 /**
  * The x402 payment header. The protocol carries the challenge in
  * `PAYMENT-REQUIRED` and the proof in `PAYMENT-SIGNATURE`; both are
@@ -193,10 +375,37 @@ export default {
         ok: true,
         dryRun: isDryRun(env),
         rail: 'metronome+x402',
+        checkout: isDryRun(env)
+          ? 'dry-run'
+          : ((env && env.STRIPE_SECRET_KEY) ? 'live' : 'unconfigured'),
       });
     }
     if (path === '/pricing' && method === 'GET') {
       return jsonResponse(200, pricingPayload(env));
+    }
+
+    // The pack catalogue is pricing information, so it is open like
+    // /pricing. Creating a session (below) is not.
+    if (path === '/checkout/packs' && method === 'GET') {
+      return jsonResponse(200, {
+        packs: listCreditPacks(env),
+        dryRun: isDryRun(env),
+      });
+    }
+
+    // Where Stripe sends the buyer back. A browser redirect carries no
+    // API key, so these pages are open and disclose nothing.
+    if (path === '/checkout/success' && method === 'GET') {
+      return checkoutLandingResponse('success', url);
+    }
+    if (path === '/checkout/cancel' && method === 'GET') {
+      return checkoutLandingResponse('cancel', url);
+    }
+
+    // Stripe's webhook. The signature is the auth; see
+    // handleStripeWebhook for the verification rules.
+    if (path === '/webhooks/stripe' && method === 'POST') {
+      return handleStripeWebhook(request, env);
     }
 
     const auth = authenticate(request, env);
@@ -212,6 +421,60 @@ export default {
         return jsonResponse(400, { error: 'id is required', code: 'INVALID_INPUT' });
       }
       const result = await forward(env, projectId, 'open', 'POST', body);
+      return jsonResponse(result.status, result.payload);
+    }
+
+    // POST /checkout/credit-pack — a Stripe Checkout session for credits.
+    if (path === '/checkout/credit-pack' && method === 'POST') {
+      const body = await readJson(request);
+      const checkout = createStripeCheckoutAdapter(env);
+      const result = await checkout.createSession({
+        customerId: body.customerId,
+        packId: body.packId,
+        amountMinor: body.amountMinor,
+        customerEmail: body.customerEmail,
+        stripeCustomerId: body.stripeCustomerId,
+        successUrl: body.successUrl,
+        cancelUrl: body.cancelUrl,
+        baseUrl: (env && env.PUBLIC_BASE_URL) || url.origin,
+        idempotencyKey: body.idempotencyKey,
+      });
+      if (!result.ok) {
+        const status = result.status
+          || (result.error === 'STRIPE_SECRET_KEY is not configured' ? 503 : 400);
+        return jsonResponse(status, {
+          ok: false,
+          error: result.error,
+          code: status === 503 ? 'NOT_CONFIGURED' : 'INVALID_INPUT',
+          ...(result.dryRun ? { request: result.request } : {}),
+        });
+      }
+      return jsonResponse(200, {
+        ok: true,
+        dryRun: Boolean(result.dryRun),
+        customerId: result.customerId,
+        pack: result.pack,
+        session: result.session,
+        ...(result.dryRun ? { request: result.request } : {}),
+      });
+    }
+
+    // GET /customers/:id/credits — the prepaid balance and its history.
+    const creditsMatch = /^\/customers\/([^/]+)\/credits$/.exec(path);
+    if (creditsMatch && method === 'GET') {
+      const customerId = decodeURIComponent(creditsMatch[1]);
+      if (!env || !env.CUSTOMER_DO) {
+        return jsonResponse(503, {
+          error: 'CUSTOMER_DO binding is not configured',
+          code: 'CUSTOMER_DO_NOT_CONFIGURED',
+        });
+      }
+      const result = await forwardCustomer(
+        env,
+        customerId,
+        `status?customerId=${encodeURIComponent(customerId)}`,
+        'GET',
+      );
       return jsonResponse(result.status, result.payload);
     }
 
@@ -320,4 +583,10 @@ async function readJson(request) {
  * The adapters are re-exported so the whole billing path can be
  * exercised in a test without a Cloudflare runtime.
  */
-export { createMetronomeAdapter, createX402Adapter, isDryRun };
+export {
+  createMetronomeAdapter,
+  createX402Adapter,
+  createStripeCheckoutAdapter,
+  verifyStripeSignature,
+  isDryRun,
+};

@@ -30,7 +30,7 @@
  */
 
 import { createServer } from 'node:http';
-import { ProjectDO } from '../workers/flatwrite-billing/src/project-do.js';
+import { ProjectDO, CustomerDO } from '../workers/flatwrite-billing/src/project-do.js';
 import worker from '../workers/flatwrite-billing/src/index.js';
 
 const DEFAULT_PORT = 8789;
@@ -63,18 +63,24 @@ function fakeBucket() {
 
 export function createBillingService(env = {}) {
   const bucket = fakeBucket();
-  const instances = new Map();
 
-  const binding = {
-    idFromName(name) { return String(name); },
-    get(id) {
-      if (!instances.has(id)) {
-        instances.set(id, new ProjectDO({ storage: fakeStorage() }, runtimeEnv));
-      }
-      const instance = instances.get(id);
-      return { fetch: (request) => instance.fetch(request) };
-    },
-  };
+  /** A Durable Object namespace stand-in for either DO class. */
+  function fakeNamespace(DOClass) {
+    const instances = new Map();
+    return {
+      idFromName(name) { return String(name); },
+      get(id) {
+        if (!instances.has(id)) {
+          instances.set(id, new DOClass({ storage: fakeStorage() }, runtimeEnv));
+        }
+        const instance = instances.get(id);
+        return { fetch: (request) => instance.fetch(request) };
+      },
+    };
+  }
+
+  const binding = fakeNamespace(ProjectDO);
+  const customerBinding = fakeNamespace(CustomerDO);
 
   /* Live configuration comes from the environment, so the same adapter
    * runs the demo against a real Stripe sandbox and the tests against
@@ -88,12 +94,16 @@ export function createBillingService(env = {}) {
     METRONOME_EVENT_TYPE: process.env.METRONOME_EVENT_TYPE,
     METRONOME_CUSTOMERS: process.env.METRONOME_CUSTOMERS,
     STRIPE_SECRET_KEY: process.env.STRIPE_SECRET_KEY,
+    STRIPE_WEBHOOK_SECRET: process.env.STRIPE_WEBHOOK_SECRET,
+    STRIPE_CHECKOUT_SUCCESS_URL: process.env.STRIPE_CHECKOUT_SUCCESS_URL,
+    STRIPE_CHECKOUT_CANCEL_URL: process.env.STRIPE_CHECKOUT_CANCEL_URL,
     X402_DEPOSIT_ADDRESS: process.env.X402_DEPOSIT_ADDRESS,
     RATE_PER_UNIT_MINOR: process.env.RATE_PER_UNIT_MINOR,
     CURRENCY: process.env.CURRENCY,
     API_KEY: process.env.FLATWRITE_BILLING_API_KEY,
     PDF_BUCKET: bucket,
     PROJECT_DO: binding,
+    CUSTOMER_DO: customerBinding,
     ...env,
   };
 
@@ -114,6 +124,16 @@ export function createBillingService(env = {}) {
     try {
       const response = await worker.fetch(request, runtimeEnv, {});
       const payload = Buffer.from(await response.arrayBuffer());
+      // The money paths log here so the presenter (and a judge reading
+      // over their shoulder) can SEE the webhook land and the balance
+      // move, not just trust that it did.
+      if (
+        url.pathname.startsWith('/webhooks/')
+        || url.pathname.startsWith('/checkout')
+        || url.pathname.startsWith('/customers/')
+      ) {
+        process.stdout.write(`[billing] ${req.method} ${url.pathname} -> ${response.status}\n`);
+      }
       const headers = {};
       response.headers.forEach((value, key) => { headers[key] = value; });
       res.writeHead(response.status, headers);

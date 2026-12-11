@@ -20,6 +20,18 @@ tag = "v1"
 new_sqlite_classes = ["ProjectDO"]
 
 # ---------------------------------------------------------------------------
+# CustomerDO — one object per customer: the prepaid credits ledger the
+# Stripe Checkout webhook funds and each delivery spends from.
+# ---------------------------------------------------------------------------
+[[durable_objects.bindings]]
+name = "CUSTOMER_DO"
+class_name = "CustomerDO"
+
+[[migrations]]
+tag = "v2"
+new_sqlite_classes = ["CustomerDO"]
+
+# ---------------------------------------------------------------------------
 # R2 — the delivered PDF bytes. Short retention: the object is deleted
 # when the project is abandoned, when it expires, or when its retention
 # window closes. The DO alarm drives the expiry path.
@@ -60,6 +72,12 @@ X402_FACILITATOR_URL = "https://x402.org/facilitator"
 X402_RESOURCE_BASE_URL = "https://billing.flatwrite.md"
 X402_DEPOSIT_ADDRESS = ""
 
+# Stripe Checkout (card rail: buying credit packs). Empty means the
+# worker builds the URLs from the request origin / PUBLIC_BASE_URL,
+# with the literal {CHECKOUT_SESSION_ID} template Stripe requires.
+STRIPE_CHECKOUT_SUCCESS_URL = ""
+STRIPE_CHECKOUT_CANCEL_URL = ""
+
 # Workers Logs (free tier).
 [observability]
 enabled = true
@@ -75,6 +93,7 @@ local = true
 #   API_KEY                   — server-to-server key callers send in X-Api-Key.
 #   METRONOME_API_TOKEN       — Metronome bearer token.
 #   STRIPE_SECRET_KEY         — Stripe secret key (machine payments).
+#   STRIPE_WEBHOOK_SECRET     — Checkout webhook signing secret (whsec_...).
 #   CDP_API_KEY_ID            — Coinbase Developer Platform facilitator key id.
 #   CDP_API_KEY_SECRET        — Coinbase Developer Platform facilitator secret.
 #
