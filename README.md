@@ -23,6 +23,8 @@ Local files are converted in your browser; their bytes do not leave your device.
 
 Sharing is the deliberate exception: the markdown and style settings are sent to the paste service FlatWrite uses so the link can be opened elsewhere. Shared links may expire, so do not treat them as private or permanent storage.
 
+The metered PDF service is the second exception, and it only applies when an agent asks for a server-rendered PDF: the markdown is sent to the renderer, the delivered file is held in object storage for a short window, and the link that fetches it expires with that window. Nothing is kept afterwards.
+
 ## Limits
 
 - Text-based PDFs are supported; scanned or image-only PDFs are not converted.
@@ -54,6 +56,7 @@ FlatWrite also exposes renderer, conversion, sharing, assist, and MCP interfaces
 - [TECH-SPEC.md](./TECH-SPEC.md) — architecture and engineering decisions
 - [openapi.yaml](./openapi.yaml) — HTTP API specification
 - [mcp/MCP.md](./mcp/MCP.md) — MCP tools and authentication
+- [AGENT-PDF-CONTRACT.md](./AGENT-PDF-CONTRACT.md) — the metered PDF service: tools, meter, and billing
 - [docs/MORPH-ASSIST.md](./docs/MORPH-ASSIST.md) — AI-assist service
 
 ```bash
@@ -62,6 +65,18 @@ curl -X POST https://render.flatwrite.md/render \
   -H 'X-Api-Key: ***' \
   -d '{"markdown":"# Hello, FlatWrite"}'
 ```
+
+### Producing a PDF from an agent
+
+The MCP server exposes four tools for turning markdown into a finished PDF:
+`open_project` quotes a deterministic price, `check_pdf_layout` reports what
+is wrong with the pagination (free, and repeatable), `render_pdf` delivers the
+file, and `abandon_project` closes the project for nothing. Iteration is free;
+a document is charged once, when the PDF is delivered.
+
+The [skill](./skills/flatwrite-pdf/SKILL.md) teaches an agent how to use
+them well — structure, table chunking, column widths, page breaks, and how to
+read the layout findings.
 
 ## License
 

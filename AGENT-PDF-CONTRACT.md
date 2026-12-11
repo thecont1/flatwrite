@@ -1,0 +1,331 @@
+# Agent PDF contract
+
+**Status:** v1, agreed 11 December 2026. Implements Phase 0 of `PLAN-agent-pdf.md`.
+This file is the source of truth for tool behaviour. The skill, the MCP surfaces and the billing worker all conform to it.
+
+---
+
+## 1. Terminology
+
+| Term | Meaning |
+|---|---|
+| **Project** | One document being worked on. Owns the markdown, the style, the pass history and the quote. |
+| **Pass** | One layout attempt: a content pass (markdown or content changed) or a style pass (typography or geometry changed). |
+| **Quote** | The committed maximum price of a project, computed from complexity at open. |
+| **Delivery** | The moment PDF bytes are handed to the caller. The only billable event. |
+| **Report** | The layout report describing where blocks landed. Free. |
+| **Abandonment** | Explicit abandon, or TTL expiry. Voids the project. Charges nothing. |
+
+Two rules everything else follows from:
+
+1. **Nothing is charged until the PDF leaves the building.**
+2. **Iteration is free.** The price is for the finished document's complexity, not for the number of attempts.
+
+---
+
+## 2. Tools
+
+Four operations. Free operations return a report and never any part of the PDF.
+
+### `open_project`
+
+**Input**
+
+```ts
+{
+  markdown: string,              // required, non-empty
+  style?: {                      // optional; same fields as render_markdown
+    fontFamily?, fontSize?, fontWeight?, lineHeight?,
+    docEngine?, pageSize?, orientation?, marginsLR?, marginsTB?, footer?
+  }
+}
+```
+
+**Output**
+
+```ts
+{
+  ok: true,
+  projectId: string,
+  quote: {
+    units: number,               // complexity units
+    amount: number,              // minor units (cents)
+    currency: "usd",
+    breakdown: { pages, tableRows, mathExpressions, images, codeBlocks, stylePasses, contentPasses },
+    pageCountSource: "paginated" | "estimated"
+  },
+  ceiling: {
+    units: number,               // the most this project can ever cost
+    amount: number,
+    currency: "usd"
+  },
+  allowance: { maxPasses: number, maxUnits: number, stylePasses: number, contentPasses: number },
+  expiresAt: string,             // ISO 8601
+  warnings: string[]
+}
+```
+
+Opens a project, runs one pagination to get the authoritative page count, and commits a quote and a ceiling. The quote prices the document's own complexity; the ceiling is the maximum the project can cost without a re-quote — the quote plus the iteration allowance. The bill at delivery is what was actually used, and never more than the ceiling. **Free.** Gated: an account caller must be able to cover the ceiling (credit balance at or above `ceiling.amount`, or a payment method on file). An anonymous caller is admitted without a balance but at a tighter rate cap.
+
+### `check_pdf_layout`
+
+**Input**
+
+```ts
+{
+  projectId: string,             // required
+  markdown?: string,             // content pass
+  style?: { ... }                // style pass
+}
+```
+
+**Output**
+
+```ts
+{
+  ok: true,
+  projectId: string,
+  report: LayoutReport,
+  findings: LintFinding[],
+  runningTotal: { units, amount, currency },
+  passCount: number,
+  reQuote?: { units, amount, currency }   // present only when the allowance was exceeded
+}
+```
+
+Lays the document out and reports. **Free.** Never returns page images, HTML, or anything a human could use in place of the PDF. If the pass allowance is exceeded, the response carries a `reQuote`; the caller must accept it before the next pass. Re-quoting never bills.
+
+### `render_pdf`
+
+**Input**
+
+```ts
+{
+  projectId: string,
+  markdown?: string,             // optional final content pass
+  style?: { ... },
+  filename?: string              // suggested name; sanitised
+}
+```
+
+**Output**
+
+```ts
+{
+  ok: true,
+  projectId: string,
+  artifact: {
+    url: string,                 // signed URL, short TTL
+    sha256: string,
+    bytes: number,
+    pages: number,
+    pageSize: string
+  },
+  report: LayoutReport,
+  findings: LintFinding[],
+  receipt: {
+    eventId: string,             // projectId + renderer version
+    units: number,
+    amount: number,
+    currency: "usd",
+    remainingCredits?: number,   // accounts only
+    rail: "meter" | "x402"
+  }
+}
+```
+
+The only billable call. For account callers: one Metronome usage event, one drawdown from the prepaid balance. For anonymous callers: the first response is HTTP 402 carrying the price; the caller pays USDC on Base and retries with the payment authorisation, and receives the PDF on the retry. A project that is never delivered charges nothing on either rail.
+
+### `abandon_project`
+
+**Input:** `{ projectId: string }`
+**Output:** `{ ok: true, projectId, voided: true, charged: false }`
+
+Free. Explicit abandonment. TTL expiry is treated identically and happens without a call.
+
+---
+
+## 3. The meter
+
+```
+units = pages
+      + TABLE_ROW     × tableRows
+      + MATH          × mathExpressions
+      + IMAGE         × images
+      + CODE_BLOCK    × codeBlocks
+      + STYLE_PASS    × stylePasses
+      + CONTENT_PASS  × contentPasses
+
+amount = round(units × ratePerUnit)     // minor units
+```
+
+- **Deterministic.** Same input, same units, same amount. No wall-clock, no browser time, no machine-dependent input ever enters the computation.
+- **The page count is the paginated count.** The `pages` term in the quote must be the number of pages the document actually lays out to, measured by pagination. A heuristic word-count estimate is a fallback for a pre-pagination preview only, and any quote computed from one must say so with `pageCountSource: "estimated"`. A quote that guesses the page count cannot price a lengthy document honestly, which is the whole point of the meter.
+- **The quote is a floor; the ceiling is the commitment.** At open, the quote prices the document's own complexity and the ceiling adds the iteration allowance on top. The bill at delivery is the units actually used, which is at or below the ceiling. The agent therefore always knows the maximum before it commits, and a project that iterates less than it was allowed pays less.
+- **A content pass re-prices the document.** If a content pass changes the markdown, the document's complexity is measured again from the new text and the running total moves with it — so a document that grows from six pages to sixty during iteration costs what it now is, not what it was when the project opened. A style pass changes the typography, not the document, so it never re-prices the content. The running total is always derived from the current document plus the passes taken, never accumulated in place, so a re-price cannot leave a stale residue behind.
+- **Explainable.** `breakdown` must sum to `units` and is returned in every response, so an agent can always answer "why does this cost what it costs".
+- **Weights live in one place** (`core/meter.js`) and are calibrated offline against measured browser time over a fixture corpus. Browser seconds are an input to calibration, never to a bill.
+- **One unit price on both rails.** Account holders and anonymous agents pay the same per unit. Credits are sold in packs at the same unit rate; the value of an account is auto-recharge, receipts and invoicing, not a discount.
+- **Rate per unit** is set per deployment. The default until calibrated is expressed in minor units per unit.
+
+---
+
+## 4. Project lifecycle
+
+```
+            openProject
+                 │
+                 ▼
+               OPEN ──────────────────────────────┐
+                 │                                │
+   recordPass ───┤  (free; may trigger reQuote)  │
+                 │                                │
+   deliverProject│                                │ abandonProject / expireProject
+                 ▼                                ▼
+            DELIVERED                          ABANDONED / EXPIRED
+            (billable)                         (void, not billable)
+```
+
+- `expiresAt` is set at open (default 24 hours). Expiry is abandonment: the pending ledger is voided, no billable event is produced, and any stored bytes are deleted.
+- Illegal transitions throw. A delivered or abandoned project cannot be reopened; further work means a new project.
+- `eventId` is derived from `projectId` plus the renderer version, so re-delivering the same project cannot double-bill.
+- Pending usage is never sent to Metronome. The project ledger is the source of truth; Metronome sees exactly one usage event per delivered project.
+
+---
+
+## 5. Billing
+
+**Metronome (account holders).** One billable metric whose unit is a complexity unit, with dimensional properties (pages, blocks, passes, engine, renderer version). Rate card prices the unit. A prepaid commit funds the balance, draws down in real time, and auto-recharges below a threshold. Entitlement is driven by webhook; the service cuts off at zero balance.
+
+**Stripe x402 (anonymous agents).** The delivery call returns HTTP 402 with a challenge carrying the exact price. The agent pays USDC on Base, the facilitator settles, Stripe records a PaymentIntent in `transaction_verification` mode, and the retry delivers the PDF. Requires the Stablecoins payment method configuration dedicated to machine payments.
+
+**Both rails land in one Stripe ledger.** x402's 0.01 USDC floor suits per-unit pricing; the card rail (MPP) has a 0.50 floor and is therefore for credit top-ups only, not for individual deliveries.
+
+---
+
+## 6. Layout report and lint codes
+
+The report is the product of the layout pass, and it is what lets an agent fix pagination instead of guessing.
+
+```ts
+interface LayoutReport {
+  pages: Array<{
+    index: number,
+    blocks: Array<{ type, text, headingLevel?, fontIssues?: string[] }>,
+    whitespaceRatio: number,
+    overflow: boolean
+  }>,
+  splitBlocks: number[],
+  orphanedHeadings: number[],
+  tableContinuations: Array<{ tableIndex: number, page: number, headerRepeated: boolean }>
+}
+
+interface LintFinding {
+  code: string,       // one of the codes below
+  severity: "error" | "warning" | "info",
+  page?: number,
+  blockIndex?: number,
+  message: string,
+  fix?: string        // an actionable instruction for the agent
+}
+```
+
+| Code | Severity | Meaning |
+|---|---|---|
+| `FALLBACK_FONT` | error | Text is set in a face outside the bundled family — a bold or italic the inventory does not ship. |
+| `GLYPH_UNCOVERED` | error | A character (typically ₹) is outside the bundled unicode coverage, so the browser substitutes another font. |
+| `SPLIT_PARAGRAPH` | warning | A paragraph spans a page boundary. |
+| `ORPHANED_HEADING` | warning | A heading is the last block on a page. |
+| `TABLE_HEADER_NOT_REPEATED` | warning | A table continues onto a new page without its header row repeating. |
+| `OVERFLOW` | error | Content extends beyond the page content box. |
+| `EXCESS_WHITESPACE` | info | A page ends early because the next block would not fit. |
+
+`FALLBACK_FONT` and `GLYPH_UNCOVERED` are errors because they mean the delivered document is not the document that was designed. The rest are advisory and actionable.
+
+---
+
+## 7. Errors
+
+The existing envelope is preserved: `{ ok: false, error: { code, message, retryable } }`.
+
+| Code | Status | Retryable | Meaning |
+|---|---:|---|---|
+| `INVALID_INPUT` | 400 | no | A required argument is missing or empty. |
+| `INVALID_MARKDOWN` | 400 | no | The markdown cannot be parsed. |
+| `UNSUPPORTED_ENGINE` | 400 | no | The requested document engine is not available. |
+| `PROJECT_NOT_FOUND` | 404 | no | Unknown project ID. |
+| `PROJECT_CLOSED` | 409 | no | The project is already delivered, abandoned or expired. |
+| `QUOTE_EXPIRED` | 409 | no | The quote is stale; re-open the project. |
+| `PASS_ALLOWANCE_EXCEEDED` | 409 | no | The allowance is exhausted and no re-quote was accepted. |
+| `INSUFFICIENT_CREDITS` | 402 | yes | The balance cannot cover the quote. |
+| `PAYMENT_REQUIRED` | 402 | yes | An x402 challenge is attached. |
+| `TOO_MANY_PAGES` | 413 | no | The document exceeds the page cap. |
+| `RATE_LIMITED` | 429 | yes | The caller's cap was hit. |
+| `RENDER_FAILED` | 500 | maybe | The renderer could not produce a PDF. Not billed. |
+| `GLYPH_UNSUPPORTED` | 422 | no | The document needs a script or symbol the bundled fonts do not cover, and no fallback was authorised. |
+
+---
+
+## 8. Auth matrix
+
+| Surface | `render_pdf` | `check_pdf_layout` | `open_project` |
+|---|---|---|---|
+| Account API key (bound to a Metronome customer) | allowed | allowed | allowed |
+| x402 payment authorisation | allowed on the delivery call | allowed | allowed |
+| `X-Mcp-Token` (60-second, origin-minted) | **not allowed** | not allowed | not allowed |
+| Browser session via WebMCP | not allowed | not allowed | not allowed |
+
+The browser tier stays free, and the free HTML render stays free. The paid product is the finished, verified PDF.
+
+---
+
+## 9. Caps
+
+| Limit | Account | Anonymous |
+|---|---:|---:|
+| Passes per project (before re-quote) | 20 | 20 |
+| Iteration allowance per project (complexity units) | 10 | 10 |
+| Layout checks per minute | 30 | 6 |
+| Open projects per caller | 5 | 2 |
+| Project TTL | 24 h | 24 h |
+| Pages per document | 200 | 200 |
+
+These are the only protection between the service and an agent looping previews forever. The exposure is concurrency, not browser hours: browsers cost $2 each per month after the ten included, and a session held by a looping agent is a session not serving a paying one.
+
+---
+
+## 10. Determinism and versioning
+
+- The renderer version string is part of `eventId` and part of every report. Changing the renderer changes the version, which changes the identity of a delivery.
+- Identical input, style and renderer version must produce identical PDF bytes. This is what makes the idempotency guarantee real, and it is why the engines are version-pinned.
+- Delivered bytes are held in object storage with a short TTL and served from a signed URL. The PDF is never returned inline in a tool result.
+
+---
+
+## 11. The markdown vocabulary
+
+Three pagination primitives exist in the markdown source. They are the agent's only layout controls, and all three are ignored outside paginated output.
+
+| Syntax | Meaning |
+|---|---|
+| `<fw-break lines="N" />` | Insert N line-heights of space. N is clamped to 0–24. Depends on the exact content above it, so a single added word invalidates it — use it only as a last resort. |
+| `<fw-pagebreak />` | Hard break: the next content starts on a new page. Self-closing, no attributes. |
+| `<!-- fw-cols: 14,56,30 -->` | Column widths for the table immediately below, as percentages. Values are relative and normalised to 100. A malformed value, a non-positive number, or a count that does not match the table's columns is ignored silently and the table keeps its default layout. |
+
+**The engine caveat that matters.** The Paged.js engine does not repeat table header rows on continuation pages; Vivliostyle does. When a document contains a table and the active engine is `pagedjs`, the render returns a `table_header_repeat_unsupported` warning. The agent's options are to switch to `vivliostyle` or to split the table so that each chunk carries its own header row.
+
+## 12. Glyph coverage
+
+Eight families are bundled, each with a roman face, an italic face where the upstream project has one, and currency faces for the codepoints the family actually carries.
+
+The rupee sign (U+20B9) is covered for **every** family. Three families — Lora, Lato and JetBrains Mono — have no rupee upstream, and no subsetting can add a glyph the source does not have, so they borrow it from a shared one-glyph face (a serif cut for Lora, a sans cut for the others). The result is that a rupee renders identically on every machine, which is the property that matters.
+
+Scripts outside the bundled coverage — Indic languages, most CJK, most emoji — are **not** covered. A document that needs them is reported with a `GLYPH_UNCOVERED` finding rather than silently rendered with a substituted font. The agent's response is to tell the user, not to deliver the document.
+
+## 13. What the skill may rely on
+
+- The free operations return a report good enough to act on; a second guess is never needed.
+- The report's findings carry a `fix` string, so the loop is "read finding, apply fix, check again".
+- Iteration is free, so the correct behaviour is to iterate until the findings are clean, then deliver once.
+- Abandoning is free, so a caller that decides not to proceed simply stops; there is no cost to walk away.
+- The price cannot change without a re-quote appearing in a response.
