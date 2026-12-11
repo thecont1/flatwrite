@@ -178,6 +178,31 @@ The free app shows the agent path — an MCP config snippet — without degradin
 
 ---
 
+## Demo deployment
+
+The buildathon demo does **not** need Cloudflare. That is the decision that settles most of the deployment question: the PDF renders on the presenter's machine under Playwright, and the only remote dependency is Stripe. A hosted render farm would add an account, a binding and a cold-start risk on the day, in exchange for nothing a judge can see.
+
+**Topology**
+
+| Piece | Where it runs | Why |
+|---|---|---|
+| Render service (`scripts/render-service.mjs`) | localhost, Chromium via Playwright | Deterministic, no deployment, and the PDF is really produced |
+| Billing service (`scripts/billing-service.mjs`) | localhost, the Worker behind a small adapter | Same code as production, with stand-ins for the Durable Object and R2 |
+| MCP server | stdio, on the same machine | The agent calls the tools over the local services |
+| Metering and money | Stripe **sandbox** + a Metronome workspace | The live rails the brief asks for |
+
+**Stripe, in test mode** — create a customer, add the test card `4242 4242 4242 4242`, and run one Checkout session for a credit pack so there is a real payment to show. That is the "charge the card once" moment.
+
+**Metronome** — a billable metric summing `units` filtered on `event_type = flatwrite_pdf_delivery`; a usage product and a rate card at the unit price; a customer linked to the Stripe customer; a contract with the rate card and a prepaid commit for the pack. The auto-recharge threshold is optional for a demo.
+
+**The service** — `FLATWRITE_DRY_RUN=false` with `METRONOME_API_TOKEN`, `METRONOME_BILLABLE_METRIC_ID` and `METRONOME_CUSTOMERS`, then `node scripts/billing-service.mjs` and `node scripts/render-service.mjs`. The adapter publishes its own artifact URL, so a delivered document is a link the presenter can click.
+
+**What the demo shows, in order:** the agent opens a project and gets the rate, the estimate and the budget → it checks the layout, reads the findings, fixes them and checks again while the meter climbs → it delivers once and gets a receipt and a link → the PDF opens → the Stripe dashboard shows the payment and the metered usage on the invoice.
+
+**Engine for the demo:** Vivliostyle. The layout report and the text-layer gate both show Paged.js losing words on a document with headings near a page boundary, where Vivliostyle loses none.
+
+**Out of the demo:** the x402 rail (it works, but it is not the card path the brief asks for), production deployment, and the ledger view.
+
 ## 6. Risks and unknowns
 
 - **Bold fallback — resolved.** It was never the weight axis: Chromium instances the variable fonts. The system fallback was the rupee glyph, which three families have no upstream source for.
@@ -188,7 +213,8 @@ The free app shows the agent path — an MCP config snippet — without degradin
 - **Metronome adjustments.** Do not design around voiding ingested events. Keep the project ledger authoritative.
 - **x402 and India.** USDC receipts raise GST and FEMA questions. A business decision, not an implementation detail.
 - **Free-iteration abuse.** With no price guardrail, caps are the only protection, and the exposure is concurrency: browsers are $2 each per month after the ten included.
-- **Deployment.** Nothing is deployed. The billing worker needs a Cloudflare account with a Durable Object namespace and an R2 bucket; the render service needs Browser Rendering; Stripe needs the machine-payments payment method configuration; Metronome needs the billable metric, rate card and prepaid commit.
+- **Deployment.** Settled for the demo in the section above: localhost services plus a Stripe sandbox and a Metronome workspace. Production still needs a Cloudflare account with a Durable Object namespace, R2 and Browser Rendering, and the Metronome objects.
+- **Paged.js loses text.** With the pagination invariants in place, Paged.js clips a paragraph that follows a heading near a page boundary — 8.6% of the words missing in the demo fixture, where Vivliostyle loses none. The lint catches it; the skill now tells the agent to default to Vivliostyle. The underlying Paged.js behaviour is not yet fixed.
 
 ---
 

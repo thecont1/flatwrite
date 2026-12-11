@@ -66,8 +66,9 @@ Tables are where documents break. Work through this list:
 - **Turn the footer on** for anything longer than one page. A six-page filing without page numbers is not finished.
 - **Choose geometry for the content.** A wide table wants landscape. A long letter wants portrait with normal margins. Narrow margins buy you rows; wide margins buy you calm.
 
-### Typography
+### Typography and engine
 
+- **Default to `docEngine: "vivliostyle"`.** It repeats table header rows on continuation pages and honours the widow, orphan and heading rules exactly. Paged.js is faster but it does not repeat headers, and on a document with headings near a page boundary it can **clip a paragraph** — the layout report will show `OVERFLOW` and the delivered PDF will be missing words. Use Paged.js only for short, table-free notes, and check the findings before you deliver.
 - **Pick the family for the document, not for the mood.** Lora for letters and long prose, Merriweather for dense reading, Playfair Display for formal statements, JetBrains Mono for technical material.
 - **Set the size and weight once.** Adjusting the size after the fact re-paginates everything and invalidates any spacing you added.
 
