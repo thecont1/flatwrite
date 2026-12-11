@@ -1,6 +1,6 @@
 # FlatWrite — metered agent PDF: plan
 
-**Status:** in execution. Phases 0–6 are built. Phase 7 is partly done (the price endpoint, the privacy exception and the skill are in place; the ledger view and the free-app discovery surface are not).
+**Status:** in execution. Phases 0–6 are built. Phase 7 is partly done (the price endpoint, the privacy exception and the skill are in place; the ledger view and the free-app discovery surface are not). **12 Dec update:** the card rail for the showcase is built — Stripe Checkout credit packs, a signature-verified `checkout.session.completed` webhook funding a per-customer credits ledger (idempotent on the session id), and delivery spend against it (`test/stripe-checkout.test.js`, 9 tests). Live activation still needs the Stripe sandbox and Metronome workspace to be created; see `docs/buildathon-demo.md`.
 **Started:** 11 December 2026.
 **Owner:** Mahesh Shantaram.
 **Contract:** `AGENT-PDF-CONTRACT.md` is the source of truth for tool behaviour. Where this plan and the contract disagree, the contract wins.
