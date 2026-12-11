@@ -36,7 +36,7 @@ const {
   STATES,
   openProject,
   recordPass,
-  acceptReQuote,
+  raiseBudget,
   deliverProject,
   abandonProject,
   expireProject,
@@ -47,8 +47,7 @@ const {
   sha256Hex,
   ProjectError,
   DEFAULT_TTL_MS,
-  DEFAULT_PASS_ALLOWANCE,
-  DEFAULT_ALLOWANCE_UNITS,
+  DEFAULT_BUDGET_MINOR_UNITS,
 } = projectCore;
 
 const { quote: priceQuote, computeComplexity } = meter;
@@ -73,15 +72,28 @@ function open(overrides = {}) {
 }
 
 describe("openProject", () => {
-  test("starts OPEN, with a TTL and a ceiling above the quoted price", () => {
+  test("starts OPEN, with a rate, an estimate and a budget", () => {
     const p = open();
     expect(p.state).toBe(STATES.OPEN);
     expect(p.expiresAt).toBe(NOW + 60_000);
     expect(p.units).toBe(4);
     expect(p.baseUnits).toBe(4);
-    expect(p.ceiling.units).toBe(4 + DEFAULT_ALLOWANCE_UNITS);
-    expect(p.ceiling.amount).toBeGreaterThan(p.quote.amount);
-    expect(p.passAllowance).toBe(DEFAULT_PASS_ALLOWANCE);
+    // The estimate prices the document; it is not a promise about the total.
+    expect(p.estimate.units).toBe(4);
+    expect(p.estimate.amount).toBe(8);
+    // The budget is the work limit, not a prediction.
+    expect(p.budget.amount).toBe(DEFAULT_BUDGET_MINOR_UNITS);
+    expect(p.budget.units).toBe(DEFAULT_BUDGET_MINOR_UNITS / 2);
+    expect(p.rate.perUnit).toBe(2);
+  });
+
+  test("a document that alone exceeds the budget cannot be opened", () => {
+    expect(() => open({ budgetAmount: 4 })).toThrow(ProjectError);
+    try {
+      open({ budgetAmount: 4 });
+    } catch (err) {
+      expect(err.code).toBe("BUDGET_EXCEEDED");
+    }
   });
 
   test("the default TTL is 24 hours", () => {
@@ -137,47 +149,42 @@ describe("recordPass", () => {
     expect(pendingUsage(p).billable).toBe(false);
   });
 
-  test("returns no re-quote while the project is inside its allowance", () => {
-    const p = open();
+  test("the meter runs while the budget lasts", () => {
+    const p = open({ budgetAmount: 40 });
     const result = recordPass(p, { kind: "content", now: NOW + 1 });
-    expect(result.reQuote).toBeUndefined();
-    expect(result.project.pendingReQuote).toBe(null);
-  });
-
-  test("exceeding the allowance produces a re-quote, not a bill", () => {
-    const p = open({ allowanceUnits: 0 });
-    const result = recordPass(p, { kind: "content", now: NOW + 1 });
-
-    expect(result.reQuote).toBeDefined();
-    expect(result.reQuote.units).toBe(5);
-    expect(result.reQuote.amount).toBe(10);
-    // Still not a bill.
+    expect(result.project.units).toBe(5);
     expect(result.project.billableLedger.length).toBe(0);
-    expect(getBillableEvent(result.project)).toBe(null);
-    expect(result.project.pendingReQuote).toEqual(result.reQuote);
   });
 
-  test("the re-quote raises the ceiling and can be accepted", () => {
-    const p = open({ allowanceUnits: 0 });
-    const triggered = recordPass(p, { kind: "content", now: NOW + 1 }).project;
-
-    expect(triggered.ceiling.units).toBe(4); // unchanged until accepted
-
-    const accepted = acceptReQuote(triggered, { now: NOW + 2 });
-    expect(accepted.ceiling.units).toBe(triggered.pendingReQuote.units);
-    expect(accepted.pendingReQuote).toBe(null);
-    expect(accepted.passAllowance).toBeGreaterThan(triggered.passes);
-  });
-
-  test("delivery is blocked while a re-quote is pending", () => {
-    const p = open({ allowanceUnits: 0 });
-    const triggered = recordPass(p, { kind: "content", now: NOW + 1 }).project;
-    expect(() => deliverProject(triggered, { now: NOW + 2 })).toThrow(ProjectError);
+  test("a pass that would exceed the budget is refused, like a declined card", () => {
+    const p = open({ budgetAmount: 8 }); // 4 units of work
+    // The document alone costs 8 minor units; a content pass would take
+    // the total to 10.
+    expect(() => recordPass(p, { kind: "content", now: NOW + 1 })).toThrow(ProjectError);
     try {
-      deliverProject(triggered, { now: NOW + 2 });
+      recordPass(p, { kind: "content", now: NOW + 1 });
     } catch (err) {
-      expect(err.code).toBe("RE_QUOTE_REQUIRED");
+      expect(err.code).toBe("BUDGET_EXCEEDED");
+      expect(err.message).toContain("budget");
     }
+    // Nothing was recorded: the refused pass did not happen.
+    expect(p.units).toBe(4);
+    expect(p.passes).toBe(0);
+  });
+
+  test("raising the budget lets the meter continue", () => {
+    const p = open({ budgetAmount: 8 });
+    expect(() => recordPass(p, { kind: "content", now: NOW + 1 })).toThrow(ProjectError);
+
+    const raised = raiseBudget(p, { budgetAmount: 100, now: NOW + 2 });
+    expect(raised.budget.amount).toBe(100);
+    const next = recordPass(raised, { kind: "content", now: NOW + 3 });
+    expect(next.project.units).toBe(5);
+  });
+
+  test("the budget can only be raised, never lowered", () => {
+    const p = open({ budgetAmount: 100 });
+    expect(() => raiseBudget(p, { budgetAmount: 10, now: NOW + 1 })).toThrow(ProjectError);
   });
 
   test("rejects an unknown pass kind and a pass on a closed project", () => {
@@ -258,13 +265,14 @@ describe("deliverProject", () => {
     expect(billableEventId("proj_1", "1")).not.toBe(billableEventId("proj_2", "1"));
   });
 
-  test("the bill never exceeds the ceiling the agent agreed to", () => {
-    const p = open({ allowanceUnits: 0 });
-    const triggered = recordPass(p, { kind: "content", now: NOW + 1 }).project;
-    const accepted = acceptReQuote(triggered, { now: NOW + 2 });
+  test("the bill never exceeds the budget", () => {
+    const p = open({ budgetAmount: 100 });
+    const metered = recordPass(p, { kind: "content", now: NOW + 1 }).project;
 
-    const { event } = deliverProject(accepted, { now: NOW + 3 });
-    expect(event.amount).toBeLessThanOrEqual(accepted.ceiling.amount);
+    const { event } = deliverProject(metered, { now: NOW + 3 });
+    expect(event.amount).toBeLessThanOrEqual(metered.budget.amount);
+    // The metered total is what is billed — not the estimate.
+    expect(event.amount).toBeGreaterThan(metered.estimate.amount);
   });
 
   test("expired-then-delivered is rejected", () => {
@@ -392,11 +400,11 @@ describe("the full walk", () => {
     expect(event.eventId).toBe(billableEventId("proj_1", "1"));
   });
 
-  test("the quote the agent saw is the price it pays when it does not iterate", () => {
+  test("a project that does not iterate is billed the estimate", () => {
     const p = open();
     const { event } = deliverProject(p, { now: NOW + 1 });
-    expect(event.amount).toBe(p.quote.amount);
-    expect(event.amount).toBeLessThanOrEqual(p.ceiling.amount);
+    expect(event.amount).toBe(p.estimate.amount);
+    expect(event.amount).toBeLessThanOrEqual(p.budget.amount);
   });
 
   test("complexity units and the quote agree end to end", () => {
@@ -480,8 +488,8 @@ describe("billing worker — DRY_RUN, no credentials", () => {
     expect(opened.status).toBe(201);
     const openedBody = await opened.json();
     expect(openedBody.project.state).toBe("OPEN");
-    expect(openedBody.project.quote.amount).toBeGreaterThan(0);
-    expect(openedBody.ceiling.amount).toBeGreaterThan(openedBody.project.quote.amount);
+    expect(openedBody.project.estimate.amount).toBeGreaterThan(0);
+    expect(openedBody.budget.amount).toBeGreaterThan(openedBody.project.estimate.amount);
 
     const passed = await post("/pass", { kind: "style" });
     expect(passed.status).toBe(200);
@@ -593,18 +601,15 @@ describe("a content pass re-prices the document", () => {
     expect(next.units).toBe(project.baseUnits + meter.WEIGHTS.STYLE_PASS);
   });
 
-  test("a content pass that grows the document past the ceiling asks for a re-quote", () => {
-    const project = open();
+  test("a content pass that grows the document past the budget is refused", () => {
+    const project = open({ budgetAmount: 100 }); // 50 units of work
     const grown = computeComplexity({ pages: 200 }).units;
 
-    const { reQuote } = recordPass(project, {
+    expect(() => recordPass(project, {
       kind: "content",
       now: NOW + 1000,
       document: { units: grown },
-    });
-
-    expect(reQuote).toBeTruthy();
-    expect(reQuote.units).toBeGreaterThan(project.ceiling.units);
+    })).toThrow(ProjectError);
   });
 
   test("the running total is derived, never accumulated in place", () => {
@@ -717,7 +722,7 @@ describe("the billing worker over HTTP", () => {
     expect(opened.status).toBe(201);
     const openedBody = await opened.json();
     expect(openedBody.created).toBe(true);
-    expect(openedBody.ceiling.amount).toBeGreaterThanOrEqual(openedBody.quote.amount);
+    expect(openedBody.budget.amount).toBeGreaterThanOrEqual(openedBody.estimate.amount);
 
     const passed = await call("/projects/http_1/passes", { method: "POST", body: { kind: "style" } });
     expect(passed.status).toBe(200);

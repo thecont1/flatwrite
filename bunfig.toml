@@ -1,0 +1,9 @@
+# Bun test configuration.
+#
+# Several suites drive a real browser to render and print a PDF, which
+# takes seconds rather than milliseconds — the metered PDF flow test
+# paginates a document, and the layout-report tests print one. The
+# default 5 s timeout is too tight for them under load, so the ceiling
+# is raised here rather than in every test call.
+[test]
+timeout = 30000

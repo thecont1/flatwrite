@@ -105,19 +105,43 @@ describe("the metered PDF tools", () => {
     expect(PDF_PROJECT_TOOLS.map((t) => t.name).sort()).toEqual(expected);
   });
 
-  test("open_project quotes a price and charges nothing", async () => {
+  test("open_project starts the meter and charges nothing", async () => {
     const result = await tools.get("open_project").handler({ markdown: MARKDOWN, footer: true });
     const data = result.structuredContent;
 
     expect(data.ok).toBe(true);
     expect(data.projectId).toBeTruthy();
-    expect(data.quote.amount).toBeGreaterThan(0);
-    expect(data.ceiling.amount).toBeGreaterThanOrEqual(data.quote.amount);
+    // The rate is deterministic; the estimate prices the document alone
+    // and is not a promise about the total.
+    expect(data.rate.perUnit).toBeGreaterThan(0);
+    expect(data.estimate.amount).toBeGreaterThan(0);
+    expect(data.estimate.breakdown).toBeTruthy();
+    // The budget is the work limit.
+    expect(data.budget.amount).toBeGreaterThan(data.estimate.amount);
     expect(data.pageCount).toBeGreaterThan(0);
-    // The page count is the paginated one, not a word-count guess.
     expect(data.pageCountSource).toBe("paginated");
     expect(data.billing).toBe("free");
-    expect(result.structuredContent.quote.breakdown).toBeTruthy();
+  });
+
+  test("the budget bounds the work: a pass past it is refused", async () => {
+    const opened = await tools.get("open_project").handler({ markdown: MARKDOWN, budget: 4 });
+    const projectId = opened.structuredContent.projectId;
+    expect(opened.structuredContent.budget.amount).toBe(4);
+
+    const refused = await tools.get("check_pdf_layout").handler({ projectId, markdown: MARKDOWN });
+    expect(refused.structuredContent.ok).toBe(false);
+    expect(refused.structuredContent.error.code).toBe("BUDGET_EXCEEDED");
+
+    // Raising the budget lets the meter continue.
+    const allowed = await tools.get("check_pdf_layout").handler({
+      projectId,
+      markdown: MARKDOWN,
+      budget: 500,
+    });
+    expect(allowed.structuredContent.ok).toBe(true);
+    expect(allowed.structuredContent.billed).toBe(false);
+
+    await tools.get("abandon_project").handler({ projectId });
   });
 
   test("check_pdf_layout reports findings and bills nothing", async () => {
@@ -136,6 +160,7 @@ describe("the metered PDF tools", () => {
     expect(data.report.pages.length).toBeGreaterThan(0);
     expect(data.runningTotal.units).toBeGreaterThanOrEqual(data.report.pages.length);
     expect(data.passCount).toBe(1);
+    expect(data.budget.amount).toBeGreaterThan(0);
 
     await tools.get("abandon_project").handler({ projectId });
   });

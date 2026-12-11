@@ -204,6 +204,9 @@ export function registerPdfProjectTools(server: McpServer, config: ServiceConfig
       pages: layout.payload.pageCount,
       customerId: config.customerId,
       rail: config.rail,
+      // The budget is the work limit. When the caller does not set one,
+      // the billing service falls back to its default.
+      budgetAmount: args.budget,
     }, config.apiKey ? { 'X-Api-Key': config.apiKey } : {});
 
     if (opened.status >= 400) {
@@ -218,11 +221,15 @@ export function registerPdfProjectTools(server: McpServer, config: ServiceConfig
     return okResult(
       {
         projectId,
-        quote: opened.payload.complexity && opened.payload.complexity.breakdown
-          ? { ...opened.payload.quote, breakdown: opened.payload.complexity.breakdown, formula: opened.payload.complexity.formula }
-          : opened.payload.quote,
-        ceiling: opened.payload.ceiling,
-        allowance: { maxPasses: 20, maxUnits: 10 },
+        rate: opened.payload.rate,
+        estimate: opened.payload.complexity && opened.payload.complexity.breakdown
+          ? {
+            ...opened.payload.estimate,
+            breakdown: opened.payload.complexity.breakdown,
+            formula: opened.payload.complexity.formula,
+          }
+          : opened.payload.estimate,
+        budget: opened.payload.budget,
         expiresAt: project.expiresAt,
         pageCount: layout.payload.pageCount,
         pageCountSource: (opened.payload.complexity && opened.payload.complexity.pageCountSource) || 'paginated',
@@ -231,7 +238,8 @@ export function registerPdfProjectTools(server: McpServer, config: ServiceConfig
         warnings: layout.payload.lint ? layout.payload.lint.warnings || [] : [],
         billing: 'free',
       },
-      `Project ${projectId} opened. Ceiling ${opened.payload.ceiling ? opened.payload.ceiling.formatted : ''}. ` +
+      `Project ${projectId} opened. The meter is running; the budget is ` +
+      `${opened.payload.budget ? opened.payload.budget.formatted : 'unset'}. ` +
       'Iteration is free until you deliver.',
     );
   });
@@ -254,6 +262,21 @@ export function registerPdfProjectTools(server: McpServer, config: ServiceConfig
       ? args.markdown
       : undefined;
 
+    // A higher `budget` on this call raises the project's work limit, so
+    // an agent that has run out of room can widen it and keep going.
+    if (Number.isFinite(Number(args.budget)) && Number(args.budget) > 0) {
+      const raised = await callService(
+        config.billingUrl,
+        `/projects/${encodeURIComponent(projectId)}/budget`,
+        { budgetAmount: Number(args.budget) },
+        config.apiKey ? { 'X-Api-Key': config.apiKey } : {},
+      );
+      if (raised.status >= 400) {
+        const payload = raised.payload || {};
+        return errorResult(payload.code || 'BUDGET_FAILED', payload.error || 'the budget could not be raised');
+      }
+    }
+
     const layout = await callService(config.renderUrl, '/layout', {
       ...(markdown !== undefined ? { markdown } : { markdown: currentMarkdown }),
       ...stylePayload(args),
@@ -273,7 +296,11 @@ export function registerPdfProjectTools(server: McpServer, config: ServiceConfig
     );
     if (passed.status >= 400) {
       const payload = passed.payload || {};
-      return errorResult(payload.code || 'PASS_FAILED', payload.error || 'the pass could not be recorded');
+      return errorResult(
+        payload.code || 'PASS_FAILED',
+        payload.error || 'the pass could not be recorded',
+        payload.code === 'BUDGET_EXCEEDED' ? { budget: payload.budget } : undefined,
+      );
     }
 
     const pending = passed.payload.pending || {};
@@ -284,7 +311,7 @@ export function registerPdfProjectTools(server: McpServer, config: ServiceConfig
         findings: layout.payload.lint ? layout.payload.lint.findings : [],
         runningTotal: { units: pending.units, amount: pending.amount, currency: pending.currency },
         passCount: pending.passes,
-        reQuote: passed.payload.reQuote || undefined,
+        budget: passed.payload.budget,
         billed: false,
       },
       `Checked. ${(layout.payload.lint && layout.payload.lint.summary) ? layout.payload.lint.summary.total : 0} finding(s). ` +

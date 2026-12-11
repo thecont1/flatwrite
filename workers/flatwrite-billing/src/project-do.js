@@ -37,7 +37,7 @@
  *
  * DRY RUN: with DRY_RUN=true (or with no credentials configured) the
  * worker boots, serves the whole lifecycle and produces every artefact
- * — quotes, re-quotes, 402 challenges, usage events, PaymentIntents —
+ * — rates, budgets, 402 challenges, usage events, PaymentIntents —
  * without making a single network call. The live paths are the same
  * code with the network calls uncommented.
  */
@@ -48,7 +48,7 @@ import meter from '../../../core/meter.js';
 const {
   openProject,
   recordPass,
-  acceptReQuote,
+  raiseBudget,
   deliverProject,
   abandonProject,
   expireProject,
@@ -523,8 +523,8 @@ export class ProjectDO {
           return await this.handleOpen(request);
         case 'pass':
           return await this.handlePass(request);
-        case 'accept':
-          return await this.handleAccept(request);
+        case 'budget':
+          return await this.handleBudget(request);
         case 'deliver':
           return await this.handleDeliver(request);
         case 'abandon':
@@ -591,8 +591,7 @@ export class ProjectDO {
         customerId: body.customerId,
         rail: body.rail,
         rendererVersion: body.rendererVersion,
-        allowanceUnits: body.allowanceUnits,
-        passAllowance: body.passAllowance,
+        budgetAmount: body.budgetAmount,
       }),
       pageCountSource,
     };
@@ -604,8 +603,9 @@ export class ProjectDO {
     return jsonResponse(201, {
       project: summarise(project),
       created: true,
-      quote: project.quote,
-      ceiling: project.ceiling,
+      rate: project.rate,
+      estimate: project.estimate,
+      budget: project.budget,
       complexity: {
         units: complexity.units,
         breakdown: complexity.breakdown,
@@ -641,24 +641,22 @@ export class ProjectDO {
     return jsonResponse(200, {
       project: summarise(next),
       pending: pendingUsage(next),
-      reQuote: result.reQuote || null,
+      budget: result.project.budget,
       // A pass is never a bill. This is here so the invariant is visible
       // in the response, not just in the rules.
       billed: false,
     });
   }
 
-  async handleAccept(request) {
+  async handleBudget(request) {
+    const body = await readJson(request);
     const project = await this.load();
     if (!project) {
       return jsonResponse(404, { error: 'no such project', code: 'NOT_FOUND' });
     }
-    const next = acceptReQuote(project, {});
+    const next = raiseBudget(project, { budgetAmount: body.budgetAmount, now: body.now });
     await this.save(next);
-    return jsonResponse(200, {
-      project: summarise(next),
-      ceiling: next.ceiling,
-    });
+    return jsonResponse(200, { project: summarise(next), budget: next.budget });
   }
 
   async handleDeliver(request) {
@@ -672,16 +670,8 @@ export class ProjectDO {
     if (isExpired(project, now)) {
       return jsonResponse(410, { error: 'project has expired', code: 'PROJECT_EXPIRED' });
     }
-    if (project.pendingReQuote) {
-      return jsonResponse(409, {
-        error: 'a re-quote is pending and must be accepted first',
-        code: 'RE_QUOTE_REQUIRED',
-        reQuote: project.pendingReQuote,
-      });
-    }
-
-    const priced = priceQuote(project.units, project.quote.ratePerUnit, {
-      currency: project.quote.currency,
+    const priced = priceQuote(project.units, project.rate.perUnit, {
+      currency: project.rate.currency,
     });
 
     // ── the x402 rail: payment first, bytes second ───────────────────
@@ -697,7 +687,7 @@ export class ProjectDO {
           projectId: project.id,
           occurredAt: now,
         },
-        { currency: project.quote.currency, rendererVersion: project.rendererVersion },
+        { currency: project.rate.currency, rendererVersion: project.rendererVersion },
       );
 
       if (!body.payment) {
@@ -784,7 +774,7 @@ export class ProjectDO {
     const metronome = createMetronomeAdapter(this.env);
     if (project.rail !== 'x402') {
       const ingest = await metronome.ingestUsageEvent(result.event, {
-        currency: project.quote.currency,
+        currency: project.rate.currency,
         rendererVersion: project.rendererVersion,
       });
       outbox.push({
@@ -809,9 +799,9 @@ export class ProjectDO {
       receipt: {
         eventId: result.event.eventId,
         amount: result.event.amount,
-        currency: project.quote.currency,
-        formatted: priceQuote(result.event.units, project.quote.ratePerUnit, {
-          currency: project.quote.currency,
+        currency: project.rate.currency,
+        formatted: priceQuote(result.event.units, project.rate.perUnit, {
+          currency: project.rate.currency,
         }).formatted,
       },
       pdf: pdfMeta,
@@ -957,10 +947,8 @@ function statusForCode(code) {
       return 409;
     case 'PROJECT_EXPIRED':
       return 410;
-    case 'RE_QUOTE_REQUIRED':
-      return 409;
-    case 'NO_RE_QUOTE':
-      return 409;
+    case 'BUDGET_EXCEEDED':
+      return 402;
     case 'CEILING_EXCEEDED':
       return 500;
     default:
@@ -976,8 +964,9 @@ function summarise(project) {
     customerId: project.customerId,
     rail: project.rail,
     rendererVersion: project.rendererVersion,
-    quote: project.quote,
-    ceiling: project.ceiling,
+    rate: project.rate,
+    estimate: project.estimate,
+    budget: project.budget,
     pageCountSource: project.pageCountSource || 'estimated',
     units: project.units,
     baseUnits: project.baseUnits,

@@ -24,9 +24,9 @@ const { WEIGHTS, quote: priceQuote, formatMinorAmount } = meter;
 /**
  * The project state machine.
  *
- * A project is one document, from the moment an agent opens it (and gets
- * a deterministic quote) to the moment it takes the PDF (and gets billed)
- * — or the moment it walks away (and gets billed nothing).
+ * A project is one document, from the moment an agent opens it and the
+ * meter starts, to the moment it takes the PDF and gets billed — or the
+ * moment it walks away and gets billed nothing.
  *
  *   OPEN ──────► DELIVERED   the only billable transition
  *     │
@@ -40,16 +40,29 @@ const { WEIGHTS, quote: priceQuote, formatMinorAmount } = meter;
  * workers/flatwrite-billing/src/project-do.js is the storage and the
  * single writer; this file is the rules, and nothing else.
  *
- * The two rules that matter commercially:
+ * The rules that matter commercially:
  *
- *   1. PENDING USAGE IS NOT BILLABLE. Iteration is free until delivery.
+ *   1. THE METER RUNS. There is no price to quote, because nobody can
+ *      know how much work the user will ask for once the agent starts
+ *      changing things. What is deterministic is the rate — core/meter.js
+ *      is a pure function of the document — not the total.
+ *
+ *   2. THE BUDGET IS THE LIMIT. A project may consume a bounded amount
+ *      of work, set by the caller (or by the wallet balance). A pass
+ *      that would take the running total past it is refused, the way a
+ *      cab stops when the card declines. There is no mid-ride
+ *      renegotiation.
+ *
+ *   3. PENDING USAGE IS NOT BILLABLE. Iteration is free until delivery.
  *      Every pass adds to a PENDING ledger. Nothing is billable until the
  *      project reaches DELIVERED.
  *
- *   2. A VOIDED PROJECT LEAVES NO TRACE. Abandonment and expiry both
+ *   4. A VOIDED PROJECT LEAVES NO TRACE. Abandonment and expiry both
  *      clear the pending ledger and leave the billable ledger empty.
  *      There is no negative event, no adjustment, no "credit note" —
- *      a project that was never delivered was never billed.
+ *      a project that was never delivered was never billed. The work it
+ *      consumed is absorbed, and that absorption is bounded by the
+ *      budget.
  */
 
 /** The four states. */
@@ -69,16 +82,15 @@ const PASS_KINDS = Object.freeze({
 /** Default project TTL: 24 hours (PLAN-agent-pdf.md §5, "Caps"). */
 const DEFAULT_TTL_MS = 24 * 60 * 60 * 1000;
 
-/** Default number of passes allowed under the opening quote (20). */
-const DEFAULT_PASS_ALLOWANCE = 20;
-
 /**
- * Default iteration allowance, in complexity units, that the opening
- * quote covers on top of the document's own complexity. The agent
- * commits to `document + allowance` and pays for what it used, up to
- * that ceiling. Exceeding it is a RE-QUOTE, never a surprise bill.
+ * Default budget, in minor units, when the caller does not set one.
+ *
+ * The wallet balance is the natural default — the meter stops when the
+ * money runs out — so the tools pass the caller's balance when they can.
+ * This is the fallback for a caller with no balance to read: $5.00 of
+ * work on one project.
  */
-const DEFAULT_ALLOWANCE_UNITS = 10;
+const DEFAULT_BUDGET_MINOR_UNITS = 500;
 
 /** Default renderer version, folded into the billable event id. */
 const DEFAULT_RENDERER_VERSION = '1';
@@ -209,22 +221,26 @@ function getBillableEvent(project) {
 /* ── the state machine ────────────────────────────────────────────────── */
 
 /**
- * Open a project and issue its quote.
+ * Open a project and start the meter.
  *
- * The quote is deterministic and comes from the caller (core/meter.js),
- * so the agent can compute the same number itself before committing.
- * The project adds an iteration allowance on top of it and records the
- * resulting ceiling — the maximum the agent can ever be charged for
- * this project without agreeing to a new quote.
+ * There is no price to quote. Nobody can know how much work the user
+ * will ask for once the agent starts changing things — the total
+ * depends on the route, and the route is not knowable in advance. What
+ * IS deterministic is the RATE: core/meter.js is a pure function of
+ * the document, so the same document always costs the same per unit.
+ *
+ * So the project gets three numbers, none of them a promise about the
+ * total: the rate, an estimate of what the document alone costs (a cab
+ * shows an estimate too, and it is not binding), and the budget — how
+ * much work this project may consume before it stops.
  *
  * @param {object} options
  * @param {string} options.id
  * @param {string} [options.markdown='']
  * @param {object} options.quote           - from meter.quote()
+ * @param {number} [options.budgetAmount]  - minor units; the work limit
  * @param {number} options.now             - epoch ms
  * @param {number} [options.ttlMs=86400000]
- * @param {number} [options.allowanceUnits=10]
- * @param {number} [options.passAllowance=20]
  * @param {string} [options.customerId='anonymous']
  * @param {string} [options.rendererVersion='1']
  * @param {string} [options.rail='metronome']
@@ -237,17 +253,21 @@ function openProject(options) {
   const now = requireTimestamp(opts.now, 'now');
   const ttlMs = opts.ttlMs == null ? DEFAULT_TTL_MS : requirePositive(opts.ttlMs, 'ttlMs');
   const markdown = typeof opts.markdown === 'string' ? opts.markdown : '';
-  const quote = normaliseQuote(opts.quote, DEFAULT_RATE_PER_UNIT);
+  const estimate = normaliseQuote(opts.quote, DEFAULT_RATE_PER_UNIT);
 
-  const allowanceUnits = opts.allowanceUnits == null
-    ? DEFAULT_ALLOWANCE_UNITS
-    : Math.max(0, Number(opts.allowanceUnits) || 0);
-  const passAllowance = opts.passAllowance == null
-    ? DEFAULT_PASS_ALLOWANCE
-    : Math.max(0, Math.floor(Number(opts.passAllowance) || 0));
+  const rate = estimate.ratePerUnit;
+  const budgetAmount = opts.budgetAmount == null
+    ? DEFAULT_BUDGET_MINOR_UNITS
+    : Math.max(0, Math.floor(Number(opts.budgetAmount) || 0));
+  // A free rate has no money limit, so the budget is unlimited in units.
+  const budgetUnits = rate > 0 ? meter.roundUnits(budgetAmount / rate) : null;
 
-  const ceilingUnits = meter.roundUnits(quote.units + allowanceUnits);
-  const ceilingQuote = priceQuote(ceilingUnits, quote.ratePerUnit, { currency: quote.currency });
+  if (estimate.amount > budgetAmount) {
+    throw new ProjectError(
+      'BUDGET_EXCEEDED',
+      `the document alone costs ${estimate.formatted}, above the ${formatMinorAmount(budgetAmount, estimate.currency)} budget`,
+    );
+  }
 
   return {
     id,
@@ -261,29 +281,36 @@ function openProject(options) {
       ? opts.rendererVersion
       : DEFAULT_RENDERER_VERSION,
 
-    // The quote the agent was shown: the document's own complexity,
-    // priced. `ceiling` is the most it can be charged for this project
-    // (document + iteration allowance).
-    quote,
-    baseUnits: quote.units,
-    ceiling: {
-      units: ceilingUnits,
-      amount: ceilingQuote.amount,
-      currency: ceilingQuote.currency,
-      formatted: ceilingQuote.formatted,
-    },
-    allowanceUnits,
-    passAllowance,
+    // The rate is fixed for the life of the project.
+    rate: { perUnit: rate, currency: estimate.currency },
 
-    // The running total. Starts at the quoted complexity; every pass
+    // What the document alone costs today. Not binding: a content pass
+    // re-prices it, and every pass adds to the meter.
+    estimate: {
+      units: estimate.units,
+      amount: estimate.amount,
+      currency: estimate.currency,
+      formatted: estimate.formatted,
+    },
+
+    // How much work this project may consume before it stops.
+    budget: {
+      amount: budgetAmount,
+      units: budgetUnits,
+      currency: estimate.currency,
+      formatted: formatMinorAmount(budgetAmount, estimate.currency),
+    },
+
+    baseUnits: estimate.units,
+
+    // The running total. Starts at the document's complexity; every pass
     // adds to it. PENDING — not billable until delivery.
-    units: quote.units,
+    units: estimate.units,
     counters: { stylePasses: 0, contentPasses: 0 },
     passes: 0,
-    pendingReQuote: null,
 
     // The pending ledger: usage that has happened but is not billable.
-    pendingLedger: [{ kind: 'open', units: quote.units, at: now }],
+    pendingLedger: [{ kind: 'open', units: estimate.units, documentUnits: estimate.units, at: now }],
     // The billable ledger: empty until delivery, empty forever if the
     // project is abandoned or expires.
     billableLedger: [],
@@ -370,25 +397,17 @@ function recordPass(project, options) {
     ), 0),
   );
 
-  let pendingReQuote = project.pendingReQuote;
-  const overUnits = units > project.ceiling.units;
-  const overPasses = passes > project.passAllowance;
-
-  if (overUnits || overPasses) {
-    // The new ceiling leaves the same allowance headroom above where we
-    // are now, so the agent can keep iterating after it accepts.
-    const newCeilingUnits = meter.roundUnits(units + project.allowanceUnits);
-    const priced = priceQuote(newCeilingUnits, project.quote.ratePerUnit, {
-      currency: project.quote.currency,
-    });
-    pendingReQuote = {
-      units: newCeilingUnits,
-      amount: priced.amount,
-      currency: priced.currency,
-      formatted: priced.formatted,
-      reason: overPasses && !overUnits ? 'PASS_ALLOWANCE' : 'UNIT_ALLOWANCE',
-      triggeredAtPass: passes,
-    };
+  // The meter runs, and it stops when the money runs out: a pass that
+  // would take the running total past the budget is refused, the way a
+  // cab stops when the card declines. There is no mid-ride
+  // renegotiation — the caller raises the budget or delivers what it has.
+  if (project.budget.units !== null && units > project.budget.units) {
+    const priced = priceQuote(units, project.rate.perUnit, { currency: project.rate.currency });
+    throw new ProjectError(
+      'BUDGET_EXCEEDED',
+      `this pass would take the project to ${priced.formatted}, past its ${project.budget.formatted} budget; ` +
+      'raise the budget or deliver what you have',
+    );
   }
 
   const next = {
@@ -398,10 +417,51 @@ function recordPass(project, options) {
     counters,
     passes,
     pendingLedger,
-    pendingReQuote,
   };
 
-  return { project: next, reQuote: pendingReQuote || undefined };
+  return { project: next };
+}
+
+/**
+ * Raise the budget. The project stays OPEN and the meter keeps running.
+ *
+ * @param {object} project
+ * @param {object} options
+ * @param {number} options.budgetAmount - minor units
+ * @param {number} [options.now]
+ * @returns {object} the new project
+ */
+function raiseBudget(project, options) {
+  const opts = options && typeof options === 'object' ? options : {};
+  assertOpen(project, 'raise the budget of');
+  if (opts.now != null) {
+    const now = requireTimestamp(opts.now, 'now');
+    if (isExpired(project, now)) {
+      throw new ProjectError('PROJECT_EXPIRED', 'project has expired');
+    }
+  }
+
+  const amount = Math.floor(Number(opts.budgetAmount));
+  if (!Number.isFinite(amount) || amount < 0) {
+    throw new ProjectError('INVALID_INPUT', 'budgetAmount must be a non-negative integer (minor units)');
+  }
+  if (amount < project.budget.amount) {
+    throw new ProjectError(
+      'INVALID_INPUT',
+      `the budget can only be raised (it is ${project.budget.formatted})`,
+    );
+  }
+
+  const rate = project.rate.perUnit;
+  return {
+    ...project,
+    budget: {
+      amount,
+      units: rate > 0 ? meter.roundUnits(amount / rate) : null,
+      currency: project.budget.currency,
+      formatted: formatMinorAmount(amount, project.budget.currency),
+    },
+  };
 }
 
 /**
@@ -414,34 +474,6 @@ function recordPass(project, options) {
  * @param {number} [options.now]
  * @returns {object} the new project
  */
-function acceptReQuote(project, options) {
-  const opts = options && typeof options === 'object' ? options : {};
-  assertOpen(project, 'accept a re-quote on');
-  if (!project.pendingReQuote) {
-    throw new ProjectError('NO_RE_QUOTE', 'there is no pending re-quote to accept');
-  }
-  if (opts.now != null) {
-    const now = requireTimestamp(opts.now, 'now');
-    if (isExpired(project, now)) {
-      throw new ProjectError('PROJECT_EXPIRED', 'project has expired');
-    }
-  }
-
-  const reQuote = project.pendingReQuote;
-  return {
-    ...project,
-    ceiling: {
-      units: reQuote.units,
-      amount: reQuote.amount,
-      currency: reQuote.currency,
-      formatted: reQuote.formatted,
-    },
-    // Accepting buys another window of passes from here.
-    passAllowance: project.passes + DEFAULT_PASS_ALLOWANCE,
-    pendingReQuote: null,
-  };
-}
-
 /**
  * Deliver the project. This is the ONLY billable transition.
  *
@@ -453,9 +485,7 @@ function acceptReQuote(project, options) {
  * Preconditions (all enforced):
  *   - the project is OPEN;
  *   - the project has not expired;
- *   - there is no pending re-quote (the agent must accept the new
- *     ceiling before the document is released);
- *   - the amount is at or below the accepted ceiling.
+ *   - the metered total is at or below the budget.
  *
  * @param {object} project
  * @param {object} options
@@ -471,16 +501,15 @@ function deliverProject(project, options) {
   if (isExpired(project, now)) {
     throw new ProjectError('PROJECT_EXPIRED', 'project has expired and cannot be delivered');
   }
-  if (project.pendingReQuote) {
-    throw new ProjectError('RE_QUOTE_REQUIRED', 'a re-quote is pending and must be accepted first');
-  }
 
   const units = project.units;
-  const priced = priceQuote(units, project.quote.ratePerUnit, { currency: project.quote.currency });
+  const priced = priceQuote(units, project.rate.perUnit, { currency: project.rate.currency });
 
-  if (priced.amount > project.ceiling.amount) {
-    // Invariant: the bill can never exceed what the agent agreed to.
-    throw new ProjectError('CEILING_EXCEEDED', 'billable amount exceeds the accepted ceiling');
+  if (priced.amount > project.budget.amount) {
+    // Invariant: the bill can never exceed the budget the work was
+    // allowed to consume. recordPass refuses to cross it, so reaching
+    // here means the project was tampered with.
+    throw new ProjectError('BUDGET_EXCEEDED', 'the metered total exceeds the budget');
   }
 
   const event = {
@@ -581,8 +610,8 @@ function pendingUsage(project) {
   if (!project || typeof project !== 'object') {
     throw new ProjectError('INVALID_INPUT', 'project is required');
   }
-  const priced = priceQuote(project.units, project.quote.ratePerUnit, {
-    currency: project.quote.currency,
+  const priced = priceQuote(project.units, project.rate.perUnit, {
+    currency: project.rate.currency,
   });
   return {
     units: project.units,
@@ -686,8 +715,7 @@ module.exports = {
   STATES,
   PASS_KINDS,
   DEFAULT_TTL_MS,
-  DEFAULT_PASS_ALLOWANCE,
-  DEFAULT_ALLOWANCE_UNITS,
+  DEFAULT_BUDGET_MINOR_UNITS,
   DEFAULT_RENDERER_VERSION,
   DEFAULT_RATE_PER_UNIT,
   DEFAULT_CURRENCY,
@@ -695,7 +723,7 @@ module.exports = {
   ProjectError,
   openProject,
   recordPass,
-  acceptReQuote,
+  raiseBudget,
   deliverProject,
   abandonProject,
   expireProject,

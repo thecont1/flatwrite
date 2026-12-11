@@ -19,9 +19,9 @@
  *
  * Four operations, matching the Phase 0 contract:
  *
- *   POST /projects              open a project  → quote + ceiling (free)
+ *   POST /projects              open a project  → rate + estimate + budget (free)
  *   POST /projects/:id/passes   record a pass   → running total (free)
- *   POST /projects/:id/accept   accept a re-quote → new ceiling (free)
+ *   POST /projects/:id/budget   raise the budget → new limit (free)
  *   POST /projects/:id/deliver  deliver the PDF → the ONE billable event
  *   POST /projects/:id/abandon  abandon the project → nothing is charged
  *   GET  /projects/:id          status
@@ -30,15 +30,17 @@
  * Every response carries the running total and the pass count, so the
  * agent always knows what it has spent and what it has done.
  *
- * The pricing model, in one paragraph: the agent is quoted a
- * deterministic price the moment it opens the project, derived from the
- * complexity of the document; iteration inside the allowance is free;
- * exceeding the allowance is a RE-QUOTE that the agent must accept; the
- * bill happens exactly once, when the PDF leaves the building; and an
- * abandoned or expired project is charged nothing at all.
+ * The pricing model, in one paragraph: the meter runs from the moment a
+ * project opens, priced by a deterministic RATE on the document's
+ * complexity — the total is not knowable in advance, because nobody can
+ * know how many changes the user will ask for. The project may consume a
+ * bounded amount of work, the budget, and a pass that would exceed it is
+ * refused. The bill happens exactly once, when the PDF leaves the
+ * building; an abandoned or expired project is charged nothing, and the
+ * work it consumed is absorbed within that budget.
  *
  * This worker needs no credentials to boot. With DRY_RUN=true it serves
- * the whole lifecycle — quotes, re-quotes, 402 challenges, usage events
+ * the whole lifecycle — rates, budgets, 402 challenges, usage events
  * and PaymentIntents — without making a single network call.
  */
 
@@ -59,7 +61,7 @@ import meter from '../../../core/meter.js';
 import projectCore from '../../../core/project.js';
 
 const { computeComplexity, countDocumentComplexity, estimatePages, quote: priceQuote, WEIGHTS } = meter;
-const { DEFAULT_TTL_MS, DEFAULT_PASS_ALLOWANCE, DEFAULT_ALLOWANCE_UNITS, DEFAULT_RENDERER_VERSION } = projectCore;
+const { DEFAULT_TTL_MS, DEFAULT_BUDGET_MINOR_UNITS, DEFAULT_RENDERER_VERSION } = projectCore;
 
 export { ProjectDO };
 
@@ -110,10 +112,7 @@ function pricingPayload(env) {
     ratePerUnit: rate,
     unit: 'complexity_unit',
     weights: { ...WEIGHTS },
-    allowance: {
-      units: DEFAULT_ALLOWANCE_UNITS,
-      passes: DEFAULT_PASS_ALLOWANCE,
-    },
+    defaultBudget: { amount: DEFAULT_BUDGET_MINOR_UNITS, currency },
     ttlMs: DEFAULT_TTL_MS,
     rendererVersion: DEFAULT_RENDERER_VERSION,
     rails: {
@@ -129,8 +128,9 @@ function pricingPayload(env) {
     },
     dryRun: isDryRun(env),
     notes: [
-      'The quote is deterministic: the same document always costs the same.',
-      'Iteration is free inside the allowance. Exceeding it is a re-quote, not a bill.',
+      'The rate is deterministic: the same document always costs the same per unit.',
+      'The total is metered, not quoted — it depends on how much you change.',
+      'The budget is the work limit. A pass that would exceed it is refused.',
       'You are charged once, when the PDF is delivered. Abandonment and expiry cost nothing.',
     ],
   };
@@ -237,8 +237,9 @@ export default {
         return jsonResponse(result.status, result.payload);
       }
 
-      if (action === 'accept' && method === 'POST') {
-        const result = await forward(env, projectId, 'accept', 'POST', {});
+      if (action === 'budget' && method === 'POST') {
+        const body = await readJson(request);
+        const result = await forward(env, projectId, 'budget', 'POST', body);
         return jsonResponse(result.status, result.payload);
       }
 
@@ -268,10 +269,10 @@ export default {
         return jsonResponse(result.status, result.payload);
       }
 
-      // A cheap quote preview, without opening anything. The page count
+      // A cheap estimate, without opening anything. The page count
       // is authoritative when the caller supplies one (the paginated
       // count), and an estimate otherwise — and it says which.
-      if (action === 'quote' && method === 'POST') {
+      if (action === 'estimate' && method === 'POST') {
         const body = await readJson(request);
         const { counts, complexity, pageCountSource } = documentComplexityFor(
           body.markdown || '',
@@ -286,10 +287,8 @@ export default {
           breakdown: complexity.breakdown,
           counts,
           pageCountSource,
-          quote: priced,
-          ceiling: priceQuote(complexity.units + DEFAULT_ALLOWANCE_UNITS, priced.ratePerUnit, {
-            currency: priced.currency,
-          }),
+          rate: { perUnit: priced.ratePerUnit, currency: priced.currency },
+          estimate: priced,
         });
       }
     }

@@ -947,10 +947,13 @@ export const PDF_PROJECT_TOOLS = [
     {
         name: 'open_project',
         title: 'Open Project',
-        description: 'Open a project for a markdown document and get a deterministic price quote for it, ' +
-            'computed from the document\u2019s complexity. The quote is a floor and a ceiling: you can ' +
-            'never be charged more than the ceiling without agreeing to a re-quote. Opening is free, ' +
-            'and so is every layout check that follows. You are charged once, when you take the PDF.',
+        description: 'Open a project for a markdown document and start the meter. There is no price to ' +
+            'quote: nobody can know how much work the user will ask for once you start changing ' +
+            'things. What is deterministic is the rate per unit of document complexity, so the ' +
+            'same document always costs the same per unit. You get an estimate of what the ' +
+            'document alone costs, and a budget — how much work this project may consume before ' +
+            'it stops. Opening is free, and so is every layout check that follows. You are ' +
+            'charged once, when you take the PDF.',
         inputFields: [
             {
                 name: 'markdown',
@@ -958,12 +961,18 @@ export const PDF_PROJECT_TOOLS = [
                 description: 'The markdown document to work on.',
                 required: true,
             },
+            {
+                name: 'budget',
+                type: 'number',
+                description: 'The most work this project may consume, in minor units of the quote currency. ' +
+                    'Omit it to use the default budget. Passing a higher value later raises the limit.',
+            },
             ...PDF_PROJECT_STYLE_FIELDS,
         ],
         billing: 'free',
         notes: [
-            'The quote is deterministic: the same document always costs the same.',
-            'Iteration inside the allowance is free; exceeding it is a re-quote, not a bill.',
+            'The rate is deterministic; the total is metered and depends on what you change.',
+            'Iteration is free until delivery. The budget bounds the work, not the bill.',
             'Abandoning the project costs nothing.',
         ],
     },
@@ -987,12 +996,19 @@ export const PDF_PROJECT_TOOLS = [
                 type: 'string',
                 description: 'Updated markdown, if the content changed. Omit for a style-only check.',
             },
+            {
+                name: 'budget',
+                type: 'number',
+                description: 'Raise the project\u2019s budget to this many minor units. Use it when a check was ' +
+                    'refused because the budget ran out and you want to keep iterating.',
+            },
             ...PDF_PROJECT_STYLE_FIELDS,
         ],
         billing: 'free',
         notes: [
             'A content change re-prices the document from its new complexity.',
             'A style-only change never re-prices the content.',
+            'The meter keeps running; when the budget runs out, a pass is refused.',
         ],
     },
     {
@@ -1029,7 +1045,7 @@ export const PDF_PROJECT_TOOLS = [
         billing: 'billed',
         notes: [
             'One delivery, one bill.',
-            'The document\u2019s complexity is what is charged, not the number of passes.',
+            'What is charged is the metered total, not an estimate.',
         ],
     },
     {
