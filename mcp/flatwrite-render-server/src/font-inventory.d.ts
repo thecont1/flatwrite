@@ -12,6 +12,13 @@ declare module '*core/font-inventory.js' {
     file: string;
     weight: string;
     style: string;
+    /**
+     * The codepoints this face actually ships. Currency and rupee
+     * fallback faces carry a single codepoint each; declaring the
+     * shared latin range for them would make the browser draw .notdef
+     * boxes instead of falling back.
+     */
+    unicodeRange?: string;
   };
   export const FONT_INVENTORY: Readonly<Record<string, readonly FontFace[]>>;
   export const UNICODE_RANGE: string;

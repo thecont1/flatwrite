@@ -38,13 +38,17 @@ const { FONT_INVENTORY, UNICODE_RANGE } = await import(
 );
 
 function blockFor(family, face) {
+  // A face must declare the range it actually ships. The currency and
+  // rupee-fallback faces carry a single codepoint each; serving them
+  // under the shared latin range would make the browser draw .notdef
+  // boxes instead of falling back.
   return `@font-face {
   font-family: '${family}';
   font-style: ${face.style};
   font-weight: ${face.weight};
   font-display: swap;
   src: url('fonts/${face.file}') format('woff2');
-  unicode-range: ${UNICODE_RANGE};
+  unicode-range: ${face.unicodeRange ?? UNICODE_RANGE};
 }`;
 }
 
@@ -55,7 +59,7 @@ out.push('');
 
 for (const [family, faces] of Object.entries(FONT_INVENTORY)) {
   for (const face of faces) {
-    out.push(`/* ${family} ${face.weight === 'normal' ? '' : `(weight ${face.weight})`} */`);
+    out.push(`/* ${family}${face.style === 'italic' ? ' italic' : ''} (weight ${face.weight}) */`);
     out.push(blockFor(family, face));
     out.push('');
   }
