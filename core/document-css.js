@@ -86,6 +86,14 @@ function buildDocumentCss(opts) {
       overflow-wrap: break-word;
       word-break: break-word;
     }
+    /* Pagination invariants. These declarations are byte-for-byte the same as
+       the ones the browser pipeline emits in public/app.js — the two
+       pipelines are parallel copies, not shared imports, and the parity
+       tests in test/export-parity.test.js pin them against each other. */
+    .fw-render p, .fw-render li { orphans: 2; widows: 2; }
+    .fw-render h1, .fw-render h2, .fw-render h3, .fw-render h4, .fw-render h5, .fw-render h6 { break-after: avoid; page-break-after: avoid; break-inside: avoid; page-break-inside: avoid; }
+    .fw-render .fw-pdf-break { display: block; height: calc(var(--fw-break-lines, 1) * 1lh); break-inside: avoid; }
+    .fw-render .fw-pagebreak { display: block; break-before: page; page-break-before: always; }
     .fw-render h1 { font-size: ${Math.round(fontSize * 2)}px !important; }
     .fw-render h2 { font-size: ${Math.round(fontSize * 1.5)}px !important; margin-top: 1.8em !important; }
     .fw-render h3 { font-size: ${Math.round(fontSize * 1.25)}px !important; margin-top: 1.4em !important; }

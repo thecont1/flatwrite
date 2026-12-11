@@ -66,7 +66,7 @@ export type RenderOutput = z.infer<typeof RenderOutputSchema>;
  * streamableHttpServer.ts to avoid triplicating envelope logic.
  */
 export function buildRenderEnvelope(
-  result: { head: string; body: string },
+  result: { head: string; body: string; warnings?: string[] },
   markdownSource?: string,
 ): RenderOutput {
   const mdRaw = markdownSource || '';
@@ -81,6 +81,10 @@ export function buildRenderEnvelope(
     kind: 'html',
     document: { title, wordCount, charCount: mdRaw.length },
     artifacts: { head: result.head, body: result.body },
-    warnings: [],
+    // Non-fatal renderer warnings — e.g. a table whose header row will
+    // not repeat on continuation pages under the Paged.js engine. They
+    // travel with the render so an agent can act on them instead of
+    // discovering the problem in the finished document.
+    warnings: result.warnings ?? [],
   };
 }

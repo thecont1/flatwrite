@@ -22,7 +22,9 @@
 const DOC_ENGINES = {
   pagedjs: {
     label: 'Paged.js',
-    script: 'https://unpkg.com/pagedjs/dist/paged.polyfill.js',
+    // Pinned: the same markdown, style and engine version must produce
+    // the same bytes, or the delivery idempotency key is a lie.
+    script: 'https://unpkg.com/pagedjs@0.4.3/dist/paged.polyfill.js',
     category: 'paged-media',
   },
   vivliostyle: {

@@ -46,6 +46,25 @@ const README = readFileSync(
   resolve(import.meta.dir, "..", "README.md"),
   "utf-8"
 );
+const DOC_CSS = readFileSync(
+  resolve(import.meta.dir, "..", "core", "document-css.js"),
+  "utf-8"
+);
+const {
+  renderToDocument,
+  applyFlatWritePdfBreaks,
+  applyFlatWritePageBreaks,
+  applyFlatWriteColumnWidths,
+  RENDER_WARNING_CODES,
+  FW_PDF_BREAK_MAX: SERVER_FW_PDF_BREAK_MAX,
+} = require("../core/render");
+
+/* The browser spacing transform closes over this constant in app.js. Mirror
+   the browser value here so the extracted transform can run outside the
+   editor, and pin the two pipelines to the same bound. */
+const FW_PDF_BREAK_MAX = Number(
+  (SRC.match(/var FW_PDF_BREAK_MAX = (\d+);/) || [0, 0])[1]
+);
 
 function fnBody(name) {
   const re = new RegExp(
@@ -55,6 +74,45 @@ function fnBody(name) {
   const m = SRC.match(re);
   if (!m) throw new Error("Could not extract function body for \"" + name + "\"");
   return m[1];
+}
+
+/**
+ * Extract a browser-pipeline function from public/app.js as a callable, so
+ * the browser transform can be driven with the same inputs as the server
+ * one. Only the pure transforms are extracted — they must not close over
+ * editor state.
+ */
+function browserFn(name) {
+  const re = new RegExp(
+    "(function\\s+" + name + "\\s*\\([^)]*\\)\\s*\\{)([\\s\\S]*?\\n  \\})",
+    "m"
+  );
+  const m = SRC.match(re);
+  if (!m) throw new Error("Could not extract function for \"" + name + "\"");
+  return eval("(" + m[1] + m[2] + ")");
+}
+
+/**
+ * The declarations of the CSS rule whose selector matches `selectorNeedle`
+ * and whose body mentions `bodyNeedle`. The server pipeline scopes its
+ * rules with `.fw-render` and the browser pipeline does not, so the scope
+ * is normalised away and the two are compared on declarations alone.
+ */
+function cssDeclBody(src, selectorNeedle, bodyNeedle) {
+  const normalised = src.replace(/\.fw-render\s+/g, "");
+  const rules = normalised.match(/[^{}\n]*\{[^{}]*\}/g) || [];
+  const hit = rules.find((rule) => {
+    const selector = rule.slice(0, rule.indexOf("{"));
+    const body = rule.slice(rule.indexOf("{") + 1, rule.lastIndexOf("}"));
+    return (
+      selector.indexOf(selectorNeedle) !== -1 && body.indexOf(bodyNeedle) !== -1
+    );
+  });
+  if (!hit) return "";
+  return hit
+    .slice(hit.indexOf("{") + 1, hit.lastIndexOf("}"))
+    .replace(/\s+/g, " ")
+    .trim();
 }
 
 function previewBody() {
@@ -339,6 +397,201 @@ describe("FlatWrite PDF spacing tag", () => {
     expect(fnBody("applyMarkdownFormat")).toContain(
       'case "pagebreak":     editorInsertPageBreak(); break;'
     );
+  });
+});
+
+describe("pagination invariants are pinned in both pipelines", () => {
+  test("widow and orphan control ships in both pipelines", () => {
+    const body = "orphans: 2; widows: 2;";
+    expect(cssDeclBody(SRC, "p, li", "orphans: 2")).toBe(body);
+    expect(cssDeclBody(DOC_CSS, "p, li", "orphans: 2")).toBe(body);
+    expect(SRC).toContain("p, li { orphans: 2; widows: 2; }");
+    expect(DOC_CSS).toContain("orphans: 2; widows: 2;");
+  });
+
+  test("headings are neither stranded at the foot of a page nor split", () => {
+    const body =
+      "break-after: avoid; page-break-after: avoid; break-inside: avoid; page-break-inside: avoid;";
+    expect(cssDeclBody(SRC, "h1, h2, h3", "break-after: avoid")).toBe(body);
+    expect(cssDeclBody(DOC_CSS, "h1, h2, h3", "break-after: avoid")).toBe(body);
+    expect(SRC).toContain("h1, h2, h3, h4, h5, h6 { " + body + " }");
+    expect(DOC_CSS).toContain("h6 { " + body + " }");
+  });
+
+  test("the hard page-break rule ships in both pipelines", () => {
+    const body = "display: block; break-before: page; page-break-before: always;";
+    expect(cssDeclBody(SRC, ".fw-pagebreak", "break-before: page")).toBe(body);
+    expect(cssDeclBody(DOC_CSS, ".fw-pagebreak", "break-before: page")).toBe(body);
+    expect(SRC).toContain(".fw-pagebreak {");
+    expect(DOC_CSS).toContain(".fw-pagebreak {");
+  });
+
+  test("the bounded spacing rule ships in both pipelines", () => {
+    const body =
+      "display: block; height: calc(var(--fw-break-lines, 1) * 1lh); break-inside: avoid;";
+    expect(cssDeclBody(SRC, ".fw-pdf-break", "--fw-break-lines")).toBe(body);
+    expect(cssDeclBody(DOC_CSS, ".fw-pdf-break", "--fw-break-lines")).toBe(body);
+  });
+
+  test("the server scope survives Paged.js's content extraction", async () => {
+    /* Paged.js paginates `body.innerHTML`, so it never sees the <body>
+       element: a rule scoped as `.fw-render h2 { break-after: avoid }`
+       matches nothing inside that fragment — and Paged.js strips the
+       declaration from the stylesheet anyway, so the break is silently
+       lost. The content root therefore repeats the scope. */
+    const doc = await renderToDocument("# Hi", { docEngine: "pagedjs" });
+    expect(doc.body).toContain('<body class="fw-render"');
+    expect(doc.body).toContain("<main>");
+    expect(doc.body).toContain('<div class="fw-render">');
+  });
+});
+
+describe("FlatWrite hard page break primitive", () => {
+  const MD = "First page.\n\n<fw-pagebreak />\n\nSecond page.";
+
+  test("the browser transform emits a page-break element for paged engines", () => {
+    const fn = browserFn("applyFlatWritePageBreaks");
+    const out = fn(MD, "pagedjs");
+    expect(out).toContain('<div class="fw-pagebreak" aria-hidden="true"></div>');
+    expect(out).not.toContain("<fw-pagebreak");
+  });
+
+  test("plain output strips the primitive without leaving text behind", () => {
+    const fn = browserFn("applyFlatWritePageBreaks");
+    const out = fn(MD, "none");
+    expect(out).not.toContain("fw-pagebreak");
+    expect(out).toContain("First page.");
+    expect(out).toContain("Second page.");
+  });
+
+  test("the server and browser transforms agree", () => {
+    const fn = browserFn("applyFlatWritePageBreaks");
+    for (const engine of ["pagedjs", "vivliostyle", "none"]) {
+      expect(fn(MD, engine)).toBe(applyFlatWritePageBreaks(MD, engine));
+    }
+  });
+
+  test("the server path renders the primitive for paged engines only", async () => {
+    const paged = await renderToDocument(MD, { docEngine: "pagedjs" });
+    expect(paged.body).toContain('class="fw-pagebreak"');
+    expect(paged.head).toContain("break-before: page");
+    const plain = await renderToDocument(MD, { docEngine: "none" });
+    expect(plain.body).not.toContain("fw-pagebreak");
+  });
+
+  test("the server path also applies the bounded spacing primitive", async () => {
+    const paged = await renderToDocument('<fw-break lines="3" />', { docEngine: "pagedjs" });
+    expect(paged.body).toContain('class="fw-pdf-break"');
+    expect(paged.body).toContain("--fw-break-lines:3");
+    const plain = await renderToDocument('<fw-break lines="3" />', { docEngine: "none" });
+    expect(plain.body).not.toContain("fw-pdf-break");
+  });
+
+  test("the server and browser spacing transforms agree", () => {
+    const fn = browserFn("applyFlatWritePdfBreaks");
+    const md = '<fw-break lines="3" />\n\n<fw-break lines="99" />';
+    expect(FW_PDF_BREAK_MAX).toBe(SERVER_FW_PDF_BREAK_MAX);
+    for (const engine of ["pagedjs", "vivliostyle", "none"]) {
+      expect(fn(md, engine)).toBe(applyFlatWritePdfBreaks(md, engine));
+    }
+  });
+});
+
+describe("FlatWrite table column widths", () => {
+  const TABLE_HTML = [
+    "<table>",
+    "<thead>",
+    "<tr>",
+    "<th>Date</th>",
+    "<th>Event</th>",
+    "<th>Notes</th>",
+    "</tr>",
+    "</thead>",
+    "<tbody><tr>",
+    "<td>2026</td>",
+    "<td>Filing</td>",
+    "<td>x</td>",
+    "</tr>",
+    "</tbody></table>",
+  ].join("\n");
+
+  test("the browser transform applies the widths to every cell", () => {
+    const fn = browserFn("applyFlatWriteColumnWidths");
+    const out = fn("<!-- fw-cols: 14,56,30 -->\n" + TABLE_HTML);
+    expect(out).toContain('<th style="width:14%">Date</th>');
+    expect(out).toContain('<th style="width:56%">Event</th>');
+    expect(out).toContain('<th style="width:30%">Notes</th>');
+    expect(out).toContain('<td style="width:14%">2026</td>');
+    expect(out).not.toContain("fw-cols");
+  });
+
+  test("widths are relative proportions normalised to 100", () => {
+    const fn = browserFn("applyFlatWriteColumnWidths");
+    const out = fn("<!-- fw-cols: 1,2,1 -->\n" + TABLE_HTML);
+    expect(out).toContain('style="width:25%"');
+    expect(out).toContain('style="width:50%"');
+  });
+
+  test("a malformed specification is ignored without breaking the table", () => {
+    const fn = browserFn("applyFlatWriteColumnWidths");
+    for (const spec of ["14,oops", "14,56", "0,50,50", "-5,50,55", "14,56,30,"]) {
+      const out = fn("<!-- fw-cols: " + spec + " -->\n" + TABLE_HTML);
+      expect(out).toContain("<table>");
+      expect(out).not.toContain("width:");
+      expect(out).not.toContain("fw-cols");
+    }
+  });
+
+  test("the server and browser transforms agree", () => {
+    const fn = browserFn("applyFlatWriteColumnWidths");
+    for (const spec of ["14,56,30", "1,2,1", "14,oops", "14,56"]) {
+      const html = "<!-- fw-cols: " + spec + " -->\n" + TABLE_HTML;
+      expect(fn(html)).toBe(applyFlatWriteColumnWidths(html));
+    }
+  });
+
+  test("the server path applies the widths to a markdown table", async () => {
+    const md =
+      "<!-- fw-cols: 14,56,30 -->\n\n| Date | Event | Notes |\n| --- | --- | --- |\n| 2026 | Filing | x |\n";
+    const doc = await renderToDocument(md, { docEngine: "pagedjs" });
+    expect(doc.body).toContain('<th style="width:14%">Date</th>');
+    expect(doc.body).toContain('<td style="width:30%">x</td>');
+  });
+
+  test("the server path ignores a malformed specification", async () => {
+    const md =
+      "<!-- fw-cols: 14,oops -->\n\n| Date | Event | Notes |\n| --- | --- | --- |\n| 2026 | Filing | x |\n";
+    const doc = await renderToDocument(md, { docEngine: "pagedjs" });
+    expect(doc.body).toContain("<table>");
+    expect(doc.body).not.toContain("width:");
+  });
+});
+
+describe("pagedjs table header warning", () => {
+  const TABLE_MD = "| Date | Event |\n| --- | --- |\n| 2026 | Filing |\n";
+
+  test("pagedjs with a table surfaces a machine-readable warning", async () => {
+    const doc = await renderToDocument(TABLE_MD, { docEngine: "pagedjs" });
+    expect(doc.warnings).toHaveLength(1);
+    expect(doc.warnings[0].startsWith(RENDER_WARNING_CODES.TABLE_HEADER_REPEAT_UNSUPPORTED + ":")).toBe(true);
+    expect(doc.warnings[0]).toContain("vivliostyle");
+  });
+
+  test("vivliostyle does not warn", async () => {
+    const doc = await renderToDocument(TABLE_MD, { docEngine: "vivliostyle" });
+    expect(doc.warnings).toEqual([]);
+  });
+
+  test("pagedjs without a table does not warn", async () => {
+    const doc = await renderToDocument("# Just a heading", { docEngine: "pagedjs" });
+    expect(doc.warnings).toEqual([]);
+  });
+
+  test("the browser path surfaces the same limitation", () => {
+    const body = fnBody("warnIfTableHeaderWillNotRepeat");
+    expect(body).toContain('renderEngineKey !== "pagedjs"');
+    expect(body).toContain("vivliostyle");
+    expect(previewBody()).toContain("warnIfTableHeaderWillNotRepeat(");
   });
 });
 

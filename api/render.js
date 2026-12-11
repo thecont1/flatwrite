@@ -160,11 +160,11 @@ module.exports = async function handleRender(req, res) {
   }
 
   try {
-    const { head, body } = await renderToDocument(renderMarkdown, frontmatter, { baseUrl });
+    const { head, body, warnings } = await renderToDocument(renderMarkdown, frontmatter, { baseUrl });
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
     res.setHeader('Cache-Control', 'private, no-store');
     res.statusCode = 200;
-    res.end(JSON.stringify({ head, body }));
+    res.end(JSON.stringify({ head, body, warnings: warnings || [] }));
   } catch (err) {
     console.error('[render]', err);
     return json(res, 500, { error: 'Render failed: ' + err.message });

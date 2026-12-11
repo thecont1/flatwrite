@@ -170,7 +170,9 @@ else {
         kind: 'html',
         document: { title: title, wordCount: wordCount, charCount: md.length },
         artifacts: { head: parsed.head, body: parsed.body },
-        warnings: [],
+        // Renderer warnings travel with the render: a table whose header
+        // will not repeat under Paged.js, and so on.
+        warnings: Array.isArray(parsed.warnings) ? parsed.warnings : [],
       },
     };
   }
