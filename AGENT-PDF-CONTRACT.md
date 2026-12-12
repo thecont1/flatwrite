@@ -26,7 +26,7 @@ Two rules everything else follows from:
 1. **Nothing is charged until the PDF leaves the building.**
 2. **Iteration is not billed per attempt.** Completed passes add their small defined weights to the metered total, and a pass past the budget is refused; delivery bills the metered total once. Abandonment and expiry void the pending total entirely, so walking away costs nothing.
 
-3. **A settled payment pins its revision.** Once an x402 payment has settled, the project can only complete that revision: abandonment and expiry are refused or deferred while it is unresolved, and repricing at delivery is refused. The budget of an identified account is reserved against its prepaid balance at open and on every raise, settled by the delivery spend, and released on abandonment or expiry.
+3. **A settled payment pins its revision.** Once an x402 payment has settled, the project can only complete that revision: abandonment and expiry are refused or deferred while it is unresolved, and repricing at delivery is refused. The budget of an identified account is reserved against its prepaid balance at open and on every raise, settled by the delivery spend, and released on abandonment or expiry. The bill itself is **measured from the delivered bytes**: at delivery the service decodes the PDF, counts its pages and hashes its bytes server-side, and re-prices from the measured count. Pages declared at open are an estimate for budgeting; they never set the final price.
 
 ---
 
@@ -120,7 +120,7 @@ The meter keeps running. If a pass would take the running total past the budget,
   projectId: string,
   markdown?: string,             // optional final content pass
   style?: { ... },
-  filename?: string              // suggested name; sanitised
+  filename?: string              // suggested name; ignored by billing — the artifact is always <projectId>.pdf
 }
 ```
 
@@ -231,7 +231,7 @@ There are two ledgers and **one** of them holds money. Keeping them straight is 
 
 **Both rails settle to the same price.** x402's 0.01 USDC floor suits per-unit pricing; the card rail has a 0.50 floor and is therefore for credit top-ups only, not for individual deliveries.
 
-**Download tokens.** The delivered PDF is served from `GET /projects/:id/document.pdf` behind either the API key or a signed token (`?token=…&expires=…`): HMAC-SHA256 over `${projectId}.${expires}`, 15-minute TTL, constant-time compare, signed with `DOWNLOAD_TOKEN_SECRET` (falling back to the API key). A browser opening the receipt link sends no API key, so the token is what makes the purchased artifact openable.
+**Download tokens.** The delivered PDF is served from `GET /projects/:id/document.pdf` behind either the API key or a signed token (`?token=…&expires=…`): HMAC-SHA256 over `${projectId}.${expires}`, 15-minute TTL, constant-time compare, signed with `DOWNLOAD_TOKEN_SECRET` (falling back to the API key). A browser opening the receipt link sends no API key, so the token is what makes the purchased artifact openable. The stored artifact metadata — SHA-256 and page count — is measured over the delivered bytes at delivery time, never copied from the delivery request. Project ids are restricted at open to 1–128 chars of `[A-Za-z0-9._-]` and are **owned**: bound to the opening `customerId`, re-openable only by that customer (`409 PROJECT_OWNERSHIP_CONFLICT`), and their markdown is served only to a caller naming the owner. The document route emits the filename as RFC 5987 (`filename` ASCII fallback + `filename*`), so even a legacy id outside the charset cannot break the header. The one shared API key remains the trust domain (see §8): `customerId` is tenancy binding, not authentication.
 
 **The showcase runs on cards.** The x402 rail stays in the code and works, but it is not the demonstration path: the card rail is the one an ordinary account holder uses, it is what the wallet is topped up with, and it is the only rail that needs no non-card payment method configuration. Everything about the pricing — the wallet, the drawdown, the budget, the abandonment — is identical on both rails, so the card rail demonstrates the whole model.
 
@@ -292,6 +292,7 @@ The existing envelope is preserved: `{ ok: false, error: { code, message, retrya
 | `MISSING_CUSTOMER_ID` | 422 | no | A paid Checkout session carried no customer id. |
 | `NOT_FOUND` | 404 | no | Unknown project or customer. |
 | `ILLEGAL_TRANSITION` | 409 | no | The action does not apply to the project's current state (for example delivering a delivered or abandoned project). |
+| `PROJECT_OWNERSHIP_CONFLICT` | 409 | no | The project id is already bound to a different customer (re-open, mutation or markdown read naming another owner). |
 | `PAYMENT_UNRESOLVED` | 409 | no | A settled x402 payment pins the project to its revision; deliver that revision instead of abandoning or repricing. |
 | `PROJECT_EXPIRED` | 410 | no | The project has expired. |
 | `BUDGET_EXCEEDED` | 402 | yes | A pass would take the running total past the budget. Raise the budget or deliver. |
@@ -346,6 +347,7 @@ The browser tier stays free, and the free HTML render stays free. The paid produ
 - The renderer version string is part of `eventId` and part of every report. Changing the renderer changes the version, which changes the identity of a delivery.
 - Identical input, style and renderer version must produce identical PDF bytes. This is what makes the idempotency guarantee real, and it is why the engines are version-pinned.
 - Delivered bytes are held in object storage with a short TTL and served from a signed download-token URL (§5). The PDF is never returned inline in a tool result.
+- **Renderer network policy.** The server renderer fetches `http(s)` resources a document references (that is how remote images embed), and nothing else: `file:` and every other scheme are aborted at the browser layer, so a document can never read host files into its PDF. Loopback `http(s)` stays reachable by design in local development — the render host must therefore be a sandbox with nothing sensitive on its loopback, never a general-purpose machine.
 
 ---
 

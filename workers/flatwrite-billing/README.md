@@ -392,6 +392,16 @@ How it stays honest:
   admission is refused with a retryable 503 `CREDITS_LOOKUP_FAILED`
   — never waved through on an unverified balance.
 
+Project ids are **owned**: restricted at open to 1–128 chars of
+`[A-Za-z0-9._-]` and bound to the opening `customerId`. Re-opening
+an id as a different customer, mutating it under another customer's
+name, or reading its markdown without naming the owner is refused
+with `409 PROJECT_OWNERSHIP_CONFLICT`. The bill is **measured at
+delivery**: the service counts the delivered PDF's pages and hashes
+its bytes itself and re-prices from the measured count, so pages
+declared at open never set the final price. JSON request bodies are
+capped at 16 MB while streaming.
+
 In `DRY_RUN` the whole loop still runs — session request captured,
 webhook signature-checked whenever a secret is set (unsigned
 notifications are refused unless `ALLOW_UNSIGNED_WEBHOOKS=true`

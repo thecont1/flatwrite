@@ -1,6 +1,6 @@
 # Buildathon follow-ups — consolidated plan
 
-**Status:** §1–§4 implemented 12 December 2026 (F6 key rotation is the presenter's action; F5 softened until the rehearsal makes it true). §5: CI workflow and the GST-letter fixture landed; eval harness, `public/app.js` snapshot wiring, calibration corpus and live x402 remain open per §6 sequencing.
+**Status:** §1–§4 implemented 12 December 2026 (F6 key rotation is the presenter's action; F5 softened until the rehearsal makes it true). The independent security audit of the same day (measured billing, project ownership, id charset, renderer scheme guard, hosted-MCP config, test-timeout flag) is also implemented. §5: CI workflow and the GST-letter fixture landed; eval harness, `public/app.js` snapshot wiring, calibration corpus and live x402 remain open per §6 sequencing.
 **Sources:** my own verification against the running service, plus an independent read-only audit of the money paths, the plan and the runbook. Findings carry the audit's original ids (`S1`, `M4`, …) so either source can be cited.
 **How to use:** §1 must be done before the rehearsal. §2 before going live with money. §3 before the panel reads the repo. §4 and §5 can follow the demo.
 
@@ -115,7 +115,7 @@ The code returns `INVALID_SIGNATURE`, `MISSING_CUSTOMER_ID`, `WEBHOOK_NOT_CONFIG
 | M4 | The two MCP surfaces return different summaries from one shared definition (hosted: "Nothing billed"; stdio: adds the budget and the finding count) | One summary builder, or accept the difference deliberately |
 | M5 | `/health` says `rail: "metronome+x402"` (`index.js:473`) though the showcase is cards; `/pricing` lists three rails | Report the configured rails |
 | M7 | The runbook contradicts itself on terminals: §C puts `stripe listen` in terminal 1 (`:113`), §E says terminal 2 (`:167`) | Pick one |
-| M8 | The runbook's "71 pass" claim is timing-dependent — under parallel load one test hits bun's 5 s default because it performs two real Playwright layouts | Raise that test's timeout (bunfig.toml already allows 30 s) or qualify the claim |
+| M8 | The runbook's "71 pass" claim is timing-dependent — under parallel load one test hits bun's 5 s default because it performs two real Playwright layouts | Raise that test's timeout or qualify the claim. **Correction (security audit, 12 Dec):** `bunfig.toml`'s `[test] timeout` is NOT honoured by bun 1.4.4 (verified twice: 5000ms timeouts with the file present). The timeout now lives in the `--timeout 30000` flag in the package.json test scripts and CI, and the runbook says so. |
 | M9 | The credits ledger sums `amountMinor` across grants regardless of currency (`project-do.js:2049`) | Guard the currency, or document the single-currency assumption |
 | M10 | A zero-amount delivery is free and legal (`markdown: ""` → `$0.00` receipt); the MCP tool blocks it, the HTTP API does not | Require non-empty markdown on the API path too |
 | M11 | `GET /projects/:id` returns the whole outbox — customer id, every amount, attempt counts — behind the API key | Trim to the contract's status shape |

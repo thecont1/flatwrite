@@ -216,9 +216,12 @@ reservation taken at open.
 
 ## F. Verified state (12 Dec 2026)
 
-- `bun test ./test/*.test.js` -> 699 pass, 0 fail (dry-run; no network
-  money movement). Render-heavy tests drive real Playwright layouts:
-  `bunfig.toml` raises bun's per-test timeout to 30s, and under heavy
+- `bun run test` (i.e. `bun test --timeout 30000 ./test/*.test.js`)
+  -> 707 pass, 0 fail (dry-run; no network money movement).
+  Render-heavy tests drive real Playwright layouts. Bun 1.4.4
+  ignores the `[test]` timeout in `bunfig.toml` (verified — tests
+  still timed out at 5s with it present), so the 30s budget lives in
+  the `--timeout` flag in the test scripts and CI; under heavy
   parallel load a few may still need a re-run — counts quoted from a
   clean run only.
 - `bunx playwright test test/e2e/pdf-pipeline.spec.js` -> 6 passed
