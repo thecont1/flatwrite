@@ -936,3 +936,179 @@ describe("follow-ups: default budget, dead-letter, rail gating, ledger guards", 
     expect(status.customer.balanceMinor).toBe(500);
   });
 });
+
+/* ── security audit (PR #48): measured billing, ownership, id shape ── */
+
+function multiPagePdfB64(pages) {
+  const objs = [];
+  for (let i = 1; i <= pages; i++) {
+    objs.push(`${i} 0 obj\n<< /Type /Page /Parent 99 0 R >>\nendobj`);
+  }
+  const text = `%PDF-1.4\n${objs.join("\n")}\n99 0 obj\n<< /Type /Pages /Count ${pages} >>\nendobj\ntrailer\n<<>>\nstartxref\n0\n%%EOF`;
+  return btoa(text);
+}
+
+async function sha256HexOf(text) {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+async function fundViaWebhook(call, customerId, sessionId) {
+  const raw = checkoutEventRaw({ customerId, amountTotal: 500, sessionId, paymentStatus: "paid" });
+  const res = await call("/webhooks/stripe", { method: "POST", rawBody: raw });
+  expect(res.status).toBe(200);
+}
+
+describe("security audit: the bill is measured from the artifact (F1)", () => {
+  test("declared 1 page but delivered 3: billed for 3, sha measured not asserted", async () => {
+    const { call, env } = await httpHarness({ ALLOW_UNSIGNED_WEBHOOKS: "true" });
+    await fundViaWebhook(call, "acct_sec", "cs_sec1");
+    const opened = await call("/projects", {
+      method: "POST",
+      body: { id: "sec_meas", markdown: "# Hi", customerId: "acct_sec", pages: 1 },
+    });
+    expect(opened.status).toBe(201);
+    expect((await opened.json()).project.estimate.amount).toBe(2);
+
+    const threePages = multiPagePdfB64(3);
+    const delivered = await call("/projects/sec_meas/deliver", {
+      method: "POST",
+      body: { bytesBase64: threePages, sha256: "aaaa", pageCount: 1 },
+    });
+    expect(delivered.status).toBe(200);
+    const body = await delivered.json();
+    // 3 measured pages price at 3 units x 2 minor = 6, not the declared 2.
+    expect(body.receipt.amount).toBe(6);
+    expect(body.project.pageCountSource).toBe("measured");
+
+    const instance = env.PROJECT_DO.instances.get("sec_meas");
+    const pdfMeta = await instance.state.storage.get("pdf");
+    expect(pdfMeta.pageCount).toBe(3);
+    expect(pdfMeta.sha256).toBe(await sha256HexOf(atob(threePages)));
+    expect(pdfMeta.sha256).not.toBe("aaaa");
+
+    const credits = await (await call("/customers/acct_sec/credits")).json();
+    expect(credits.customer.billedSoFar).toBe(6);
+  });
+
+  test("measured pages past the budget refuse delivery and spend nothing", async () => {
+    const { call } = await httpHarness({ ALLOW_UNSIGNED_WEBHOOKS: "true" });
+    await fundViaWebhook(call, "acct_sec2", "cs_sec2");
+    await call("/projects", {
+      method: "POST",
+      body: { id: "sec_over", markdown: "# Hi", customerId: "acct_sec2", pages: 1, budgetAmount: 4 },
+    });
+    const res = await call("/projects/sec_over/deliver", {
+      method: "POST",
+      body: { bytesBase64: multiPagePdfB64(3) },
+    });
+    expect(res.status).toBe(402);
+    expect((await res.json()).code).toBe("BUDGET_EXCEEDED");
+    const credits = await (await call("/customers/acct_sec2/credits")).json();
+    expect(credits.customer.billedSoFar).toBe(0);
+    const status = await (await call("/projects/sec_over")).json();
+    expect(status.project.state).toBe("OPEN");
+  });
+});
+
+describe("security audit: project ids are owned (F2)", () => {
+  test("a second customer cannot adopt, read, deliver or abandon the project", async () => {
+    const { call } = await httpHarness({ ALLOW_UNSIGNED_WEBHOOKS: "true" });
+    await fundViaWebhook(call, "acct_A", "cs_A");
+    await fundViaWebhook(call, "acct_B", "cs_B");
+    const opened = await call("/projects", {
+      method: "POST",
+      body: { id: "p_shared", markdown: "# A SECRET DOCUMENT", customerId: "acct_A", pages: 1 },
+    });
+    expect(opened.status).toBe(201);
+
+    const adopt = await call("/projects", {
+      method: "POST",
+      body: { id: "p_shared", markdown: "# B overwrite", customerId: "acct_B", pages: 1 },
+    });
+    expect(adopt.status).toBe(409);
+    const adoptBody = await adopt.json();
+    expect(adoptBody.code).toBe("PROJECT_OWNERSHIP_CONFLICT");
+    expect(JSON.stringify(adoptBody)).not.toContain("SECRET");
+
+    const anonRead = await call("/projects/p_shared?include=markdown");
+    expect(anonRead.status).toBe(409);
+    const wrongRead = await call("/projects/p_shared?include=markdown&customerId=acct_B");
+    expect(wrongRead.status).toBe(409);
+    const ownerRead = await call("/projects/p_shared?include=markdown&customerId=acct_A");
+    expect(ownerRead.status).toBe(200);
+    expect((await ownerRead.json()).markdown).toBe("# A SECRET DOCUMENT");
+
+    const foreignDeliver = await call("/projects/p_shared/deliver", {
+      method: "POST",
+      body: { bytesBase64: PDF_B64, customerId: "acct_B" },
+    });
+    expect(foreignDeliver.status).toBe(409);
+    const foreignAbandon = await call("/projects/p_shared/abandon", {
+      method: "POST", body: { customerId: "acct_B" },
+    });
+    expect(foreignAbandon.status).toBe(409);
+    const foreignPass = await call("/projects/p_shared/passes", {
+      method: "POST", body: { kind: "content", customerId: "acct_B" },
+    });
+    expect(foreignPass.status).toBe(409);
+
+    const creditsA = await (await call("/customers/acct_A/credits")).json();
+    expect(creditsA.customer.billedSoFar).toBe(0);
+    const status = await (await call("/projects/p_shared")).json();
+    expect(status.project.state).toBe("OPEN");
+
+    // The owner path still works end to end.
+    const ownerDeliver = await call("/projects/p_shared/deliver", {
+      method: "POST",
+      body: { bytesBase64: PDF_B64, customerId: "acct_A" },
+    });
+    expect(ownerDeliver.status).toBe(200);
+  });
+});
+
+describe("security audit: project id charset and document header (F3)", () => {
+  test("non-ASCII and CR/LF ids are refused at open", async () => {
+    const { call } = await httpHarness();
+    for (const id of ["p_rupee₹", "p_emoji😀", "p_bad\nx", "p_bad\rx", "p/bad", "..dots", "x".repeat(129)]) {
+      const res = await call("/projects", { method: "POST", body: { id, markdown: "# Hi" } });
+      expect(res.status).toBe(400);
+      expect((await res.json()).code).toBe("INVALID_INPUT");
+    }
+    const ok = await call("/projects", { method: "POST", body: { id: "p_good-1.2_x", markdown: "# Hi" } });
+    expect(ok.status).toBe(201);
+  });
+
+  test("a legacy non-ASCII id still serves the document with an RFC 5987 header", async () => {
+    const { call, env } = await httpHarness();
+    await call("/projects", { method: "POST", body: { id: "plegacy", markdown: "# Legacy" } });
+    const delivered = await call("/projects/plegacy/deliver", {
+      method: "POST", body: { bytesBase64: PDF_B64 },
+    });
+    expect(delivered.status).toBe(200);
+    const instance = env.PROJECT_DO.instances.get("plegacy");
+    const project = await instance.load();
+    await instance.save({ ...project, id: "plegacy😀" });
+    env.PROJECT_DO.instances.set("plegacy😀", instance);
+
+    const doc = await call(`/projects/${encodeURIComponent("plegacy😀")}/document.pdf`);
+    expect(doc.status).toBe(200);
+    const disposition = doc.headers.get("Content-Disposition");
+    expect(disposition).toContain('filename="plegacy_.pdf"');
+    expect(disposition).toContain("filename*=UTF-8''plegacy%F0%9F%98%80.pdf");
+    expect(disposition).not.toContain("😀");
+  });
+});
+
+describe("security audit: API key comparison still gates (non-blocking 7)", () => {
+  test("wrong key 401, right key passes", async () => {
+    const { call } = await httpHarness({ API_KEY: "sekret-key", DRY_RUN: "false" });
+    expect((await call("/customers/acct_x/credits")).status).toBe(401);
+    expect((await call("/customers/acct_x/credits", {
+      headers: { "X-Api-Key": "wrong-key" },
+    })).status).toBe(401);
+    expect((await call("/customers/acct_x/credits", {
+      headers: { "X-Api-Key": "sekret-key" },
+    })).status).toBe(200);
+  });
+});

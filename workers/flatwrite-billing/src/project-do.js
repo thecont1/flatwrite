@@ -1113,9 +1113,32 @@ export class ProjectDO {
     if (!projectId) {
       return jsonResponse(400, { error: 'id is required', code: 'INVALID_INPUT' });
     }
+    // The id becomes a DO name, an R2 key and a Content-Disposition
+    // filename. Restricting it to a portable ASCII charset at open
+    // keeps every downstream sink safe by construction (a CR/LF or
+    // non-ASCII id previously 500'd the paid document route).
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(projectId)) {
+      return jsonResponse(400, {
+        error: 'id must be 1-128 chars of letters, digits, dot, underscore or hyphen, starting with a letter or digit',
+        code: 'INVALID_INPUT',
+      });
+    }
+    const callerCustomerId = typeof body.customerId === 'string' && body.customerId.trim()
+      ? body.customerId.trim()
+      : undefined;
 
     const existing = await this.load();
     if (existing) {
+      // Ownership is bound at open: an id created by one customer can
+      // never be adopted by another. Without this check, re-opening
+      // an id returned the first customer's project — markdown and
+      // all — and its delivery spent the first customer's wallet.
+      if (ownershipConflict(existing.customerId, callerCustomerId)) {
+        return jsonResponse(409, {
+          error: 'project id belongs to a different customer',
+          code: 'PROJECT_OWNERSHIP_CONFLICT',
+        });
+      }
       if (existing.state === STATES.OPEN) {
         // Idempotent open: the same project id returns the same quote.
         // Repair a missing expiry alarm first: if the original alarm
@@ -1225,6 +1248,8 @@ export class ProjectDO {
     if (!project) {
       return jsonResponse(404, { error: 'no such project', code: 'NOT_FOUND' });
     }
+    const ownership = mutationOwnershipResponse(project, body);
+    if (ownership) return ownership;
 
     const now = Number.isFinite(Number(body.now)) ? Number(body.now) : Date.now();
     const markdown = typeof body.markdown === 'string' ? body.markdown : project.markdown;
@@ -1258,6 +1283,8 @@ export class ProjectDO {
     if (!project) {
       return jsonResponse(404, { error: 'no such project', code: 'NOT_FOUND' });
     }
+    const ownership = mutationOwnershipResponse(project, body);
+    if (ownership) return ownership;
     // Raising the budget is opening more work: reserve the increase
     // against the verified balance first. The server clock is sampled
     // AFTER that lookup, immediately before raiseBudget, so the
@@ -1318,6 +1345,8 @@ export class ProjectDO {
         code: 'ILLEGAL_TRANSITION',
       });
     }
+    const ownership = mutationOwnershipResponse(project, body);
+    if (ownership) return ownership;
 
     // A settled x402 payment pins this project to the revision it paid
     // for. While that checkpoint is unresolved, the delivery may only
@@ -1409,6 +1438,39 @@ export class ProjectDO {
         throw err;
       }
     }
+    // ── measure the artifact ─────────────────────────────────────────
+    // The bill must be computed from the bytes delivered, not from
+    // numbers the caller declared at open. Validate and decode the
+    // PDF once, here, before any price: measure its page count and
+    // SHA-256 server-side, and re-price the document base from the
+    // MEASURED pages. The adjustment touches only the base (passes
+    // keep their weights; measurement is not another iteration).
+    // When neither page signal is readable (compressed object
+    // streams), the declared count stands and pageCountSource says
+    // so — a documented residual, not a silent trust.
+    const decoded = this.decodePdfBody(body);
+    if (decoded instanceof Response) return decoded;
+    let validatedBytes = decoded;
+    const measuredSha256 = await sha256Hex(decoded);
+    const measuredPages = countPdfPages(decoded);
+    if (measuredPages > 0) {
+      const { complexity } = documentComplexityFor(project.markdown, measuredPages);
+      if (complexity.units !== project.baseUnits) {
+        const ledger = project.pendingLedger.slice();
+        if (ledger.length) {
+          const last = ledger.length - 1;
+          ledger[last] = { ...ledger[last], documentUnits: complexity.units };
+        }
+        project = {
+          ...project,
+          baseUnits: complexity.units,
+          units: meter.roundUnits(project.units + (complexity.units - project.baseUnits)),
+          pages: measuredPages,
+          pageCountSource: 'measured',
+          pendingLedger: ledger,
+        };
+      }
+    }
     const priced = priceQuote(project.units, project.rate.perUnit, {
       currency: project.rate.currency,
     });
@@ -1426,7 +1488,7 @@ export class ProjectDO {
     }
 
     // ── the x402 rail: payment first, bytes second ───────────────────
-    let validatedBytes = null;
+    // validatedBytes was decoded and measured above, before pricing.
     if (project.rail === 'x402') {
       const x402 = createX402Adapter(this.env);
       // Never issue an unpayable challenge: without a deposit address
@@ -1556,8 +1618,14 @@ export class ProjectDO {
       key,
       stored: false,
       size: bytes.byteLength,
-      sha256: body.sha256 || null,
-      pageCount: Number.isFinite(Number(body.pageCount)) ? Number(body.pageCount) : null,
+      // Measured server-side over the stored bytes. A caller-supplied
+      // sha256/pageCount is never recorded: assertions are not
+      // measurements, and the receipt's determinism claim rests on
+      // this being computed here.
+      sha256: measuredSha256,
+      pageCount: measuredPages > 0
+        ? measuredPages
+        : (Number.isFinite(Number(body.pageCount)) ? Number(body.pageCount) : null),
     };
     // Cleanup intent BEFORE the bucket write: if this isolate dies
     // between the two writes, the deterministic key is already
@@ -1740,6 +1808,8 @@ export class ProjectDO {
     if (!project) {
       return jsonResponse(404, { error: 'no such project', code: 'NOT_FOUND' });
     }
+    const ownership = mutationOwnershipResponse(project, body);
+    if (ownership) return ownership;
     // A settled x402 payment must never be stranded by abandonment:
     // money moved for this revision, so the only resolution is to
     // deliver that revision (compensation, if ever wanted, is an
@@ -1781,10 +1851,15 @@ export class ProjectDO {
       return jsonResponse(404, { error: 'the document has been deleted', code: 'NOT_FOUND' });
     }
     const bytes = typeof object?.arrayBuffer === 'function' ? await object.arrayBuffer() : object;
+    // RFC 5987: the ASCII fallback is sanitised even for legacy ids
+    // created before the open-time charset rule; filename* carries
+    // the exact name. A raw id in the header could otherwise break
+    // (or, on lenient runtimes, inject into) the response.
+    const safeId = String(project.id).replace(/[^A-Za-z0-9._-]/gu, '_');
     return new Response(bytes, {
       headers: {
         'Content-Type': 'application/pdf',
-        'Content-Disposition': `inline; filename="${project.id}.pdf"`,
+        'Content-Disposition': `inline; filename="${safeId}.pdf"; filename*=UTF-8''${encodeURIComponent(`${project.id}.pdf`)}`,
         'Cache-Control': 'private, max-age=300',
       },
     });
@@ -1802,6 +1877,17 @@ export class ProjectDO {
     const include = request
       ? new URL(request.url).searchParams.get('include')
       : null;
+    // The markdown is the sensitive read: a project bound to a
+    // customer only hands it to a caller naming that customer.
+    if (include === 'markdown' && namedCustomerId(project.customerId)) {
+      const cid = request ? new URL(request.url).searchParams.get('customerId') : null;
+      if (namedCustomerId(cid) !== namedCustomerId(project.customerId)) {
+        return jsonResponse(409, {
+          error: 'customerId does not own this project',
+          code: 'PROJECT_OWNERSHIP_CONFLICT',
+        });
+      }
+    }
     const payload = {
       project: summarise(project),
       pending: pendingUsage(project),
@@ -2404,7 +2490,7 @@ function jsonResponse(status, payload) {
 
 async function readJson(request) {
   try {
-    const text = await request.text();
+    const text = await readCappedText(request);
     if (!text) return {};
     const parsed = JSON.parse(text);
     // A JSON null/array/string body parses fine and then throws on
@@ -2417,11 +2503,114 @@ async function readJson(request) {
   }
 }
 
+/**
+ * Project ownership: the customer bound at open. Two present-but-
+ * different identities always conflict; a named project also cannot
+ * be re-opened anonymously. (The shared API key remains the trust
+ * domain — customerId is tenancy binding, not authentication.)
+ */
+function namedCustomerId(value) {
+  return typeof value === 'string' && value.trim() && value.trim() !== 'anonymous'
+    ? value.trim()
+    : undefined;
+}
+
+function ownershipConflict(ownerCustomerId, callerCustomerId) {
+  const owner = namedCustomerId(ownerCustomerId);
+  const caller = namedCustomerId(callerCustomerId);
+  return Boolean(owner || caller) && owner !== caller;
+}
+
+/**
+ * Mutation guard: when a mutation names a customerId, it must be the
+ * project's owner. Mutations that name none keep working (the MCP
+ * surfaces' internal calls and anonymous projects), which is the
+ * documented residual of the one-key model.
+ */
+function mutationOwnershipResponse(project, body) {
+  const caller = namedCustomerId(body && body.customerId) || null;
+  if (caller === null || caller === namedCustomerId(project.customerId)) return null;
+  return jsonResponse(409, {
+    error: 'customerId does not own this project',
+    code: 'PROJECT_OWNERSHIP_CONFLICT',
+  });
+}
+
+/**
+ * Page count measured from the delivered bytes themselves. Page
+ * objects are counted first (a crafted /Count cannot lie below the
+ * number of page dicts actually present); the root /Count is the
+ * fallback. Returns 0 when neither signal is readable (e.g. page
+ * dicts inside compressed object streams) — the caller then keeps
+ * the declared count and says so.
+ */
+function countPdfPages(bytes) {
+  let text;
+  try {
+    text = new TextDecoder('latin1').decode(bytes);
+  } catch {
+    text = '';
+    const CHUNK = 8192;
+    for (let i = 0; i < bytes.byteLength; i += CHUNK) {
+      text += String.fromCharCode(...bytes.subarray(i, i + CHUNK));
+    }
+  }
+  const pageObjects = (text.match(/\/Type\s*\/Page(?![A-Za-z])/g) || []).length;
+  if (pageObjects > 0) return pageObjects;
+  let max = 0;
+  for (const match of text.matchAll(/\/Count\s+(\d+)/g)) {
+    const n = Number(match[1]);
+    if (n > max) max = n;
+  }
+  return max;
+}
+
+/** SHA-256 hex over the delivered bytes — measured, never caller-supplied. */
+async function sha256Hex(bytes) {
+  const digest = await crypto.subtle.digest('SHA-256', bytes);
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+/* JSON bodies are capped while streaming: an unbounded read lets a
+ * caller exhaust the isolate before any handler validation runs. A
+ * body over the cap reads as empty, so handlers answer their typed
+ * 400s instead of a 500. 16 MB comfortably covers a base64 PDF. */
+const MAX_JSON_BODY_BYTES = 16 * 1024 * 1024;
+
+async function readCappedText(request) {
+  if (!request || !request.body || typeof request.body.getReader !== 'function') {
+    const text = await request.text();
+    return text.length > MAX_JSON_BODY_BYTES ? null : text;
+  }
+  const reader = request.body.getReader();
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > MAX_JSON_BODY_BYTES) {
+      try { await reader.cancel(); } catch { /* already closed */ }
+      return null;
+    }
+    chunks.push(value);
+  }
+  const all = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    all.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(all);
+}
+
 function statusForCode(code) {
   switch (code) {
     case 'INVALID_INPUT':
       return 400;
     case 'ILLEGAL_TRANSITION':
+      return 409;
+    case 'PROJECT_OWNERSHIP_CONFLICT':
       return 409;
     case 'PROJECT_EXPIRED':
       return 410;

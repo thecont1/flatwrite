@@ -90,7 +90,12 @@ function jsonResponse(status, payload, extraHeaders = {}) {
  * Public discovery (health, pricing, packs, webhook, landing pages)
  * is handled before this gate and stays available.
  */
-function authenticate(request, env) {
+async function sha256HexText(text) {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(String(text)));
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+async function authenticate(request, env) {
   const configured = env && env.API_KEY;
   if (!configured) {
     if (!isDryRun(env) && !(env && env.ALLOW_OPEN_API === 'true')) {
@@ -103,8 +108,20 @@ function authenticate(request, env) {
     return { ok: true, mode: 'open' };
   }
   const provided = request.headers.get('X-Api-Key') || '';
-  if (provided && provided === configured) {
-    return { ok: true, mode: 'key' };
+  if (provided && globalThis.crypto && crypto.subtle) {
+    // Timing-safe: hash both sides, then compare digests in constant
+    // time. `===` on the raw key leaks length and prefix timing.
+    const [providedHash, configuredHash] = await Promise.all([
+      sha256HexText(provided),
+      sha256HexText(configured),
+    ]);
+    let diff = 0;
+    for (let i = 0; i < providedHash.length; i++) {
+      diff |= providedHash.charCodeAt(i) ^ configuredHash.charCodeAt(i);
+    }
+    if (diff === 0) {
+      return { ok: true, mode: 'key' };
+    }
   }
   return { ok: false, status: 401, body: { error: 'Unauthorized', code: 'UNAUTHORIZED' } };
 }
@@ -552,7 +569,7 @@ export default {
       return response;
     }
 
-    const auth = authenticate(request, env);
+    const auth = await authenticate(request, env);
     if (!auth.ok) {
       return jsonResponse(auth.status, auth.body);
     }
@@ -639,7 +656,10 @@ export default {
         // that owns the project (the MCP tool needs it to render a
         // delivery without the agent resending the whole thing).
         const include = url.searchParams.get('include');
-        const target = include === 'markdown' ? 'status?include=markdown' : 'status';
+        const cid = url.searchParams.get('customerId');
+        const target = include === 'markdown'
+          ? `status?include=markdown${cid ? `&customerId=${encodeURIComponent(cid)}` : ''}`
+          : 'status';
         const result = await forward(env, projectId, target, 'GET');
         return jsonResponse(result.status, result.payload);
       }
@@ -722,9 +742,41 @@ export default {
   },
 };
 
+/* Bodies are capped while streaming (16 MB covers a base64 PDF with
+ * room to spare); an over-cap body reads as empty so handlers answer
+ * their typed 400s instead of buffering unbounded input. */
+const MAX_JSON_BODY_BYTES = 16 * 1024 * 1024;
+
+async function readCappedText(request) {
+  if (!request || !request.body || typeof request.body.getReader !== 'function') {
+    const text = await request.text();
+    return text.length > MAX_JSON_BODY_BYTES ? null : text;
+  }
+  const reader = request.body.getReader();
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > MAX_JSON_BODY_BYTES) {
+      try { await reader.cancel(); } catch { /* already closed */ }
+      return null;
+    }
+    chunks.push(value);
+  }
+  const all = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    all.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(all);
+}
+
 async function readJson(request) {
   try {
-    const text = await request.text();
+    const text = await readCappedText(request);
     if (!text) return {};
     const parsed = JSON.parse(text);
     // JSON null/arrays/primitives parse fine and then throw on
