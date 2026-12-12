@@ -591,6 +591,9 @@ function abandonProject(project, options) {
   const next = {
     ...project,
     state: STATES.ABANDONED,
+    // Privacy: abandonment deletes the document content with the
+    // bytes (README promises no retained document content).
+    markdown: '',
     endedAt: now,
     pendingLedger: [],
     billableLedger: [],
@@ -616,6 +619,9 @@ function expireProject(project, options) {
   const next = {
     ...project,
     state: STATES.EXPIRED,
+    // Privacy: expiry deletes the document content with the bytes,
+    // exactly like abandonment.
+    markdown: '',
     endedAt: now,
     pendingLedger: [],
     billableLedger: [],

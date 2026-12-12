@@ -497,7 +497,7 @@ describe("billing worker — DRY_RUN, no credentials", () => {
     expect(passedBody.billed).toBe(false);
     expect(passedBody.project.billableLedger).toBeUndefined();
 
-    const delivered = await post("/deliver", { bytesBase64: btoa("%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\nstartxref\n0\n%%EOF"), pageCount: 2 });
+    const delivered = await post("/deliver", { bytesBase64: btoa("%PDF-1.4\n1 0 obj\n<< /Type /Page /Parent 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Count 1 /Kids [1 0 R] >>\nendobj\ntrailer\n<<>>\nstartxref\n0\n%%EOF"), pageCount: 2 });
     expect(delivered.status).toBe(200);
     const deliveredBody = await delivered.json();
     expect(deliveredBody.event.eventId).toMatch(/^evt_/);
@@ -566,7 +566,7 @@ describe("billing worker — DRY_RUN, no credentials", () => {
     }));
 
     await post("/open", { id: "w_4", markdown: "# Hi", rail: "x402" });
-    const challenged = await post("/deliver", { bytesBase64: btoa("%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\nstartxref\n0\n%%EOF") });
+    const challenged = await post("/deliver", { bytesBase64: btoa("%PDF-1.4\n1 0 obj\n<< /Type /Page /Parent 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Count 1 /Kids [1 0 R] >>\nendobj\ntrailer\n<<>>\nstartxref\n0\n%%EOF") });
     expect(challenged.status).toBe(402);
     const body = await challenged.json();
     expect(body.code).toBe("PAYMENT_REQUIRED");
@@ -735,7 +735,7 @@ describe("the billing worker over HTTP", () => {
 
     const delivered = await call("/projects/http_1/deliver", {
       method: "POST",
-      body: { bytesBase64: btoa("%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\nstartxref\n0\n%%EOF"), sha256: "abc" },
+      body: { bytesBase64: btoa("%PDF-1.4\n1 0 obj\n<< /Type /Page /Parent 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Count 1 /Kids [1 0 R] >>\nendobj\ntrailer\n<<>>\nstartxref\n0\n%%EOF"), sha256: "abc" },
     });
     expect(delivered.status).toBe(200);
     const deliveredBody = await delivered.json();
@@ -754,7 +754,7 @@ describe("the billing worker over HTTP", () => {
     await call("/projects", { method: "POST", body: { id: "http_x", markdown: "# Doc", rail: "x402" } });
     const response = await call("/projects/http_x/deliver", {
       method: "POST",
-      body: { bytesBase64: btoa("%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\nstartxref\n0\n%%EOF") },
+      body: { bytesBase64: btoa("%PDF-1.4\n1 0 obj\n<< /Type /Page /Parent 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Count 1 /Kids [1 0 R] >>\nendobj\ntrailer\n<<>>\nstartxref\n0\n%%EOF") },
     });
 
     expect(response.status).toBe(402);

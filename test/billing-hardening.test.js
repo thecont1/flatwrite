@@ -13,8 +13,8 @@ import { createRequire } from "node:module";
 const require = createRequire(import.meta.url);
 const projectCore = require("../core/project.js");
 
-const PDF_B64 = btoa("%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\nstartxref\n0\n%%EOF");
-const PDF_B64_2 = btoa("%PDF-1.7\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\nstartxref\n0\n%%EOF");
+const PDF_B64 = btoa("%PDF-1.4\n1 0 obj\n<< /Type /Page /Parent 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Count 1 /Kids [1 0 R] >>\nendobj\ntrailer\n<<>>\nstartxref\n0\n%%EOF");
+const PDF_B64_2 = btoa("%PDF-1.7\n1 0 obj\n<< /Type /Page /Parent 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Count 1 /Kids [1 0 R] >>\nendobj\n3 0 obj\n<< /Note (second revision) >>\nendobj\ntrailer\n<<>>\nstartxref\n0\n%%EOF");
 
 function fakeStorage() {
   const map = new Map();
@@ -155,7 +155,9 @@ describe("delivery ordering and validation", () => {
 
     const big = "# Big\n\n" + "word ".repeat(2000);
     const delivered = await call("/projects/ord_4/deliver", {
-      method: "POST", body: { bytesBase64: PDF_B64, markdown: big, pages: 40 },
+      // A readable 40-page artifact: the measured count (not the
+      // declared pages) prices the replacement.
+      method: "POST", body: { bytesBase64: multiPagePdfB64(40), markdown: big, pages: 40 },
     });
     expect(delivered.status).toBe(200);
     const body = await delivered.json();
@@ -1110,5 +1112,250 @@ describe("security audit: API key comparison still gates (non-blocking 7)", () =
     expect((await call("/customers/acct_x/credits", {
       headers: { "X-Api-Key": "sekret-key" },
     })).status).toBe(200);
+  });
+});
+
+/* ── CodeRabbit round 3 (PR #48): readable artifacts, checkpoint
+   durability, pending-open recovery, currency gate, privacy ── */
+
+describe("coderabbit r3: unreadable PDFs never bill (449/486)", () => {
+  test("EOF markers without readable page structure are rejected 400, project stays OPEN", async () => {
+    const { call } = await httpHarness();
+    await call("/projects", { method: "POST", body: { id: "unread_1", markdown: "# Hi" } });
+    const unreadable = btoa("%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\nstartxref\n0\n%%EOF");
+    const res = await call("/projects/unread_1/deliver", {
+      method: "POST", body: { bytesBase64: unreadable },
+    });
+    expect(res.status).toBe(400);
+    const body = await res.json();
+    expect(body.code).toBe("INVALID_INPUT");
+    expect(body.error).toContain("readable");
+    const status = await (await call("/projects/unread_1")).json();
+    expect(status.project.state).toBe("OPEN");
+    expect(status.event).toBe(null);
+  });
+});
+
+describe("coderabbit r3: PDF validation precedes delivery-time passes (495/8137)", () => {
+  test("rejected delivery persists no replacement markdown and no pass", async () => {
+    const { call } = await httpHarness();
+    await call("/projects", { method: "POST", body: { id: "vv_1", markdown: "# Small" } });
+    const rejected = await call("/projects/vv_1/deliver", {
+      method: "POST", body: { markdown: "# Replacement", pages: 40 },
+    });
+    expect(rejected.status).toBe(400);
+    const status = await (await call("/projects/vv_1?include=markdown")).json();
+    expect(status.markdown).toBe("# Small");
+    expect(status.project.passes).toBe(0);
+
+    const accepted = await call("/projects/vv_1/deliver", {
+      method: "POST", body: { bytesBase64: PDF_B64, markdown: "# Replacement" },
+    });
+    expect(accepted.status).toBe(200);
+    const after = await (await call("/projects/vv_1?include=markdown")).json();
+    expect(after.markdown).toBe("# Replacement");
+    expect(after.project.passes).toBe(1);
+  });
+
+  test("replacement fits the budget when the MEASURED artifact is small, despite declared 40 pages", async () => {
+    const { call } = await httpHarness({ ALLOW_UNSIGNED_WEBHOOKS: "true" });
+    await fundViaWebhook(call, "acct_fit", "cs_fit");
+    await call("/projects", {
+      method: "POST",
+      body: { id: "fit_1", markdown: "# Small", customerId: "acct_fit" },
+    });
+    const res = await call("/projects/fit_1/deliver", {
+      method: "POST",
+      body: { bytesBase64: PDF_B64, markdown: "# Bigger replacement", pages: 40 },
+    });
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.receipt.amount).toBeLessThan(40);
+  });
+});
+
+describe("coderabbit r3: x402 checkpoint durability and digest binding (451/501)", () => {
+  function x402Harness({ piFails = false } = {}) {
+    const state = { settleCalls: 0, piCalls: 0, putFails: true };
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes("facilitator.test/settle")) {
+        state.settleCalls++;
+        return new Response(JSON.stringify({ success: true, transaction: "tx_abc" }), { status: 200 });
+      }
+      if (u.includes("api.stripe.com/v1/payment_intents")) {
+        state.piCalls++;
+        if (piFails) return new Response(JSON.stringify({ error: "stripe down" }), { status: 500 });
+        return new Response(JSON.stringify({ id: "pi_abc" }), { status: 200 });
+      }
+      return realFetch(url);
+    };
+    const bucket = fakeBucket();
+    const realPut = bucket.put.bind(bucket);
+    bucket.put = async (key, value, opts) => {
+      if (state.putFails) throw new Error("r2 unavailable");
+      return realPut(key, value, opts);
+    };
+    return httpHarness({
+      DRY_RUN: "false",
+      ALLOW_OPEN_API: "true",
+      X402_DEPOSIT_ADDRESS: "0xdeposit",
+      X402_FACILITATOR_URL: "http://facilitator.test",
+      STRIPE_SECRET_KEY: "sk_test_fake",
+      PDF_BUCKET: bucket,
+    }).then(({ call, env }) => ({ call, env, bucket, state }));
+  }
+
+  const proof = () => btoa(JSON.stringify({ proof: 1 }));
+
+  test("checkpoint (with hash + digest) survives a failed PaymentIntent record; abandon refused; retry does not re-settle", async () => {
+    const { call, env, state } = await x402Harness({ piFails: true });
+    await call("/projects", { method: "POST", body: { id: "xchk_1", markdown: "# Hi", rail: "x402" } });
+    const first = await call("/projects/xchk_1/deliver", {
+      method: "POST", body: { bytesBase64: PDF_B64, payment: proof() },
+    });
+    expect(first.status).toBe(500); // R2 write fails after settlement+record attempt
+    expect(state.settleCalls).toBe(1);
+
+    const instance = env.PROJECT_DO.instances.get("xchk_1");
+    const outbox = await instance.loadOutbox();
+    const entry = outbox.find((e) => e.rail === "x402" && e.kind === "payment_intent");
+    expect(entry.transactionHash).toBe("tx_abc");
+    expect(entry.recorded).toBe(false);
+    expect(entry.pdfSha256).toBe(await sha256HexOf(atob(PDF_B64)));
+
+    const abandon = await call("/projects/xchk_1/abandon", { method: "POST", body: {} });
+    expect(abandon.status).toBe(409);
+    expect((await abandon.json()).code).toBe("PAYMENT_UNRESOLVED");
+
+    state.putFails = false;
+    const retry = await call("/projects/xchk_1/deliver", {
+      method: "POST", body: { bytesBase64: PDF_B64, payment: proof() },
+    });
+    expect(retry.status).toBe(200);
+    expect(state.settleCalls).toBe(1);
+  });
+
+  test("replacement bytes cannot reuse a settlement paid for different bytes", async () => {
+    const { call, env, bucket, state } = await x402Harness();
+    await call("/projects", { method: "POST", body: { id: "xchk_2", markdown: "# Hi", rail: "x402" } });
+    const first = await call("/projects/xchk_2/deliver", {
+      method: "POST", body: { bytesBase64: PDF_B64, payment: proof() },
+    });
+    expect(first.status).toBe(500);
+    expect(state.settleCalls).toBe(1);
+    expect(env).toBeTruthy();
+
+    state.putFails = false;
+    const retry = await call("/projects/xchk_2/deliver", {
+      method: "POST", body: { bytesBase64: PDF_B64_2, payment: proof() },
+    });
+    expect(retry.status).toBe(200);
+    // Different digest: the old checkpoint did not match, so the
+    // facilitator settled this delivery afresh.
+    expect(state.settleCalls).toBe(2);
+    const stored = bucket.objects.get("projects/xchk_2/document.pdf");
+    expect(new TextDecoder().decode(stored)).toContain("second revision");
+  });
+});
+
+describe("coderabbit r3: pending-open reservation recovery (489)", () => {
+  test("failed save + failed release: the alarm releases the stranded hold", async () => {
+    const { ProjectDO, CustomerDO } = await import("../workers/flatwrite-billing/src/project-do.js");
+    const customer = new CustomerDO({ storage: fakeStorage() }, {});
+    await customer.fetch(new Request("https://do.internal/fund", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ customerId: "acct_p", creditId: "cs_p", amountMinor: 500, currency: "USD" }),
+    }));
+    let releaseFails = 1;
+    const customerStub = {
+      fetch: async (request) => {
+        if (new URL(request.url).pathname.includes("release") && releaseFails > 0) {
+          releaseFails--;
+          return new Response(JSON.stringify({ error: "ledger unavailable" }), { status: 500 });
+        }
+        return customer.fetch(request);
+      },
+    };
+    const map = new Map();
+    let failSave = true;
+    const storage = {
+      map,
+      async get(key) { return map.get(key); },
+      async put(key, value) {
+        if (key === "project" && failSave) {
+          failSave = false;
+          throw new Error("storage unavailable");
+        }
+        map.set(key, value);
+      },
+      async delete(key) { map.delete(key); },
+      async setAlarm() {},
+      async deleteAlarm() {},
+    };
+    const projectDo = new ProjectDO({ storage }, {
+      PDF_BUCKET: fakeBucket(),
+      CUSTOMER_DO: { idFromName: (n) => String(n), get: () => customerStub },
+    });
+    const opened = await projectDo.fetch(new Request("https://do.internal/open", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id: "pend_1", markdown: "# Hi", customerId: "acct_p" }),
+    }));
+    expect(opened.status).toBe(500);
+
+    const held = await (await customer.fetch(
+      new Request("https://do.internal/status?customerId=acct_p"),
+    )).json();
+    expect(held.customer.heldMinor).toBe(200);
+
+    await projectDo.alarm();
+    const released = await (await customer.fetch(
+      new Request("https://do.internal/status?customerId=acct_p"),
+    )).json();
+    expect(released.customer.heldMinor).toBe(0);
+    expect(released.customer.balanceMinor).toBe(500);
+    expect(map.has("pending_open")).toBe(false);
+  });
+});
+
+describe("coderabbit r3: checkout currency gate (8144) and markdown privacy (8133)", () => {
+  test("EUR wallet cannot mint a USD Checkout session; USD wallet can", async () => {
+    const { call, env } = await httpHarness({ ALLOW_UNSIGNED_WEBHOOKS: "true" });
+    const fxStub = env.CUSTOMER_DO.get("acct_fx2");
+    await fxStub.fetch(new Request("https://do.internal/fund", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ customerId: "acct_fx2", creditId: "cs_eur2", amountMinor: 700, currency: "EUR" }),
+    }));
+    const blocked = await call("/checkout/credit-pack", {
+      method: "POST", body: { customerId: "acct_fx2", packId: "starter" },
+    });
+    expect(blocked.status).toBe(409);
+    expect((await blocked.json()).code).toBe("CURRENCY_MISMATCH");
+
+    await fundViaWebhook(call, "acct_usd2", "cs_usd2");
+    const allowed = await call("/checkout/credit-pack", {
+      method: "POST", body: { customerId: "acct_usd2", packId: "starter" },
+    });
+    expect(allowed.status).toBe(200);
+  });
+
+  test("abandoned and expired projects retain no markdown", async () => {
+    const { call, env } = await httpHarness();
+    await call("/projects", { method: "POST", body: { id: "priv_ab", markdown: "# Secret draft" } });
+    await call("/projects/priv_ab/abandon", { method: "POST", body: {} });
+    const abandoned = await (await call("/projects/priv_ab?include=markdown")).json();
+    expect(abandoned.markdown).toBe("");
+
+    await call("/projects", { method: "POST", body: { id: "priv_ex", markdown: "# Secret draft 2", ttlMs: 1000 } });
+    const instance = env.PROJECT_DO.instances.get("priv_ex");
+    const project = await instance.load();
+    await instance.save({ ...project, expiresAt: Date.now() - 1 });
+    await instance.alarm();
+    const expired = await (await call("/projects/priv_ex?include=markdown")).json();
+    expect(expired.markdown).toBe("");
+    expect(expired.project.state).toBe("EXPIRED");
   });
 });

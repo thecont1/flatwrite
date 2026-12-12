@@ -72,6 +72,9 @@ const {
 const KEY_PROJECT = 'project';
 const KEY_OUTBOX = 'outbox';
 const KEY_PDF = 'pdf';
+/* A project whose creation reserved funds but never saved: the
+ * pending record carries enough to release the hold on retry/alarm. */
+const KEY_PENDING_OPEN = 'pending_open';
 
 /** Outbox retry cap: entries dead-letter (entry.failed) instead of retrying forever. */
 const MAX_OUTBOX_ATTEMPTS = 12;
@@ -1035,6 +1038,18 @@ export class ProjectDO {
         code: 'INVALID_INPUT',
       });
     }
+    // Structure, not just markers: a readable page tree must be
+    // present (/Type/Page dicts or a /Count). End markers alone
+    // qualify a file no reader can open, and an unmeasurable page
+    // count would force the bill back onto caller-declared pages.
+    // Supported PDFs are those exposing page structure uncompressed
+    // — every pipeline-rendered PDF does.
+    if (countPdfPages(bytes) === 0) {
+      return jsonResponse(400, {
+        error: 'deliver requires a readable PDF (no readable page structure; page dicts must be present uncompressed)',
+        code: 'INVALID_INPUT',
+      });
+    }
     return bytes;
   }
 
@@ -1139,6 +1154,9 @@ export class ProjectDO {
           code: 'PROJECT_OWNERSHIP_CONFLICT',
         });
       }
+      // A saved project supersedes any pending-open record a crashed
+      // retry left behind (creation completed; the hold stays).
+      await this.state.storage.delete(KEY_PENDING_OPEN).catch(() => {});
       if (existing.state === STATES.OPEN) {
         // Idempotent open: the same project id returns the same quote.
         // Repair a missing expiry alarm first: if the original alarm
@@ -1207,8 +1225,30 @@ export class ProjectDO {
     // so the same funds cannot be promised to a second project.
     // A verified shortfall is 402; a failed lookup is a distinct
     // retryable 503. Anonymous and x402 projects skip the reserve.
+    //
+    // A crashed earlier attempt may have left a pending-open record
+    // (funds reserved, project never saved): reconcile it before
+    // reserving again, or the hold leaks forever — no project
+    // exists for the alarm to clean up.
+    const stalePending = await this.state.storage.get(KEY_PENDING_OPEN).catch(() => null);
+    if (stalePending) {
+      const released = await this.releaseCredits(stalePending);
+      if (!released) {
+        return jsonResponse(503, {
+          error: 'a previous open attempt for this id is still being reconciled; retry shortly',
+          code: 'CREDITS_LOOKUP_FAILED',
+        });
+      }
+      await this.state.storage.delete(KEY_PENDING_OPEN).catch(() => {});
+    }
+    // Persist the pending-open record BEFORE reserving funds, and arm
+    // a near alarm: any crash between reserve and save is recovered
+    // by the alarm (or the next open) releasing the hold.
+    await this.state.storage.put(KEY_PENDING_OPEN, project);
+    await this.state.storage.setAlarm(Date.now() + 60000).catch(() => {});
     const reservation = await this.reserveCredits(project);
     if (reservation.ok === false) {
+      await this.state.storage.delete(KEY_PENDING_OPEN).catch(() => {});
       return jsonResponse(reservation.status, {
         error: reservation.error,
         code: reservation.code,
@@ -1222,9 +1262,19 @@ export class ProjectDO {
       await this.state.storage.setAlarm(project.expiresAt);
       await this.save(project);
     } catch (err) {
-      if (reservation.ok) await this.releaseCredits(project);
+      if (reservation.ok) {
+        const released = await this.releaseCredits(project);
+        // Release failed too: keep the pending-open record so the
+        // alarm (or a retry) finishes the release instead of the
+        // hold leaking with no project to clean up.
+        if (released) await this.state.storage.delete(KEY_PENDING_OPEN).catch(() => {});
+      } else {
+        await this.state.storage.delete(KEY_PENDING_OPEN).catch(() => {});
+      }
       throw err;
     }
+    // Creation succeeded: the hold stays, the pending record goes.
+    await this.state.storage.delete(KEY_PENDING_OPEN).catch(() => {});
 
     return jsonResponse(201, {
       project: summarise(project),
@@ -1380,13 +1430,26 @@ export class ProjectDO {
       return jsonResponse(410, { error: 'project has expired', code: 'PROJECT_EXPIRED' });
     }
 
+    // ── validate and measure the artifact FIRST ──────────────────────
+    // Decoding precedes every delivery-time revision save: a rejected
+    // payload must not persist replacement markdown or a pass. The
+    // measured page count (always readable — decodePdfBody rejects
+    // PDFs without readable page structure) is the page term for the
+    // passes below and for the final price; declared pages are never
+    // the bill's basis.
+    const decoded = this.decodePdfBody(body);
+    if (decoded instanceof Response) return decoded;
+    let validatedBytes = decoded;
+    const measuredSha256 = await sha256Hex(decoded);
+    const measuredPages = countPdfPages(decoded);
+
     // Replacement markdown is metered HERE, at the billing boundary,
     // whatever the caller did: delivering different (e.g. larger)
     // content than the last checked revision records a content pass
     // and re-prices from the new document before any price, challenge
     // or payment is computed. Identical markdown adds no pass.
     if (typeof body.markdown === 'string' && body.markdown !== project.markdown) {
-      const { complexity } = documentComplexityFor(body.markdown, body.pages);
+      const { complexity } = documentComplexityFor(body.markdown, measuredPages);
       let passed;
       try {
         passed = recordPass(project, {
@@ -1418,7 +1481,7 @@ export class ProjectDO {
       // style pass re-priced from THIS layout (its authoritative page
       // count), so the billed style is the delivered style. Repeating
       // the already-effective style adds no pass.
-      const { complexity } = documentComplexityFor(project.markdown, body.pages);
+      const { complexity } = documentComplexityFor(project.markdown, measuredPages);
       try {
         const passed = recordPass(project, {
           kind: 'style',
@@ -1438,21 +1501,11 @@ export class ProjectDO {
         throw err;
       }
     }
-    // ── measure the artifact ─────────────────────────────────────────
-    // The bill must be computed from the bytes delivered, not from
-    // numbers the caller declared at open. Validate and decode the
-    // PDF once, here, before any price: measure its page count and
-    // SHA-256 server-side, and re-price the document base from the
-    // MEASURED pages. The adjustment touches only the base (passes
-    // keep their weights; measurement is not another iteration).
-    // When neither page signal is readable (compressed object
-    // streams), the declared count stands and pageCountSource says
-    // so — a documented residual, not a silent trust.
-    const decoded = this.decodePdfBody(body);
-    if (decoded instanceof Response) return decoded;
-    let validatedBytes = decoded;
-    const measuredSha256 = await sha256Hex(decoded);
-    const measuredPages = countPdfPages(decoded);
+    // ── measured re-price (safety net) ───────────────────────────────
+    // The passes above already priced from the measured count; this
+    // delta adjustment covers any path that did not (and keeps the
+    // base honest if the branches above change). It touches only the
+    // document base — passes keep their weights.
     if (measuredPages > 0) {
       const { complexity } = documentComplexityFor(project.markdown, measuredPages);
       if (complexity.units !== project.baseUnits) {
@@ -1542,22 +1595,21 @@ export class ProjectDO {
       // finish the delivery — asking the facilitator to settle a
       // second time for one delivery would charge the buyer twice.
       const eventId = projectCore.billableEventId(project.id, project.rendererVersion);
+      // The checkpoint is bound to the exact bytes settled for: a
+      // retry carrying replacement bytes (same count/markdown/style)
+      // must not reuse a settlement paid for different bytes.
       const checkpoint = outbox.find((e) => (
         e.rail === 'x402'
         && e.kind === 'payment_intent'
         && e.eventId === eventId
         && e.amount === priced.amount
+        && e.pdfSha256 === measuredSha256
         && e.transactionHash
       ));
 
       if (!checkpoint) {
-        // Bytes are validated before money moves: an invalid payload
-        // must never be settled against, and the project stays OPEN
-        // so the caller can resend good bytes.
-        const validated = this.decodePdfBody(body);
-        if (validated instanceof Response) return validated;
-        validatedBytes = validated;
-
+        // Bytes were validated and measured before pricing; an
+        // invalid payload never reaches settlement.
         const settlement = await x402.settle({
           paymentHeader: body.payment,
           requirements,
@@ -1570,22 +1622,33 @@ export class ProjectDO {
           });
         }
 
-        const recorded = await x402.recordPaymentIntent({
-          amount: priced.amount,
-          currency: priced.currency,
-          transactionHash: settlement.transaction,
-        });
-        outbox.push({
+        // Persist the settlement checkpoint BEFORE the PaymentIntent
+        // request: if this isolate stops during that call, the hash
+        // (and the pinned revision it implies) survives, so a retry
+        // resumes instead of settling again and abandonment stays
+        // refused. The record result is updated in place afterwards.
+        const checkpointEntry = {
           rail: 'x402',
           kind: 'payment_intent',
           eventId,
           amount: priced.amount,
           currency: priced.currency,
           transactionHash: settlement.transaction || null,
-          recorded: recorded.ok,
-          detail: recorded.ok ? (recorded.paymentIntentId || null) : (recorded.error || 'not recorded'),
+          pdfSha256: measuredSha256,
+          recorded: false,
+          detail: 'pending',
           at: now,
+        };
+        outbox.push(checkpointEntry);
+        await this.saveOutbox(outbox);
+
+        const recorded = await x402.recordPaymentIntent({
+          amount: priced.amount,
+          currency: priced.currency,
+          transactionHash: settlement.transaction,
         });
+        checkpointEntry.recorded = recorded.ok;
+        checkpointEntry.detail = recorded.ok ? (recorded.paymentIntentId || null) : (recorded.error || 'not recorded');
         await this.saveOutbox(outbox);
       } else if (!checkpoint.recorded) {
         // Settled last time, but the PaymentIntent record failed.
@@ -1924,6 +1987,24 @@ export class ProjectDO {
   async alarm() {
     return this._serialized(async () => {
       let project = await this.load();
+      // Pending-open reconciliation: funds reserved by an open that
+      // never saved, with no project record for the paths below to
+      // find. Release the hold (retrying via a fresh near alarm while
+      // the ledger is unreachable); a saved project makes the pending
+      // record simply stale.
+      const pendingOpen = await this.state.storage.get(KEY_PENDING_OPEN).catch(() => null);
+      if (pendingOpen && !project) {
+        const released = await this.releaseCredits(pendingOpen);
+        if (released) {
+          await this.state.storage.delete(KEY_PENDING_OPEN).catch(() => {});
+        } else {
+          await this.state.storage.setAlarm(Date.now() + 60000).catch(() => {});
+        }
+        return;
+      }
+      if (pendingOpen && project) {
+        await this.state.storage.delete(KEY_PENDING_OPEN).catch(() => {});
+      }
       if (!project) return;
 
       await this.flushOutbox();

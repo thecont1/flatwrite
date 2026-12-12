@@ -588,6 +588,40 @@ export default {
     // POST /checkout/credit-pack — a Stripe Checkout session for credits.
     if (path === '/checkout/credit-pack' && method === 'POST') {
       const body = await readJson(request);
+      // Currency gate, before any session exists: a wallet already
+      // denominated in another currency would record a paid session
+      // in that currency yet credit nothing spendable (the ledger is
+      // single-currency). Refuse the session instead of taking money
+      // the balance cannot use. A configured binding whose status
+      // cannot be read fails closed (503, retryable), matching the
+      // funding-gate philosophy.
+      const gateCustomerId = typeof body.customerId === 'string' ? body.customerId.trim() : '';
+      if (gateCustomerId && env && env.CUSTOMER_DO) {
+        const wallet = await forwardCustomer(
+          env,
+          gateCustomerId,
+          `status?customerId=${encodeURIComponent(gateCustomerId)}`,
+          'GET',
+        );
+        const walletCurrency = wallet.payload
+          && wallet.payload.customer
+          && wallet.payload.customer.currency;
+        const configuredCurrency = String(env.CURRENCY || 'USD').toUpperCase();
+        if (!walletCurrency) {
+          return jsonResponse(503, {
+            ok: false,
+            error: 'wallet currency could not be verified; retry shortly',
+            code: 'CREDITS_LOOKUP_FAILED',
+          });
+        }
+        if (String(walletCurrency).toUpperCase() !== configuredCurrency) {
+          return jsonResponse(409, {
+            ok: false,
+            error: `wallet for this customer is denominated in ${walletCurrency}, not ${configuredCurrency}; top up the ${configuredCurrency} wallet instead`,
+            code: 'CURRENCY_MISMATCH',
+          });
+        }
+      }
       const checkout = createStripeCheckoutAdapter(env);
       const result = await checkout.createSession({
         customerId: body.customerId,
