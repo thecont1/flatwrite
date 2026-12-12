@@ -20,7 +20,10 @@ jobs:
       - name: Install Chromium for Playwright
         run: bunx playwright install --with-deps chromium
       - name: Run unit suite
-        run: bun test ./test/*.test.js
+        # --timeout is load-bearing: bun 1.4.4 ignores the [test]
+        # timeout in bunfig.toml (verified), so the flag is the
+        # only thing between render-heavy tests and the 5s default.
+        run: bun test --timeout 30000 ./test/*.test.js
 
   e2e:
     name: PDF pipeline e2e (font gate + lint CLI)
