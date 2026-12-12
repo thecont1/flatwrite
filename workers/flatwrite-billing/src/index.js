@@ -182,24 +182,33 @@ function pricingPayload(env) {
     defaultBudget: { amount: DEFAULT_BUDGET_MINOR_UNITS, currency },
     ttlMs: DEFAULT_TTL_MS,
     rendererVersion: DEFAULT_RENDERER_VERSION,
+    // Only configured rails are advertised: an unconfigured rail
+    // (live x402 without a deposit address, live Metronome without a
+    // token, live Checkout without a secret key) is not offered.
     rails: {
-      metronome: {
-        eventType: createMetronomeAdapter(env).eventType(),
-        billableMetricId: (env && env.METRONOME_BILLABLE_METRIC_ID) || null,
-      },
-      x402: {
-        network: (env && env.X402_NETWORK) || DEFAULT_X402_NETWORK,
-        atomicUsdcPerCent: ATOMIC_USDC_PER_CENT,
-        stripeApiVersion: STRIPE_API_VERSION,
-      },
-      stripeCheckout: {
-        product: 'checkout',
-        packs: listCreditPacks(env),
-        creditPackEndpoint: 'POST /checkout/credit-pack',
-        webhookPath: '/webhooks/stripe',
-        webhookEvent: 'checkout.session.completed',
-        dryRun: isDryRun(env),
-      },
+      ...(createMetronomeAdapter(env).available() ? {
+        metronome: {
+          eventType: createMetronomeAdapter(env).eventType(),
+          billableMetricId: (env && env.METRONOME_BILLABLE_METRIC_ID) || null,
+        },
+      } : {}),
+      ...(createX402Adapter(env).available() ? {
+        x402: {
+          network: (env && env.X402_NETWORK) || DEFAULT_X402_NETWORK,
+          atomicUsdcPerCent: ATOMIC_USDC_PER_CENT,
+          stripeApiVersion: STRIPE_API_VERSION,
+        },
+      } : {}),
+      ...(createStripeCheckoutAdapter(env).available() ? {
+        stripeCheckout: {
+          product: 'checkout',
+          packs: listCreditPacks(env),
+          creditPackEndpoint: 'POST /checkout/credit-pack',
+          webhookPath: '/webhooks/stripe',
+          webhookEvent: 'checkout.session.completed',
+          dryRun: isDryRun(env),
+        },
+      } : {}),
     },
     dryRun: isDryRun(env),
     notes: [
@@ -467,10 +476,15 @@ export default {
     // Health and pricing are open: an agent needs the price before it
     // has any credential.
     if (path === '/health') {
+      const rails = [];
+      if (createMetronomeAdapter(env).available()) rails.push('metronome');
+      if (createX402Adapter(env).available()) rails.push('x402');
+      if (createStripeCheckoutAdapter(env).available()) rails.push('stripe-checkout');
       return jsonResponse(200, {
         ok: true,
         dryRun: isDryRun(env),
-        rail: 'metronome+x402',
+        rails,
+        rail: rails.join('+') || 'none',
         checkout: isDryRun(env)
           ? 'dry-run'
           : ((env && env.STRIPE_SECRET_KEY) ? 'live' : 'unconfigured'),

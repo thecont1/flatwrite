@@ -87,10 +87,14 @@ const DEFAULT_TTL_MS = 24 * 60 * 60 * 1000;
  *
  * The wallet balance is the natural default — the meter stops when the
  * money runs out — so the tools pass the caller's balance when they can.
- * This is the fallback for a caller with no balance to read: $5.00 of
- * work on one project.
+ * This is the fallback for a caller with no balance to read: $2.00 of
+ * work on one project. Deliberately BELOW the smallest credit pack
+ * ($5.00): admission reserves the whole budget, so a $5 default would
+ * lock a paying customer out of every second project until the hold
+ * settles — and after a 2¢ delivery the remaining $4.98 could never
+ * cover a fresh $5 reservation.
  */
-const DEFAULT_BUDGET_MINOR_UNITS = 500;
+const DEFAULT_BUDGET_MINOR_UNITS = 200;
 
 /** Default renderer version, folded into the billable event id. */
 const DEFAULT_RENDERER_VERSION = '1';

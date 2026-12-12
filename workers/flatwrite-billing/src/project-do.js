@@ -73,6 +73,9 @@ const KEY_PROJECT = 'project';
 const KEY_OUTBOX = 'outbox';
 const KEY_PDF = 'pdf';
 
+/** Outbox retry cap: entries dead-letter (entry.failed) instead of retrying forever. */
+const MAX_OUTBOX_ATTEMPTS = 12;
+
 /** Default price: minor units (cents) per complexity unit. */
 const DEFAULT_RATE_PER_UNIT = 2;
 
@@ -839,7 +842,7 @@ export class ProjectDO {
   pendingRetryAt(outbox) {
     let earliest = null;
     for (const entry of outbox || []) {
-      if (entry.recorded) continue;
+      if (entry.recorded || entry.failed) continue;
       const retryable = entry.rail === 'metronome'
         || entry.rail === 'credits'
         || (entry.rail === 'x402' && entry.kind === 'payment_intent' && entry.transactionHash);
@@ -1133,6 +1136,15 @@ export class ProjectDO {
     }
 
     const markdown = typeof body.markdown === 'string' ? body.markdown : '';
+    if (!markdown.trim()) {
+      // An empty document meters to $0.00: a free, legal delivery is
+      // a billing edge agents must not be able to drive. The MCP
+      // tools already refuse empty markdown; the HTTP API matches.
+      return jsonResponse(400, {
+        error: 'markdown is required (empty documents cannot be opened)',
+        code: 'INVALID_INPUT',
+      });
+    }
     const ratePerUnit = Number.isFinite(Number(this.env.RATE_PER_UNIT_MINOR))
       ? Number(this.env.RATE_PER_UNIT_MINOR)
       : DEFAULT_RATE_PER_UNIT;
@@ -1416,6 +1428,16 @@ export class ProjectDO {
     // ── the x402 rail: payment first, bytes second ───────────────────
     let validatedBytes = null;
     if (project.rail === 'x402') {
+      const x402 = createX402Adapter(this.env);
+      // Never issue an unpayable challenge: without a deposit address
+      // the buyer cannot pay, so refuse with a typed 503 instead of
+      // a 402 carrying payTo: null.
+      if (!x402.available()) {
+        return jsonResponse(503, {
+          error: 'x402 rail is not configured (set X402_DEPOSIT_ADDRESS)',
+          code: 'NOT_CONFIGURED',
+        });
+      }
       // x402 settles in USDC at a 1:1 cent mapping. Labelling a EUR
       // amount as USDC cents would simply charge the wrong money.
       if (project.rate.currency !== 'USD') {
@@ -1424,7 +1446,6 @@ export class ProjectDO {
           code: 'INVALID_INPUT',
         });
       }
-      const x402 = createX402Adapter(this.env);
       const requirements = x402.buildChallenge(
         {
           eventId: projectCore.billableEventId(project.id, project.rendererVersion),
@@ -1694,6 +1715,13 @@ export class ProjectDO {
         formatted: priceQuote(result.event.units, project.rate.perUnit, {
           currency: project.rate.currency,
         }).formatted,
+        // True when the usage event has not been ingested yet (e.g.
+        // live mode without a Metronome token): the PDF delivered,
+        // but do not present the amount as charged. x402 settlement
+        // is synchronous, so it is never pending.
+        billingPending: project.rail === 'x402'
+          ? false
+          : !(metronomeEntry && metronomeEntry.recorded),
       },
       pdf: pdfMeta,
       // The artifact URL, when the deployment publishes one. The MCP
@@ -1778,7 +1806,16 @@ export class ProjectDO {
       project: summarise(project),
       pending: pendingUsage(project),
       event: getBillableEvent(project),
-      outbox,
+      // Trimmed outbox: retry state only. Customer ids, amounts and
+      // transaction hashes stay server-side; the full entries are
+      // the delivery machinery's internal record.
+      outbox: outbox.map((e) => ({
+        rail: e.rail,
+        kind: e.kind,
+        recorded: !!e.recorded,
+        failed: !!e.failed,
+        ...(e.detail ? { detail: e.detail } : {}),
+      })),
     };
     if (include === 'markdown') payload.markdown = project.markdown;
     return jsonResponse(200, payload);
@@ -1920,7 +1957,28 @@ export class ProjectDO {
     let changed = false;
 
     for (const entry of outbox) {
-      if (entry.recorded) continue;
+      if (entry.recorded || entry.failed) continue;
+
+      // Dead-letter cap: retries are not forever. An entry that has
+      // exhausted its attempts is marked failed and stops scheduling;
+      // a credits spend additionally RELEASES the project's hold so
+      // the balance unblocks, with the unrecorded spend left visible
+      // on the entry (the debt) for operators instead of looping
+      // silently against a permanently vanished ledger.
+      if ((entry.attempts || 0) >= MAX_OUTBOX_ATTEMPTS) {
+        entry.failed = true;
+        entry.detail = `${entry.detail || 'retrying'} — retries exhausted (dead-lettered after ${entry.attempts} attempts)`;
+        if (entry.rail === 'credits') {
+          await this.releaseCredits({
+            customerId: entry.customerId,
+            id: entry.projectId,
+            rail: 'metronome',
+          });
+          entry.detail += '; reservation released, spend unrecorded';
+        }
+        changed = true;
+        continue;
+      }
 
       if (entry.rail === 'x402') {
         if (entry.kind !== 'payment_intent' || !entry.transactionHash) continue;
@@ -1960,6 +2018,13 @@ export class ProjectDO {
         if (ingest.ok) {
           entry.recorded = true;
           entry.detail = ingest.dryRun ? 'dry-run' : 'ingested';
+        } else if (/not configured/i.test(ingest.error || '')) {
+          // Permanent configuration error (e.g. no Metronome token):
+          // retrying cannot fix it — dead-letter immediately instead
+          // of looping forever.
+          entry.failed = true;
+          entry.detail = `${ingest.error} (permanent configuration error; dead-lettered)`;
+          entry.attempts = (entry.attempts || 0) + 1;
         } else {
           entry.detail = ingest.error || entry.detail;
           entry.attempts = (entry.attempts || 0) + 1;
@@ -2046,8 +2111,14 @@ export class CustomerDO {
     const grants = (record && record.grants) || [];
     const spends = (record && record.spends) || [];
     const reservations = (record && record.reservations) || {};
-    const grantedMinor = grants.reduce((sum, g) => sum + Number(g.amountMinor || 0), 0);
-    const spentMinor = spends.reduce((sum, s) => sum + Number(s.amountMinor || 0), 0);
+    // Single-currency ledger: amounts are summed only in the
+    // record's currency. A foreign-currency grant/spend is kept on
+    // the record for audit but never silently added into the USD
+    // balance (entries with no currency stamp count as the record's).
+    const recordCurrency = String((record && record.currency) || this.env.CURRENCY || 'USD').toUpperCase();
+    const inRecordCurrency = (e) => !e.currency || String(e.currency).toUpperCase() === recordCurrency;
+    const grantedMinor = grants.filter(inRecordCurrency).reduce((sum, g) => sum + Number(g.amountMinor || 0), 0);
+    const spentMinor = spends.filter(inRecordCurrency).reduce((sum, s) => sum + Number(s.amountMinor || 0), 0);
     const activeReservations = Object.entries(reservations)
       .filter(([, r]) => r && r.active)
       .map(([projectId, r]) => ({
@@ -2061,6 +2132,10 @@ export class CustomerDO {
       currency: (record && record.currency) || this.env.CURRENCY || 'USD',
       grantedMinor,
       spentMinor,
+      // Narration-friendly aliases: what has actually been billed so
+      // far, and what is currently held by open-project reservations.
+      billedSoFar: spentMinor,
+      heldMinor: reservedMinor,
       reservedMinor,
       reservations: activeReservations,
       // Available to promise: granted − spent − still-reserved budgets.

@@ -169,6 +169,16 @@ if (invokedDirectly) {
     );
     process.exit(1);
   }
+  // Live without a Metronome token would deliver PDFs whose usage
+  // events can never be ingested: receipts would read "Charged" while
+  // nothing is billed. Refuse to start instead.
+  if (live && !server.runtimeEnv.METRONOME_API_TOKEN) {
+    process.stderr.write(
+      'refusing to start live without METRONOME_API_TOKEN '
+      + '(the account rail meters every delivery; set it, or run DRY_RUN for the local demo)\n',
+    );
+    process.exit(1);
+  }
   // Loopback only: the MCP tools and the presenter are on this machine.
   server.listen(port, '127.0.0.1', () => {
     // The artifact URL the MCP tool hands back points here unless the

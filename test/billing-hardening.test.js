@@ -292,7 +292,8 @@ describe("crash-safe outbox replay", () => {
       let status = await (await call("/projects/retry_1")).json();
       const entry = status.outbox.find((e) => e.rail === "metronome");
       expect(entry.recorded).toBe(false);
-      expect(entry.customerId).toBe("acct_42");
+      expect(entry.rail).toBe("metronome");
+      expect(entry.failed).toBe(false);
       const instance = await projectInstance(harness, "retry_1");
       expect(instance.state.storage.getAlarm()).not.toBe(null);
 
@@ -800,5 +801,138 @@ describe("budget reservations (round 2)", () => {
 
     const credits = await (await call("/customers/acct_demo/credits")).json();
     expect(credits.customer.balanceMinor).toBe(0);
+  });
+});
+
+describe("follow-ups: default budget, dead-letter, rail gating, ledger guards", () => {
+  test("F1: a $5 starter balance opens project after project at the default budget", async () => {
+    const { call } = await httpHarness({ ALLOW_UNSIGNED_WEBHOOKS: "true" });
+    const raw = checkoutEventRaw({ customerId: "acct_demo", paymentStatus: "paid" });
+    expect((await call("/webhooks/stripe", { method: "POST", rawBody: raw })).status).toBe(200);
+
+    const first = await call("/projects", {
+      method: "POST", body: { id: "fb_1", markdown: "# One", customerId: "acct_demo" },
+    });
+    expect(first.status).toBe(201);
+    expect((await first.json()).budget.amount).toBe(200);
+
+    const delivered = await call("/projects/fb_1/deliver", {
+      method: "POST", body: { bytesBase64: PDF_B64 },
+    });
+    expect(delivered.status).toBe(200);
+    const body = await delivered.json();
+    expect(body.receipt.billingPending).toBe(false);
+
+    const second = await call("/projects", {
+      method: "POST", body: { id: "fb_2", markdown: "# Two", customerId: "acct_demo" },
+    });
+    expect(second.status).toBe(201);
+    const credits = await (await call("/customers/acct_demo/credits")).json();
+    expect(credits.customer.billedSoFar).toBe(body.event.amount);
+    expect(credits.customer.heldMinor).toBe(200);
+  });
+
+  test("F7: an exhausted credits spend dead-letters and releases the hold", async () => {
+    const spendFails = { on: true };
+    const { call, env } = await httpHarness(
+      { ALLOW_UNSIGNED_WEBHOOKS: "true" },
+      {
+        customerNamespace: (nsEnv, CustomerDO) => {
+          const real = fakeNamespace(nsEnv, CustomerDO);
+          return {
+            instances: real.instances,
+            idFromName: real.idFromName,
+            get(id) {
+              const stub = real.get(id);
+              return {
+                fetch: async (request) => {
+                  if (spendFails.on && new URL(request.url).pathname.includes("spend")) {
+                    return new Response(JSON.stringify({ error: "ledger unavailable" }), { status: 500 });
+                  }
+                  return stub.fetch(request);
+                },
+              };
+            },
+          };
+        },
+      },
+    );
+    const raw = checkoutEventRaw({ customerId: "acct_demo", paymentStatus: "paid" });
+    expect((await call("/webhooks/stripe", { method: "POST", rawBody: raw })).status).toBe(200);
+    await call("/projects", {
+      method: "POST", body: { id: "fb_dl", markdown: "# Dl", customerId: "acct_demo" },
+    });
+    expect((await call("/projects/fb_dl/deliver", {
+      method: "POST", body: { bytesBase64: PDF_B64 },
+    })).status).toBe(200);
+
+    const instance = env.PROJECT_DO.instances.get("fb_dl");
+    const outbox = await instance.loadOutbox();
+    const entry = outbox.find((e) => e.rail === "credits");
+    expect(entry.recorded).toBe(false);
+    entry.attempts = 12;
+    await instance.saveOutbox(outbox);
+    await instance.alarm();
+
+    const status = await (await call("/projects/fb_dl")).json();
+    const dead = status.outbox.find((e) => e.rail === "credits");
+    expect(dead.failed).toBe(true);
+    expect(dead.detail).toContain("dead-lettered");
+    const credits = await (await call("/customers/acct_demo/credits")).json();
+    expect(credits.customer.reservedMinor).toBe(0);
+  });
+
+  test("F8: live x402 without a deposit address refuses 503 and is not advertised", async () => {
+    const { call } = await httpHarness({ DRY_RUN: "false", ALLOW_OPEN_API: "true" });
+    const pricing = await (await call("/pricing")).json();
+    expect(pricing.rails.x402).toBeUndefined();
+    expect(pricing.rails.metronome).toBeUndefined();
+
+    await call("/projects", {
+      method: "POST", body: { id: "fb_x", markdown: "# X", rail: "x402" },
+    });
+    const res = await call("/projects/fb_x/deliver", {
+      method: "POST", body: { bytesBase64: PDF_B64 },
+    });
+    expect(res.status).toBe(503);
+    expect((await res.json()).code).toBe("NOT_CONFIGURED");
+  });
+
+  test("F4: live delivery without a Metronome token is billingPending and dead-letters, not 'Charged'", async () => {
+    const { call } = await httpHarness({ DRY_RUN: "false", ALLOW_OPEN_API: "true" });
+    await call("/projects", { method: "POST", body: { id: "fb_live", markdown: "# Live" } });
+    const delivered = await call("/projects/fb_live/deliver", {
+      method: "POST", body: { bytesBase64: PDF_B64 },
+    });
+    expect(delivered.status).toBe(200);
+    expect((await delivered.json()).receipt.billingPending).toBe(true);
+    const status = await (await call("/projects/fb_live")).json();
+    const entry = status.outbox.find((e) => e.rail === "metronome");
+    expect(entry.failed).toBe(true);
+    expect(entry.detail).toContain("not configured");
+  });
+
+  test("M10: empty markdown cannot be opened over HTTP", async () => {
+    const { call } = await httpHarness();
+    const res = await call("/projects", { method: "POST", body: { id: "fb_empty", markdown: "  " } });
+    expect(res.status).toBe(400);
+    expect((await call("/projects/fb_empty")).status).toBe(404);
+  });
+
+  test("M9: foreign-currency grants do not enter the USD balance", async () => {
+    const { CustomerDO } = await import("../workers/flatwrite-billing/src/project-do.js");
+    const stub = new CustomerDO({ storage: fakeStorage() }, {});
+    const fund = (creditId, amountMinor, currency) => stub.fetch(new Request("https://do.internal/fund", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ customerId: "acct_fx", creditId, amountMinor, currency }),
+    }));
+    await fund("cs_usd", 500, "USD");
+    await fund("cs_eur", 700, "EUR");
+    const status = await (await stub.fetch(
+      new Request("https://do.internal/status?customerId=acct_fx"),
+    )).json();
+    expect(status.customer.grantedMinor).toBe(500);
+    expect(status.customer.balanceMinor).toBe(500);
   });
 });

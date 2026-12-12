@@ -41,14 +41,18 @@ binding = "PDF_BUCKET"
 bucket_name = "flatwrite-pdfs"
 
 [vars]
-# DRY_RUN=true keeps the worker from making ANY network call: quotes,
-# re-quotes, 402 challenges, usage events and PaymentIntents are all
-# produced, but nothing leaves the machine.
+# DRY_RUN=false is the committed posture: this deploy FAILS CLOSED.
+# Without the API_KEY and METRONOME_API_TOKEN secrets (below) the
+# protected routes answer 503 and the service refuses to bill —
+# it never opens as an unauthenticated fake-billing endpoint.
+# For a local demo deploy with no credentials, explicitly override
+# the var to "true" (dashboard or `wrangler deploy --var DRY_RUN:true`)
+# knowing receipts are then fabricated dry-run values.
 #
-# It FAILS SAFE: with DRY_RUN unset the worker is still a dry run, so a
-# misconfigured deploy cannot move money. Set it to "false" only when the
-# credentials below are in place.
-DRY_RUN = "true"
+# DRY_RUN=true keeps the worker from making ANY network call: quotes,
+# 402 challenges, usage events and PaymentIntents are all produced,
+# but nothing leaves the machine.
+DRY_RUN = "false"
 
 # The price. MINOR UNITS (cents) per complexity unit. The same rate on
 # both rails — a Metronome account and an anonymous x402 agent pay the
