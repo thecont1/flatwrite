@@ -238,6 +238,24 @@ export function registerPdfProjectTools(server, env) {
     }
 
     const projectId = `p_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+    // Budget clamp (mirrors the stdio surface): no caller budget →
+    // clamp the server default (200) down to the available balance.
+    let openBudget = args.budget;
+    if ((openBudget === undefined || openBudget === null) && cfg.customerId && cfg.customerId !== "anonymous") {
+      try {
+        const credits = await callService(
+          cfg.billingUrl,
+          `/customers/${encodeURIComponent(cfg.customerId)}/credits`,
+          undefined,
+          cfg.apiKey ? { "X-Api-Key": cfg.apiKey } : {},
+          "GET",
+        );
+        const available = Number(credits.payload && credits.payload.customer && credits.payload.customer.balanceMinor);
+        if (credits.status === 200 && Number.isFinite(available) && available > 0) {
+          openBudget = Math.min(available, 200);
+        }
+      } catch { /* fall through to the server default */ }
+    }
     const opened = await callService(
       cfg.billingUrl,
       "/projects",
@@ -247,7 +265,7 @@ export function registerPdfProjectTools(server, env) {
         pages: layout.payload.pageCount,
         customerId: cfg.customerId,
         rail: cfg.rail,
-        budgetAmount: args.budget,
+        budgetAmount: openBudget,
         style: stylePatchFromArgs(args),
       },
       cfg.apiKey ? { "X-Api-Key": cfg.apiKey } : {},
@@ -343,7 +361,8 @@ export function registerPdfProjectTools(server, env) {
         budget: passed.payload.budget,
         billed: false,
       },
-      "Checked. Nothing billed.",
+      "Checked. " + ((layout.payload.lint && layout.payload.lint.summary) ? layout.payload.lint.summary.total : 0) + " finding(s). " +
+      "Nothing billed.",
     );
   });
 
@@ -434,7 +453,7 @@ export function registerPdfProjectTools(server, env) {
           rail: delivered.payload.rail,
         },
       },
-      `Delivered ${rendered.payload.pageCount} page(s). Charged ${receipt.formatted || receipt.amount}.`,
+      `Delivered ${rendered.payload.pageCount} page(s). ${receipt.billingPending ? `Billed ${receipt.formatted || receipt.amount} — usage recording pending.` : `Charged ${receipt.formatted || receipt.amount}.`}`,
     );
   });
 

@@ -31,7 +31,7 @@
  *
  * The flow an agent is expected to follow:
  *
- *   open_project      → quote, ceiling, allowance           (free)
+ *   open_project      → rate, estimate, budget              (free)
  *   check_pdf_layout  → report + findings                    (free)
  *   ...fix, check again...
  *   render_pdf        → the PDF and a receipt                (billed)
@@ -283,6 +283,28 @@ export function registerPdfProjectTools(server: McpServer, config: ServiceConfig
     }
 
     const projectId = `p_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+    // Budget clamp: with no caller budget, clamp the server default
+    // (200 minor units) down to this account's available balance, so
+    // a funded account can always open its next project (the whole
+    // budget is reserved at open). A failed lookup or a non-positive
+    // balance leaves the server default — its own gate then refuses
+    // with the typed 402 if the account truly cannot cover it.
+    let openBudget = args.budget;
+    if ((openBudget === undefined || openBudget === null) && config.customerId && config.customerId !== 'anonymous') {
+      try {
+        const credits = await callService(
+          config.billingUrl,
+          `/customers/${encodeURIComponent(config.customerId)}/credits`,
+          undefined,
+          config.apiKey ? { 'X-Api-Key': config.apiKey } : {},
+          'GET',
+        );
+        const available = Number(credits.payload && credits.payload.customer && credits.payload.customer.balanceMinor);
+        if (credits.status === 200 && Number.isFinite(available) && available > 0) {
+          openBudget = Math.min(available, 200);
+        }
+      } catch { /* fall through to the server default */ }
+    }
     const opened = await callService(config.billingUrl, '/projects', {
       id: projectId,
       markdown,
@@ -291,7 +313,7 @@ export function registerPdfProjectTools(server: McpServer, config: ServiceConfig
       rail: config.rail,
       // The budget is the work limit. When the caller does not set one,
       // the billing service falls back to its default.
-      budgetAmount: args.budget,
+      budgetAmount: openBudget,
       style: stylePatchFromArgs(args),
     }, config.apiKey ? { 'X-Api-Key': config.apiKey } : {});
 
@@ -494,7 +516,7 @@ export function registerPdfProjectTools(server: McpServer, config: ServiceConfig
           rail: delivered.payload.rail,
         },
       },
-      `Delivered ${rendered.payload.pageCount} page(s). Charged ${receipt.formatted || receipt.amount}.`,
+      `Delivered ${rendered.payload.pageCount} page(s). ${receipt.billingPending ? `Billed ${receipt.formatted || receipt.amount} — usage recording pending.` : `Charged ${receipt.formatted || receipt.amount}.`}`,
     );
   });
 

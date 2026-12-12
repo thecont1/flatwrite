@@ -1215,7 +1215,7 @@ export const PDF_PROJECT_TOOLS: readonly PdfProjectToolSpec[] = [
         name: 'budget',
         type: 'number',
         description:
-          'The most work this project may consume, in minor units of the quote currency. ' +
+          'The most work this project may consume, in minor units of the project currency. ' +
           'Omit it to use the default budget. Passing a higher value later raises the limit.',
       },
       ...PDF_PROJECT_STYLE_FIELDS,
