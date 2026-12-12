@@ -399,8 +399,18 @@ name, or reading its markdown without naming the owner is refused
 with `409 PROJECT_OWNERSHIP_CONFLICT`. The bill is **measured at
 delivery**: the service counts the delivered PDF's pages and hashes
 its bytes itself and re-prices from the measured count, so pages
-declared at open never set the final price. JSON request bodies are
-capped at 16 MB while streaming.
+declared at open never set the final price; PDFs without readable
+(uncompressed) page structure are rejected with 400 before any
+pass, settlement or spend. A Checkout session is never created for
+a wallet denominated in a different currency (`409
+CURRENCY_MISMATCH` — the ledger is single-currency, so such a
+session would take money the balance cannot use; sessions already
+paid in a mismatched currency are recorded for audit but credit
+nothing spendable and need an operator refund/manual correction).
+JSON request bodies are capped at 16 MB while streaming. A crashed
+open (funds reserved, project never saved) is reconciled from a
+pending-open record by the alarm or the next open attempt, so the
+hold cannot leak.
 
 In `DRY_RUN` the whole loop still runs — session request captured,
 webhook signature-checked whenever a secret is set (unsigned

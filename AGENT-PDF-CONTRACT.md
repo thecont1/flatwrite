@@ -26,7 +26,7 @@ Two rules everything else follows from:
 1. **Nothing is charged until the PDF leaves the building.**
 2. **Iteration is not billed per attempt.** Completed passes add their small defined weights to the metered total, and a pass past the budget is refused; delivery bills the metered total once. Abandonment and expiry void the pending total entirely, so walking away costs nothing.
 
-3. **A settled payment pins its revision.** Once an x402 payment has settled, the project can only complete that revision: abandonment and expiry are refused or deferred while it is unresolved, and repricing at delivery is refused. The budget of an identified account is reserved against its prepaid balance at open and on every raise, settled by the delivery spend, and released on abandonment or expiry. The bill itself is **measured from the delivered bytes**: at delivery the service decodes the PDF, counts its pages and hashes its bytes server-side, and re-prices from the measured count. Pages declared at open are an estimate for budgeting; they never set the final price.
+3. **A settled payment pins its revision.** Once an x402 payment has settled, the project can only complete that revision: abandonment and expiry are refused or deferred while it is unresolved, and repricing at delivery is refused. The budget of an identified account is reserved against its prepaid balance at open and on every raise, settled by the delivery spend, and released on abandonment or expiry. The bill itself is **measured from the delivered bytes**: at delivery the service decodes the PDF, counts its pages and hashes its bytes server-side, and re-prices from the measured count. Pages declared at open are an estimate for budgeting; they never set the final price. A PDF whose page structure is not readable is rejected before any pass is recorded or payment settles — supported deliveries expose their page dicts uncompressed, as every pipeline-rendered PDF does.
 
 ---
 
@@ -297,6 +297,7 @@ The existing envelope is preserved: `{ ok: false, error: { code, message, retrya
 | `PROJECT_EXPIRED` | 410 | no | The project has expired. |
 | `BUDGET_EXCEEDED` | 402 | yes | A pass would take the running total past the budget. Raise the budget or deliver. |
 | `INSUFFICIENT_CREDITS` | 402 | yes | The verified available balance cannot cover the budget/reservation. Fund the wallet (`POST /checkout/credit-pack`) or lower the budget. |
+| `CURRENCY_MISMATCH` | 409 | no | The customer's existing wallet is denominated in a different currency than this deployment; a new Checkout session in the deployment currency would credit nothing spendable, so none is created. |
 | `PAYMENT_REQUIRED` | 402 | yes | An x402 challenge is attached. Pay it and retry delivery with the authorisation. |
 | `PAYMENT_FAILED` | 402 | yes | x402 settlement was refused by the facilitator (or carried no transaction id). |
 | `NOT_CONFIGURED` | 503 | yes | A required configuration is absent (PDF bucket, x402 deposit address, …). |
@@ -347,7 +348,7 @@ The browser tier stays free, and the free HTML render stays free. The paid produ
 - The renderer version string is part of `eventId` and part of every report. Changing the renderer changes the version, which changes the identity of a delivery.
 - Identical input, style and renderer version must produce identical PDF bytes. This is what makes the idempotency guarantee real, and it is why the engines are version-pinned.
 - Delivered bytes are held in object storage with a short TTL and served from a signed download-token URL (§5). The PDF is never returned inline in a tool result.
-- **Renderer network policy.** The server renderer fetches `http(s)` resources a document references (that is how remote images embed), and nothing else: `file:` and every other scheme are aborted at the browser layer, so a document can never read host files into its PDF. Loopback `http(s)` stays reachable by design in local development — the render host must therefore be a sandbox with nothing sensitive on its loopback, never a general-purpose machine.
+- **Renderer network policy.** The server renderer fetches public `http(s)` resources a document references (that is how remote images embed), and nothing else: `file:` and every other scheme are aborted at the browser layer, as are loopback/private/link-local IP-literal destinations (including `localhost` and cloud metadata addresses), so a document can never read host files or call the render host's own internal endpoints into its PDF. **Residual:** DNS names resolving to private addresses and redirects are NOT pinned by the in-process check — strict deployments must enforce egress filtering outside the renderer (block private destinations on every hop) and expose nothing sensitive on its loopback.
 
 ---
 

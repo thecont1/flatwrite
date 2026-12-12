@@ -217,7 +217,7 @@ reservation taken at open.
 ## F. Verified state (12 Dec 2026)
 
 - `bun run test` (i.e. `bun test --timeout 30000 ./test/*.test.js`)
-  -> 707 pass, 0 fail (dry-run; no network money movement).
+  -> 722 pass, 0 fail (dry-run; no network money movement).
   Render-heavy tests drive real Playwright layouts. Bun 1.4.4
   ignores the `[test]` timeout in `bunfig.toml` (verified — tests
   still timed out at 5s with it present), so the 30s budget lives in
