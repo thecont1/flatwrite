@@ -63,7 +63,10 @@ let tools;
 
 beforeAll(async () => {
   renderServer = createRenderService();
-  billingServer = createBillingService();
+  // Explicit fixture env: inheriting the shell's FLATWRITE_BILLING_API_KEY
+  // (or a live-mode FLATWRITE_DRY_RUN=false) would authenticate-break or
+  // money-move a test that expects an open dry-run service.
+  billingServer = createBillingService({ API_KEY: "", DRY_RUN: "true" });
 
   await new Promise((resolve) => renderServer.listen(0, resolve));
   await new Promise((resolve) => billingServer.listen(0, resolve));

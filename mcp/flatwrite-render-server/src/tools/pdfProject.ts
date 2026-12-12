@@ -97,8 +97,39 @@ function stylePayload(args: Record<string, unknown>) {
   if (args.docEngine) out.engine = args.docEngine === 'none' ? 'pagedjs' : args.docEngine;
   if (args.pageSize) out.pageSize = args.pageSize;
   if (args.orientation) out.orientation = args.orientation;
+  if (args.marginsLR) out.marginsLR = args.marginsLR;
+  if (args.marginsTB) out.marginsTB = args.marginsTB;
   if (args.footer !== undefined) out.footer = args.footer;
   return out;
+}
+
+const STYLE_FIELDS = [
+  'fontFamily', 'fontSize', 'fontWeight', 'lineHeight', 'docEngine',
+  'pageSize', 'orientation', 'marginsLR', 'marginsTB', 'footer',
+];
+
+/**
+ * The style fields as supplied, in tool-arg shape, for billing to
+ * persist on the project. undefined when the caller supplied none, so
+ * a pass that only changes content does not masquerade as a style pass.
+ */
+function stylePatchFromArgs(args: Record<string, unknown>) {
+  const out: Record<string, unknown> = {};
+  for (const key of STYLE_FIELDS) {
+    if (args[key] !== undefined) out[key] = args[key];
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+
+/** Render-service shape of the style billing has stored on the project. */
+function storedStylePayload(style: unknown) {
+  if (!style || typeof style !== 'object') return {};
+  return stylePayload(style as Record<string, unknown>);
+}
+
+/** Stored style with this call's explicit overrides merged over it. */
+function effectiveStylePayload(storedStyle: unknown, args: Record<string, unknown>) {
+  return { ...storedStylePayload(storedStyle), ...stylePayload(args) };
 }
 
 interface ServiceConfig {
@@ -177,6 +208,41 @@ export function registerPdfProjectTools(server: McpServer, config: ServiceConfig
     );
   };
 
+  /**
+   * Load a project (with its markdown and stored style) from billing.
+   * Every unsuccessful status stops here: 404 keeps its typed
+   * PROJECT_NOT_FOUND; anything else (a 503 billing outage included)
+   * surfaces as-is instead of rendering an empty document and letting
+   * the renderer mask the real failure.
+   */
+  async function lookupProject(projectId: string): Promise<any> {
+    const res = await callService(
+      config.billingUrl,
+      `/projects/${encodeURIComponent(projectId)}?include=markdown`,
+      undefined,
+      { 'X-Api-Key': config.apiKey || '' },
+      'GET',
+    );
+    if (res.status === 200) {
+      return {
+        ok: true,
+        current: (res.payload && res.payload.project) || {},
+        markdown: (res.payload && res.payload.markdown) || '',
+      };
+    }
+    if (res.status === 404) {
+      return { ok: false, result: errorResult('PROJECT_NOT_FOUND', `no project ${projectId}`) };
+    }
+    const payload = res.payload || {};
+    return {
+      ok: false,
+      result: errorResult(
+        payload.code || 'SERVICE_UNAVAILABLE',
+        payload.error || 'the project could not be loaded',
+      ),
+    };
+  }
+
   /* ── open_project ──────────────────────────────────────────────────── */
   register('open_project', async (args) => {
     const markdown = String(args.markdown || '');
@@ -207,6 +273,7 @@ export function registerPdfProjectTools(server: McpServer, config: ServiceConfig
       // The budget is the work limit. When the caller does not set one,
       // the billing service falls back to its default.
       budgetAmount: args.budget,
+      style: stylePatchFromArgs(args),
     }, config.apiKey ? { 'X-Api-Key': config.apiKey } : {});
 
     if (opened.status >= 400) {
@@ -247,14 +314,10 @@ export function registerPdfProjectTools(server: McpServer, config: ServiceConfig
   /* ── check_pdf_layout ─────────────────────────────────────────────── */
   register('check_pdf_layout', async (args) => {
     const projectId = String(args.projectId || '');
-    const project = await callService(config.billingUrl, `/projects/${encodeURIComponent(projectId)}?include=markdown`, undefined, {
-      'X-Api-Key': config.apiKey || '',
-    }, 'GET');
-    if (project.status === 404) {
-      return errorResult('PROJECT_NOT_FOUND', `no project ${projectId}`);
-    }
-    const current = (project.payload && project.payload.project) || {};
-    const currentMarkdown = (project.payload && project.payload.markdown) || '';
+    const lookedUp = await lookupProject(projectId);
+    if (!lookedUp.ok) return lookedUp.result;
+    const current = lookedUp.current;
+    const currentMarkdown = lookedUp.markdown;
 
     // A markdown change is a content pass; a style-only change is not.
     const kind = typeof args.markdown === 'string' && args.markdown !== '' ? 'content' : 'style';
@@ -279,7 +342,7 @@ export function registerPdfProjectTools(server: McpServer, config: ServiceConfig
 
     const layout = await callService(config.renderUrl, '/layout', {
       ...(markdown !== undefined ? { markdown } : { markdown: currentMarkdown }),
-      ...stylePayload(args),
+      ...effectiveStylePayload(current.style, args),
     });
     if (layout.status !== 200) {
       return errorResult(
@@ -291,7 +354,7 @@ export function registerPdfProjectTools(server: McpServer, config: ServiceConfig
     const passed = await callService(
       config.billingUrl,
       `/projects/${encodeURIComponent(projectId)}/passes`,
-      { kind, markdown, pages: layout.payload.pageCount },
+      { kind, markdown, pages: layout.payload.pageCount, style: stylePatchFromArgs(args) },
       config.apiKey ? { 'X-Api-Key': config.apiKey } : {},
     );
     if (passed.status >= 400) {
@@ -322,18 +385,17 @@ export function registerPdfProjectTools(server: McpServer, config: ServiceConfig
   /* ── render_pdf ───────────────────────────────────────────────────── */
   register('render_pdf', async (args) => {
     const projectId = String(args.projectId || '');
-    const project = await callService(config.billingUrl, `/projects/${encodeURIComponent(projectId)}?include=markdown`, undefined, {
-      'X-Api-Key': config.apiKey || '',
-    }, 'GET');
-    if (project.status === 404) {
-      return errorResult('PROJECT_NOT_FOUND', `no project ${projectId}`);
-    }
-    const current = (project.payload && project.payload.project) || {};
-    const currentMarkdown = (project.payload && project.payload.markdown) || '';
+    const lookedUp = await lookupProject(projectId);
+    if (!lookedUp.ok) return lookedUp.result;
+    const current = lookedUp.current;
+    const currentMarkdown = lookedUp.markdown;
 
+    const replacement = typeof args.markdown === 'string' && args.markdown !== ''
+      ? args.markdown
+      : undefined;
     const rendered = await callService(config.renderUrl, '/render', {
-      markdown: typeof args.markdown === 'string' && args.markdown !== '' ? args.markdown : currentMarkdown,
-      ...stylePayload(args),
+      markdown: replacement !== undefined ? replacement : currentMarkdown,
+      ...effectiveStylePayload(current.style, args),
     });
     if (rendered.status !== 200) {
       return errorResult(
@@ -349,6 +411,11 @@ export function registerPdfProjectTools(server: McpServer, config: ServiceConfig
         bytesBase64: rendered.payload.pdfBase64,
         sha256: rendered.payload.sha256,
         pageCount: rendered.payload.pageCount,
+        // The delivered revision, explicitly: billing meters any
+        // replacement markdown (and any style override) as a pass
+        // before pricing, so the bill is for the bytes actually sent.
+        markdown: replacement,
+        style: stylePatchFromArgs(args),
         payment: args.payment || undefined,
         filename: args.filename || undefined,
       },

@@ -65,8 +65,33 @@ function stylePayload(args) {
   if (args.docEngine) out.engine = args.docEngine === "none" ? "pagedjs" : args.docEngine;
   if (args.pageSize) out.pageSize = args.pageSize;
   if (args.orientation) out.orientation = args.orientation;
+  if (args.marginsLR) out.marginsLR = args.marginsLR;
+  if (args.marginsTB) out.marginsTB = args.marginsTB;
   if (args.footer !== undefined) out.footer = args.footer;
   return out;
+}
+
+const STYLE_FIELDS = [
+  "fontFamily", "fontSize", "fontWeight", "lineHeight", "docEngine",
+  "pageSize", "orientation", "marginsLR", "marginsTB", "footer",
+];
+
+/** Style fields as supplied (tool-arg shape) for billing to persist. */
+function stylePatchFromArgs(args) {
+  const out = {};
+  for (const key of STYLE_FIELDS) {
+    if (args[key] !== undefined) out[key] = args[key];
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+
+function storedStylePayload(style) {
+  if (!style || typeof style !== "object") return {};
+  return stylePayload(style);
+}
+
+function effectiveStylePayload(storedStyle, args) {
+  return { ...storedStylePayload(storedStyle), ...stylePayload(args) };
 }
 
 async function callService(url, path, body, headers = {}, method = "POST") {
@@ -132,6 +157,39 @@ export function registerPdfProjectTools(server, env) {
     };
   };
 
+  /**
+   * Load a project (markdown + stored style) from billing. Every
+   * unsuccessful status stops here — 404 keeps PROJECT_NOT_FOUND,
+   * anything else surfaces instead of rendering an empty document.
+   */
+  async function lookupProject(cfg, projectId) {
+    const res = await callService(
+      cfg.billingUrl,
+      `/projects/${encodeURIComponent(projectId)}?include=markdown`,
+      undefined,
+      { "X-Api-Key": cfg.apiKey },
+      "GET",
+    );
+    if (res.status === 200) {
+      return {
+        ok: true,
+        current: (res.payload && res.payload.project) || {},
+        markdown: (res.payload && res.payload.markdown) || "",
+      };
+    }
+    if (res.status === 404) {
+      return { ok: false, result: errorResult("PROJECT_NOT_FOUND", `no project ${projectId}`) };
+    }
+    const payload = res.payload || {};
+    return {
+      ok: false,
+      result: errorResult(
+        payload.code || "SERVICE_UNAVAILABLE",
+        payload.error || "the project could not be loaded",
+      ),
+    };
+  }
+
   const register = (name, handler) => {
     const spec = specs.get(name);
     if (!spec) return;
@@ -179,6 +237,7 @@ export function registerPdfProjectTools(server, env) {
         customerId: cfg.customerId,
         rail: cfg.rail,
         budgetAmount: args.budget,
+        style: stylePatchFromArgs(args),
       },
       cfg.apiKey ? { "X-Api-Key": cfg.apiKey } : {},
     );
@@ -214,12 +273,10 @@ export function registerPdfProjectTools(server, env) {
   register("check_pdf_layout", async (args) => {
     const cfg = config();
     const projectId = String(args.projectId || "");
-    const project = await callService(cfg.billingUrl, `/projects/${encodeURIComponent(projectId)}?include=markdown`, undefined, {
-      "X-Api-Key": cfg.apiKey,
-    }, "GET");
-    if (project.status === 404) return errorResult("PROJECT_NOT_FOUND", `no project ${projectId}`);
-    const current = (project.payload && project.payload.project) || {};
-    const currentMarkdown = (project.payload && project.payload.markdown) || "";
+    const lookedUp = await lookupProject(cfg, projectId);
+    if (!lookedUp.ok) return lookedUp.result;
+    const current = lookedUp.current;
+    const currentMarkdown = lookedUp.markdown;
 
     const kind = typeof args.markdown === "string" && args.markdown !== "" ? "content" : "style";
     const markdown = kind === "content" ? args.markdown : undefined;
@@ -240,7 +297,7 @@ export function registerPdfProjectTools(server, env) {
 
     const layout = await callService(cfg.renderUrl, "/layout", {
       markdown: markdown !== undefined ? markdown : currentMarkdown,
-      ...stylePayload(args),
+      ...effectiveStylePayload(current.style, args),
     });
     if (layout.status !== 200) {
       return errorResult(
@@ -252,7 +309,7 @@ export function registerPdfProjectTools(server, env) {
     const passed = await callService(
       cfg.billingUrl,
       `/projects/${encodeURIComponent(projectId)}/passes`,
-      { kind, markdown, pages: layout.payload.pageCount },
+      { kind, markdown, pages: layout.payload.pageCount, style: stylePatchFromArgs(args) },
       cfg.apiKey ? { "X-Api-Key": cfg.apiKey } : {},
     );
     if (passed.status >= 400) {
@@ -282,16 +339,15 @@ export function registerPdfProjectTools(server, env) {
   register("render_pdf", async (args) => {
     const cfg = config();
     const projectId = String(args.projectId || "");
-    const project = await callService(cfg.billingUrl, `/projects/${encodeURIComponent(projectId)}?include=markdown`, undefined, {
-      "X-Api-Key": cfg.apiKey,
-    }, "GET");
-    if (project.status === 404) return errorResult("PROJECT_NOT_FOUND", `no project ${projectId}`);
-    const current = (project.payload && project.payload.project) || {};
-    const currentMarkdown = (project.payload && project.payload.markdown) || "";
+    const lookedUp = await lookupProject(cfg, projectId);
+    if (!lookedUp.ok) return lookedUp.result;
+    const current = lookedUp.current;
+    const currentMarkdown = lookedUp.markdown;
 
+    const replacement = typeof args.markdown === "string" && args.markdown !== "" ? args.markdown : undefined;
     const rendered = await callService(cfg.renderUrl, "/render", {
-      markdown: typeof args.markdown === "string" && args.markdown !== "" ? args.markdown : currentMarkdown,
-      ...stylePayload(args),
+      markdown: replacement !== undefined ? replacement : currentMarkdown,
+      ...effectiveStylePayload(current.style, args),
     });
     if (rendered.status !== 200) {
       return errorResult(
@@ -307,6 +363,10 @@ export function registerPdfProjectTools(server, env) {
         bytesBase64: rendered.payload.pdfBase64,
         sha256: rendered.payload.sha256,
         pageCount: rendered.payload.pageCount,
+        // Billing meters replacement markdown / style overrides as a
+        // pass before pricing, so the bill matches the bytes sent.
+        markdown: replacement,
+        style: stylePatchFromArgs(args),
         payment: args.payment || undefined,
         filename: args.filename || undefined,
       },
