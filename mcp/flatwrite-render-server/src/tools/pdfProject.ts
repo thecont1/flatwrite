@@ -132,6 +132,25 @@ function effectiveStylePayload(storedStyle: unknown, args: Record<string, unknow
   return { ...storedStylePayload(storedStyle), ...stylePayload(args) };
 }
 
+/**
+ * The full effective style in tool-arg shape: stored style merged
+ * with this call's explicit fields. This is what render_pdf sends
+ * billing at delivery, so the billed revision is the rendered one —
+ * a patch-only send would let a concurrent change to the stored
+ * style silently rebind the delivery to a different revision.
+ */
+function effectiveStylePatch(storedStyle: unknown, args: Record<string, unknown>) {
+  const merged: Record<string, unknown> = {};
+  const stored = storedStyle && typeof storedStyle === 'object' && !Array.isArray(storedStyle)
+    ? storedStyle as Record<string, unknown>
+    : {};
+  for (const key of STYLE_FIELDS) {
+    if (stored[key] !== undefined) merged[key] = stored[key];
+    if (args[key] !== undefined) merged[key] = args[key];
+  }
+  return stylePatchFromArgs(merged);
+}
+
 interface ServiceConfig {
   renderUrl: string;
   billingUrl: string;
@@ -411,11 +430,14 @@ export function registerPdfProjectTools(server: McpServer, config: ServiceConfig
         bytesBase64: rendered.payload.pdfBase64,
         sha256: rendered.payload.sha256,
         pageCount: rendered.payload.pageCount,
-        // The delivered revision, explicitly: billing meters any
-        // replacement markdown (and any style override) as a pass
-        // before pricing, so the bill is for the bytes actually sent.
-        markdown: replacement,
-        style: stylePatchFromArgs(args),
+        pages: rendered.payload.pageCount,
+        // The exact revision that was rendered, explicitly: billing
+        // meters any replacement markdown (and any style override
+        // relative to its stored revision) as a pass before pricing,
+        // so a concurrent project change cannot rebind this delivery
+        // to a revision nobody rendered.
+        markdown: replacement !== undefined ? replacement : currentMarkdown,
+        style: effectiveStylePatch(current.style, args),
         payment: args.payment || undefined,
         filename: args.filename || undefined,
       },

@@ -94,6 +94,17 @@ function effectiveStylePayload(storedStyle, args) {
   return { ...storedStylePayload(storedStyle), ...stylePayload(args) };
 }
 
+/** Full effective style (tool-arg shape) for the delivery request. */
+function effectiveStylePatch(storedStyle, args) {
+  const merged = {};
+  const stored = storedStyle && typeof storedStyle === "object" && !Array.isArray(storedStyle) ? storedStyle : {};
+  for (const key of STYLE_FIELDS) {
+    if (stored[key] !== undefined) merged[key] = stored[key];
+    if (args[key] !== undefined) merged[key] = args[key];
+  }
+  return stylePatchFromArgs(merged);
+}
+
 async function callService(url, path, body, headers = {}, method = "POST") {
   let response;
   try {
@@ -363,10 +374,12 @@ export function registerPdfProjectTools(server, env) {
         bytesBase64: rendered.payload.pdfBase64,
         sha256: rendered.payload.sha256,
         pageCount: rendered.payload.pageCount,
-        // Billing meters replacement markdown / style overrides as a
-        // pass before pricing, so the bill matches the bytes sent.
-        markdown: replacement,
-        style: stylePatchFromArgs(args),
+        pages: rendered.payload.pageCount,
+        // The exact rendered revision: billing meters replacement
+        // markdown / style overrides as a pass before pricing, so a
+        // concurrent project change cannot rebind this delivery.
+        markdown: replacement !== undefined ? replacement : currentMarkdown,
+        style: effectiveStylePatch(current.style, args),
         payment: args.payment || undefined,
         filename: args.filename || undefined,
       },
