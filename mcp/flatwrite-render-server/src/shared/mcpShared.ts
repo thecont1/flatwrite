@@ -1107,6 +1107,222 @@ export const RENDER_TOOLS_APPS: readonly ToolSpec[] = [
 ];
 
 /**
+ * The metered PDF tools.
+ *
+ * These are SERVER surfaces only — they are deliberately not part of
+ * RENDER_TOOLS_DOCS or RENDER_TOOLS_APPS, so the browser WebMCP manifest
+ * does not advertise tools the browser cannot run. A remote agent
+ * discovers them through MCP's own tool list.
+ *
+ * The pricing model is part of the contract, so it belongs in the tool
+ * descriptions: an agent that assumes pay-per-call will under-iterate
+ * and produce worse documents. The short version is "checks are not
+ * billed per call, deliver once, abandon for free".
+ */
+
+export type PdfProjectToolName =
+  | 'open_project'
+  | 'check_pdf_layout'
+  | 'render_pdf'
+  | 'abandon_project';
+
+export type PdfProjectFieldType = 'string' | 'number' | 'boolean' | 'enum';
+
+export interface PdfProjectInputField {
+  readonly name: string;
+  readonly type: PdfProjectFieldType;
+  readonly description: string;
+  readonly required?: boolean;
+  readonly enumValues?: readonly string[];
+}
+
+export interface PdfProjectToolSpec {
+  readonly name: PdfProjectToolName;
+  readonly title: string;
+  readonly description: string;
+  readonly inputFields: readonly PdfProjectInputField[];
+  /** 'free' means the call is never billed; 'billed' means it can close a project. */
+  readonly billing: 'free' | 'billed';
+  readonly notes: readonly string[];
+}
+
+/** The typography and page-layout controls the PDF tools accept. */
+export const PDF_PROJECT_STYLE_FIELDS: readonly PdfProjectInputField[] = [
+  {
+    name: 'fontFamily',
+    type: 'enum',
+    enumValues: ALLOWED_FONT_FAMILIES,
+    description: 'Bundled font family. Defaults to Inter.',
+  },
+  {
+    name: 'docEngine',
+    type: 'enum',
+    enumValues: ALLOWED_DOC_ENGINES,
+    description:
+      'Pagination engine. "vivliostyle" repeats table header rows on continuation pages; "pagedjs" does not.',
+  },
+  {
+    name: 'pageSize',
+    type: 'enum',
+    enumValues: ALLOWED_PAGE_SIZES,
+    description: 'Page size for the PDF.',
+  },
+  {
+    name: 'orientation',
+    type: 'enum',
+    enumValues: ALLOWED_ORIENTATIONS,
+    description: 'Page orientation.',
+  },
+  {
+    name: 'marginsLR',
+    type: 'enum',
+    enumValues: ALLOWED_MARGINS,
+    description: 'Left/right margin preset.',
+  },
+  {
+    name: 'marginsTB',
+    type: 'enum',
+    enumValues: ALLOWED_MARGINS,
+    description: 'Top/bottom margin preset.',
+  },
+  {
+    name: 'footer',
+    type: 'boolean',
+    description: 'Include a page-number footer. Turn it on for anything over one page.',
+  },
+];
+
+export const PDF_PROJECT_TOOLS: readonly PdfProjectToolSpec[] = [
+  {
+    name: 'open_project',
+    title: 'Open Project',
+    description:
+      'Open a project for a markdown document and start the meter. There is no price to ' +
+      'quote: nobody can know how much work the user will ask for once you start changing ' +
+      'things. What is deterministic is the rate per unit of document complexity, so the ' +
+      'same document always costs the same per unit. You get an estimate of what the ' +
+      'document alone costs, and a budget — how much work this project may consume before ' +
+      'it stops. Opening is free, and so is every layout check that follows. You are ' +
+      'charged once, when you take the PDF.',
+    inputFields: [
+      {
+        name: 'markdown',
+        type: 'string',
+        description: 'The markdown document to work on.',
+        required: true,
+      },
+      {
+        name: 'budget',
+        type: 'number',
+        description:
+          'The most work this project may consume, in minor units of the project currency. ' +
+          'Omit it to use the default budget. Passing a higher value later raises the limit.',
+      },
+      ...PDF_PROJECT_STYLE_FIELDS,
+    ],
+    billing: 'free',
+    notes: [
+      'The rate is deterministic; the total is metered and depends on what you change.',
+      'Checks are not billed per call; completed passes add small weights to the metered total. The budget bounds the work, not the bill before delivery.',
+      'Abandoning the project costs nothing.',
+    ],
+  },
+  {
+    name: 'check_pdf_layout',
+    title: 'Check PDF Layout',
+    description:
+      'Lay the document out and get back a layout report and a list of findings — split ' +
+      'paragraphs, stranded headings, table headers that will not repeat, content that ' +
+      'overflows, glyphs the fonts do not cover. Free. Read each finding\u2019s fix, apply it, ' +
+      'and check again. This call is the whole point: it is what lets you fix the layout ' +
+      'instead of guessing at it.',
+    inputFields: [
+      {
+        name: 'projectId',
+        type: 'string',
+        description: 'The project to check.',
+        required: true,
+      },
+      {
+        name: 'markdown',
+        type: 'string',
+        description: 'Updated markdown, if the content changed. Omit for a style-only check.',
+      },
+      {
+        name: 'budget',
+        type: 'number',
+        description:
+          'Raise the project\u2019s budget to this many minor units. Use it when a check was ' +
+          'refused because the budget ran out and you want to keep iterating.',
+      },
+      ...PDF_PROJECT_STYLE_FIELDS,
+    ],
+    billing: 'free',
+    notes: [
+      'A content change re-prices the document from its new complexity.',
+      'A style-only change never re-prices the content.',
+      'The meter keeps running; when the budget runs out, a pass is refused.',
+    ],
+  },
+  {
+    name: 'render_pdf',
+    title: 'Render PDF',
+    description:
+      'Deliver the finished PDF. This is the only billed call: the document\u2019s complexity is ' +
+      'charged once, on delivery. If you are not an account holder, the first call returns a ' +
+      'payment challenge — pay it and call again with the proof in `payment`. Call this once ' +
+      'the findings are clean; delivering a document you know is broken still costs money.',
+    inputFields: [
+      {
+        name: 'projectId',
+        type: 'string',
+        description: 'The project to deliver.',
+        required: true,
+      },
+      {
+        name: 'markdown',
+        type: 'string',
+        description: 'Final markdown, if it changed since the last check.',
+      },
+      {
+        name: 'payment',
+        type: 'string',
+        description:
+          'The payment proof from a previous 402 challenge, if you are paying per request.',
+      },
+      {
+        name: 'filename',
+        type: 'string',
+        description: 'Suggested filename for the delivered document.',
+      },
+      ...PDF_PROJECT_STYLE_FIELDS,
+    ],
+    billing: 'billed',
+    notes: [
+      'One delivery, one bill.',
+      'What is charged is the metered total, not an estimate.',
+    ],
+  },
+  {
+    name: 'abandon_project',
+    title: 'Abandon Project',
+    description:
+      'Give up on a project. Nothing is charged — not the passes, not the work, nothing. Use ' +
+      'this when the user decides they no longer want the document.',
+    inputFields: [
+      {
+        name: 'projectId',
+        type: 'string',
+        description: 'The project to abandon.',
+        required: true,
+      },
+    ],
+    billing: 'free',
+    notes: ['Abandonment is always free.'],
+  },
+];
+
+/**
  * Surfaces this server knows about, with their readiness state. The
  * Apps surface is registered as "preview" so clients can render a
  * "coming soon" affordance before the actual tools ship.

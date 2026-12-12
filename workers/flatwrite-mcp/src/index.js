@@ -56,6 +56,7 @@ import {
   ALLOWED_PAGE_SIZES,
   ALLOWED_SURFACE_MODES,
 } from "../../../public/webmcp-shared.js";
+import { registerPdfProjectTools } from "./pdfProject.js";
 
 // Origins allowed to call this Worker over the browser-side path
 // (Streamable HTTP from a browser tab, not a server-to-server MCP
@@ -198,10 +199,17 @@ function isErrorResult(message) {
  * Protocol object owns exactly one Transport, so reusing a single
  * module-scoped server and reconnecting it on every request is unsafe.
  * This mirrors the Node streamable server's pattern of one McpServer per
- * session. Tool handlers read the per-request env via the currentEnv
- * globals set before the transport handles the request.
+ * session. The authenticated per-request env is captured in this
+ * closure — never a module global: handlers await I/O, another request
+ * can run during the yield, and a shared mutable env (with its
+ * authKind) would let one caller's authentication bleed into another's
+ * tools. That is exactly how a browser token could have reached the
+ * metered PDF tools.
  */
-function createMcpServer() {
+function createMcpServer(requestEnv) {
+  const env = requestEnv || {};
+  const upstreamRenderUrl = env.UPSTREAM_RENDER_URL || "https://render.flatwrite.md/render";
+  const upstreamApiKey = env.API_KEY || "";
   const server = new McpServer({ name: "flatwrite-render", version: "0.2.0" });
 
   server.registerTool(
@@ -219,7 +227,7 @@ function createMcpServer() {
       }
       const body = buildRawMarkdownBody(markdown, { fontFamily, ...style });
       try {
-        const result = await callUpstream(UPSTREAM_RENDER_URL(), API_KEY(), body);
+        const result = await callUpstream(upstreamRenderUrl, upstreamApiKey, body);
         return { structuredContent: result };
       } catch (e) {
         return isErrorResult(sanitizeDetail(e.message || e));
@@ -246,7 +254,7 @@ function createMcpServer() {
       }
       const body = buildRemoteMarkdownBody(urlCheck.url, { fontFamily, ...style });
       try {
-        const result = await callUpstream(UPSTREAM_RENDER_URL(), API_KEY(), body);
+        const result = await callUpstream(upstreamRenderUrl, upstreamApiKey, body);
         return { structuredContent: result };
       } catch (e) {
         return isErrorResult(sanitizeDetail(e.message || e));
@@ -254,14 +262,12 @@ function createMcpServer() {
     },
   );
 
+  /* The metered PDF tools. Their definitions come from the shared
+     module, so this surface and the stdio server cannot drift. */
+  registerPdfProjectTools(server, () => env);
+
   return server;
 }
-
-// Per-request env. Captured at fetch time and read by tool handlers
-// (which can't take env as an argument).
-let currentEnv = null;
-function UPSTREAM_RENDER_URL() { return currentEnv?.UPSTREAM_RENDER_URL || "https://render.flatwrite.md/render"; }
-function API_KEY() { return currentEnv?.API_KEY || ""; }
 
 /**
  * Authenticate. Two paths:
@@ -313,8 +319,6 @@ async function authenticateRequest(req, env) {
 
 export default {
   async fetch(req, env, ctx) {
-    currentEnv = env;
-
     const url = new URL(req.url);
 
     // CORS preflight — only emit headers for trusted origins, and
@@ -358,7 +362,11 @@ export default {
       sessionIdGenerator: undefined,
       enableJsonResponse: true,
     });
-    const mcp = createMcpServer();
+    // The authenticated env travels with this request's server only:
+    // the metered PDF tools must not be reachable with the short-lived,
+    // origin-minted browser token. A browser session is the free tier,
+    // and the free tier is for humans.
+    const mcp = createMcpServer({ ...env, authKind: auth.kind });
 
     try {
       await mcp.connect(transport);

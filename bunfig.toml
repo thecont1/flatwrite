@@ -1,0 +1,15 @@
+# Bun test configuration.
+#
+# Several suites drive a real browser to render and print a PDF, which
+# takes seconds rather than milliseconds — the metered PDF flow test
+# paginates a document, and the layout-report tests print one. The
+# default 5 s timeout is too tight for them under load.
+#
+# NOTE (verified against Bun 1.4.4): the [test] timeout below is NOT
+# honoured by `bun test` in that version — tests still timed out at
+# 5000ms with this file present. The authoritative knob is the
+# `--timeout 30000` flag in the package.json test scripts and CI.
+# This block stays as documentation of intent (and for Bun versions
+# that do read it); do not rely on it alone.
+[test]
+timeout = 30000

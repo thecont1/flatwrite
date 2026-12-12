@@ -12,9 +12,25 @@ route = { pattern = "mcp.flatwrite.md/*", zone_name = "flatwrite.md" }
 #                          or `wrangler secret put API_KEY -- <file>` (CI).
 #   UPSTREAM_RENDER_URL  — optional override; defaults to
 #                          https://render.flatwrite.md/render.
+#
+# Metered PDF tools (src/pdfProject.js) read these at request time;
+# unset values fall back to loopback defaults that only work under
+# `wrangler dev`, never at the edge. A real deployment MUST set:
+#   BILLING_URL      — e.g. https://billing.flatwrite.md
+#   RENDER_PDF_URL   — e.g. https://render.flatwrite.md (the /layout
+#                      and /render-pdf service, not the asset Worker)
+#   CUSTOMER_ID      — the wallet account hosted projects bill
+#   RAIL             — "metronome" (default) or "x402"
+#   BILLING_API_KEY  — secret, via `wrangler secret put BILLING_API_KEY`;
+#                      the shared key of the billing Worker. Without
+#                      it every hosted metered call is unauthenticated.
 
 [vars]
 UPSTREAM_RENDER_URL = "https://render.flatwrite.md/render"
+BILLING_URL = ""
+RENDER_PDF_URL = ""
+CUSTOMER_ID = ""
+RAIL = "metronome"
 
 # Workers Logs (free tier).
 [observability]

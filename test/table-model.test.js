@@ -24,6 +24,7 @@ const TM = globalThis.FlatwriteTableModel;
 const SRC = readFileSync(resolve(import.meta.dir, "..", "public", "app.js"), "utf-8");
 const INDEX = readFileSync(resolve(import.meta.dir, "..", "public", "index.html"), "utf-8");
 const CSS = readFileSync(resolve(import.meta.dir, "..", "core/document-css.js"), "utf-8");
+const RENDER = readFileSync(resolve(import.meta.dir, "..", "core/render.js"), "utf-8");
 
 const TABLE = [
   "| name | qty | price |",
@@ -169,5 +170,28 @@ describe("app wiring", () => {
     expect(SRC).toContain("thead { display: table-header-group; }");
     expect(CSS).toContain("thead { display: table-header-group; }");
     expect(CSS).toContain("tr { break-inside: avoid; page-break-inside: avoid; }");
+  });
+
+  test("both pipelines pin the same table pagination rules", () => {
+    expect(SRC).toContain("tr { break-inside: avoid; page-break-inside: avoid; }");
+    expect(SRC).toContain(
+      ".fw-pagebreak { display: block; break-before: page; page-break-before: always; }"
+    );
+    expect(CSS).toContain(
+      ".fw-pagebreak { display: block; break-before: page; page-break-before: always; }"
+    );
+    expect(SRC).toContain(
+      ".fw-pdf-break { display: block; height: calc(var(--fw-break-lines, 1) * 1lh); break-inside: avoid; }"
+    );
+    expect(CSS).toContain(
+      ".fw-pdf-break { display: block; height: calc(var(--fw-break-lines, 1) * 1lh); break-inside: avoid; }"
+    );
+  });
+
+  test("the fw-cols column-width transform exists in both pipelines", () => {
+    expect(SRC).toContain("function applyFlatWriteColumnWidths");
+    expect(RENDER).toContain("function applyFlatWriteColumnWidths");
+    expect(SRC).toContain("fw-cols");
+    expect(RENDER).toContain("fw-cols");
   });
 });

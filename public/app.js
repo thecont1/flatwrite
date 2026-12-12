@@ -302,7 +302,7 @@
      ========================================================================== */
 
   var DOC_ENGINES = {
-    pagedjs: { label: "Paged.js", script: "https://unpkg.com/pagedjs/dist/paged.polyfill.js", category: "paged-media", description: "Fast pagination. Best for text-heavy documents. Basic table support (may break mid-row). Running headers unreliable across page breaks. ~70KB." },
+    pagedjs: { label: "Paged.js", script: "https://unpkg.com/pagedjs@0.4.3/dist/paged.polyfill.js", category: "paged-media", description: "Fast pagination. Best for text-heavy documents. Basic table support (may break mid-row). Running headers unreliable across page breaks. ~70KB." },
     vivliostyle: { label: "Vivliostyle", script: "https://esm.unpkg.com/@vivliostyle/core@2.43.3", category: "css-books", module: true, description: "Professional publishing. Full CSS Table support, reliable running headers via string-set/string(), accurate page counters. Best for books and complex layouts. ~1.2MB." },
     none: { label: "Plain CSS", script: null, category: "unstyled", description: "No pagination. WYSIWYG preview for quick edits. PDF export disabled." }
   };
@@ -2111,23 +2111,310 @@
 
   function applyFlatWritePdfBreaks(markdown, renderEngineKey) {
     var isPaged = renderEngineKey === "pagedjs" || renderEngineKey === "vivliostyle";
-    var source = String(markdown || "")
+    /* Self-contained helpers (mirrored in core/render.js): strip tags that
+       never close, in linear time, and transform only outside code. */
+    function stripUnclosed(text, tagName) {
+      var lower = text.toLowerCase();
+      var needle = "<" + tagName;
+      var out = "";
+      var i = 0;
+      while (i < text.length) {
+        var idx = lower.indexOf(needle, i);
+        if (idx === -1) { out += text.slice(i); break; }
+        var after = idx + needle.length;
+        var nextCh = text[after] || "";
+        if (/[a-z0-9-]/i.test(nextCh)) { out += text.slice(i, after); i = after; continue; }
+        out += text.slice(i, idx);
+        var eol = text.indexOf("\n", idx);
+        if (eol === -1) eol = text.length;
+        var close = -1;
+        for (var j = after; j < eol; j++) {
+          if (text[j] === ">") { close = j; break; }
+        }
+        if (close === -1) {
+          i = eol;
+        } else {
+          out += text.slice(idx, after);
+          i = after;
+        }
+      }
+      return out;
+    }
+    function mapOutsideCode(text, fn) {
+      var lines = String(text).split("\n");
+      var out = [];
+      var chunk = [];
+      var inFence = false;
+      var fenceMarker = "";
+      var inIndented = false;
+      var prevBlank = true;
+      function flush() {
+        if (!chunk.length) return;
+        out.push(
+          chunk.join("\n")
+            .split(/(``[\s\S]*?``|`[\s\S]*?`)/g)
+            .map(function (part, idx) { return idx % 2 === 1 ? part : fn(part); })
+            .join("")
+        );
+        chunk = [];
+      }
+      for (var li = 0; li < lines.length; li++) {
+        var line = lines[li];
+        var fence = /^\s*(`{3,}|~{3,})/.exec(line);
+        var isClosingFence = inFence
+          && fence
+          && /^\s*(`{3,}|~{3,})[ \t]*$/.test(line)
+          && fence[1][0] === fenceMarker[0]
+          && fence[1].length >= fenceMarker.length;
+        var isIndented = /^\t|^ {4}/.test(line);
+        if (inFence) {
+          out.push(line);
+          if (isClosingFence) { inFence = false; fenceMarker = ""; }
+          prevBlank = line.trim() === "";
+          continue;
+        }
+        if (inIndented && (isIndented || line.trim() === "")) {
+          out.push(line);
+          prevBlank = line.trim() === "";
+          continue;
+        }
+        inIndented = false;
+        if (fence) {
+          flush();
+          inFence = true;
+          fenceMarker = fence[1];
+          out.push(line);
+          prevBlank = false;
+          continue;
+        }
+        if (isIndented && prevBlank) {
+          flush();
+          inIndented = true;
+          out.push(line);
+          prevBlank = false;
+          continue;
+        }
+        chunk.push(line);
+        prevBlank = line.trim() === "";
+      }
+      flush();
+      return out.join("\n");
+    }
+    return mapOutsideCode(String(markdown || ""), function (segment) {
       /* Remove malformed/unclosed FlatWrite break tags as well. They should
          never leak into Plain/Read output or become visible prose. */
-      .replace(/<fw-break\b(?![^>]*>)[^\r\n]*/gi, "");
-    return source.replace(
-      /<fw-break\b([^>]*)\/?\s*>(?:\s*<\/fw-break\s*>)?/gi,
-      function (_match, attrs) {
-        var countMatch = String(attrs || "").match(/\blines\s*=\s*["']?([^\s"'>]+)/i);
-        var numeric = countMatch ? Number(countMatch[1]) : 1;
-        var lines = Number.isFinite(numeric) ? Math.trunc(numeric) : 0;
-        lines = Math.max(0, Math.min(FW_PDF_BREAK_MAX, lines));
-        var replacement = lines > 0
-          ? '<span class="fw-pdf-break" style="--fw-break-lines:' + lines + '" aria-hidden="true"></span>'
-          : "";
-        return isPaged ? replacement : "";
+      var source = stripUnclosed(segment, "fw-break");
+      return source.replace(
+        /<fw-break\b([^>\r\n]*)\/?\s*>(?:\s*<\/fw-break\s*>)?/gi,
+        function (_match, attrs) {
+          var countMatch = String(attrs || "").match(/\blines\s*=\s*["']?([^\s"'>]+)/i);
+          var numeric = countMatch ? Number(countMatch[1]) : 1;
+          var lines = Number.isFinite(numeric) ? Math.trunc(numeric) : 0;
+          lines = Math.max(0, Math.min(FW_PDF_BREAK_MAX, lines));
+          var replacement = lines > 0
+            ? '<span class="fw-pdf-break" style="--fw-break-lines:' + lines + '" aria-hidden="true"></span>'
+            : "";
+          return isPaged ? replacement : "";
+        }
+      );
+    });
+  }
+
+  /* FlatWrite hard page break.
+     Syntax: <fw-pagebreak /> — self-closing, no attributes.
+     Emits a block-level element carrying break-before: page so the next
+     content starts on a fresh page. Plain, Read, and App surfaces strip
+     the tag before Markdown is parsed, exactly like <fw-break>. */
+  function applyFlatWritePageBreaks(markdown, renderEngineKey) {
+    var isPaged = renderEngineKey === "pagedjs" || renderEngineKey === "vivliostyle";
+    /* Self-contained helpers (mirrored in core/render.js): strip tags that
+       never close, in linear time, and transform only outside code. */
+    function stripUnclosed(text, tagName) {
+      var lower = text.toLowerCase();
+      var needle = "<" + tagName;
+      var out = "";
+      var i = 0;
+      while (i < text.length) {
+        var idx = lower.indexOf(needle, i);
+        if (idx === -1) { out += text.slice(i); break; }
+        var after = idx + needle.length;
+        var nextCh = text[after] || "";
+        if (/[a-z0-9-]/i.test(nextCh)) { out += text.slice(i, after); i = after; continue; }
+        out += text.slice(i, idx);
+        var eol = text.indexOf("\n", idx);
+        if (eol === -1) eol = text.length;
+        var close = -1;
+        for (var j = after; j < eol; j++) {
+          if (text[j] === ">") { close = j; break; }
+        }
+        if (close === -1) {
+          i = eol;
+        } else {
+          out += text.slice(idx, after);
+          i = after;
+        }
+      }
+      return out;
+    }
+    function mapOutsideCode(text, fn) {
+      var lines = String(text).split("\n");
+      var out = [];
+      var chunk = [];
+      var inFence = false;
+      var fenceMarker = "";
+      var inIndented = false;
+      var prevBlank = true;
+      function flush() {
+        if (!chunk.length) return;
+        out.push(
+          chunk.join("\n")
+            .split(/(``[\s\S]*?``|`[\s\S]*?`)/g)
+            .map(function (part, idx) { return idx % 2 === 1 ? part : fn(part); })
+            .join("")
+        );
+        chunk = [];
+      }
+      for (var li = 0; li < lines.length; li++) {
+        var line = lines[li];
+        var fence = /^\s*(`{3,}|~{3,})/.exec(line);
+        var isClosingFence = inFence
+          && fence
+          && /^\s*(`{3,}|~{3,})[ \t]*$/.test(line)
+          && fence[1][0] === fenceMarker[0]
+          && fence[1].length >= fenceMarker.length;
+        var isIndented = /^\t|^ {4}/.test(line);
+        if (inFence) {
+          out.push(line);
+          if (isClosingFence) { inFence = false; fenceMarker = ""; }
+          prevBlank = line.trim() === "";
+          continue;
+        }
+        if (inIndented && (isIndented || line.trim() === "")) {
+          out.push(line);
+          prevBlank = line.trim() === "";
+          continue;
+        }
+        inIndented = false;
+        if (fence) {
+          flush();
+          inFence = true;
+          fenceMarker = fence[1];
+          out.push(line);
+          prevBlank = false;
+          continue;
+        }
+        if (isIndented && prevBlank) {
+          flush();
+          inIndented = true;
+          out.push(line);
+          prevBlank = false;
+          continue;
+        }
+        chunk.push(line);
+        prevBlank = line.trim() === "";
+      }
+      flush();
+      return out.join("\n");
+    }
+    return mapOutsideCode(String(markdown || ""), function (segment) {
+      /* Drop malformed/unclosed tags so they never become visible prose. */
+      var source = stripUnclosed(segment, "fw-pagebreak");
+      return source.replace(
+        /<fw-pagebreak\b([^>\r\n]*)\/?\s*>(?:\s*<\/fw-pagebreak\s*>)?/gi,
+        function () {
+          /* Blank-line isolation: a bare <div> here interrupts the
+             paragraph and turns following Markdown (a heading on the
+             next line) into literal text. Block boundaries on both
+             sides keep the break effective without eating prose. */
+          return isPaged ? '\n\n<div class="fw-pagebreak" aria-hidden="true"></div>\n\n' : "";
+        }
+      );
+    });
+  }
+
+  /* FlatWrite table column widths.
+     Syntax: <!-- fw-cols: 14,56,30 --> immediately before a table.
+     The values are percentages, read as relative proportions and normalised
+     to sum to exactly 100 (so "1,2,1" means 25/50/25). The comment survives
+     Marked as an HTML comment, so the widths are applied to the rendered
+     HTML — before the sanitiser removes the comment. A malformed
+     specification, or one whose column count does not match the table, is
+     ignored silently: the comment is dropped and the table keeps its
+     default equal-width layout.
+     Mirrors core/render.js applyFlatWriteColumnWidths(). */
+  function applyFlatWriteColumnWidths(html) {
+    function parseWidths(spec) {
+      var parts = String(spec == null ? "" : spec).split(",");
+      var values = [];
+      for (var i = 0; i < parts.length; i++) {
+        var text = parts[i].trim();
+        if (!/^\d+(\.\d+)?$/.test(text)) return null;
+        var value = Number(text);
+        if (!isFinite(value) || value <= 0) return null;
+        values.push(value);
+      }
+      if (!values.length || values.length > 32) return null;
+      var sum = values.reduce(function (a, b) { return a + b; }, 0);
+      if (!isFinite(sum) || sum <= 0) return null;
+      var widths = values.map(function (v) { return Math.round((v / sum) * 100000) / 1000; });
+      /* Absorb the rounding drift on the last column so the widths sum to 100. */
+      var drift = 100 - widths.reduce(function (a, b) { return a + b; }, 0);
+      var last = Math.round((widths[widths.length - 1] + drift) * 1000) / 1000;
+      if (last > 0) widths[widths.length - 1] = last;
+      return widths;
+    }
+    function countFirstRowCells(tableInner) {
+      var row = String(tableInner || "").match(/<tr\b[^>]*>[\s\S]*?<\/tr>/i);
+      if (!row) return 0;
+      var cells = row[0].match(/<(th|td)\b/gi);
+      return cells ? cells.length : 0;
+    }
+    function withWidthStyle(attrs, width) {
+      var declaration = "width:" + width + "%";
+      var styleMatch = String(attrs || "").match(/\sstyle\s*=\s*("([^"]*)"|'([^']*)')/i);
+      if (!styleMatch) return attrs + ' style="' + declaration + '"';
+      var quote = styleMatch[1][0];
+      var value = styleMatch[2] !== undefined ? styleMatch[2] : styleMatch[3];
+      var merged = value && value.trim()
+        ? value.replace(/;\s*$/, "") + ";" + declaration
+        : declaration;
+      return String(attrs).replace(styleMatch[0], " style=" + quote + merged + quote);
+    }
+    function applyWidthsToRows(tableInner, widths) {
+      return String(tableInner).replace(/<tr\b[^>]*>[\s\S]*?<\/tr>/gi, function (rowMatch) {
+        var index = 0;
+        return rowMatch.replace(/<(th|td)\b([^>]*)>/gi, function (cellMatch, tag, attrs) {
+          var width = widths[Math.min(index, widths.length - 1)];
+          index += 1;
+          return "<" + tag + withWidthStyle(attrs, width) + ">";
+        });
+      });
+    }
+    return String(html == null ? "" : html).replace(
+      /<!--\s*fw-cols\s*:\s*([^<]*?)\s*-->\s*(<table\b[^>]*>)([\s\S]*?)(<\/table>)/gi,
+      function (_match, spec, openTag, inner, closeTag) {
+        var widths = parseWidths(spec);
+        if (!widths) return openTag + inner + closeTag;
+        var columnCount = countFirstRowCells(inner);
+        if (!columnCount || columnCount !== widths.length) return openTag + inner + closeTag;
+        return openTag + applyWidthsToRows(inner, widths) + closeTag;
       }
     );
+  }
+
+  /* Paged.js does not repeat <thead> on continuation pages — Vivliostyle does
+     (see public/structured-print.js). Surface the limitation once per engine
+     so it is never silent. The server path returns the same warning in the
+     render output's `warnings` array — see core/render.js
+     collectRenderWarnings(). */
+  var warnedTableHeaderRepeat = false;
+
+  function warnIfTableHeaderWillNotRepeat(renderEngineKey, renderedHTML) {
+    if (renderEngineKey !== "pagedjs") return;
+    if (!renderedHTML || renderedHTML.indexOf("<table") === -1) return;
+    if (warnedTableHeaderRepeat) return;
+    warnedTableHeaderRepeat = true;
+    showToast("Paged.js does not repeat table header rows on continuation pages — use the vivliostyle engine for repeated headers.");
   }
 
   /* FlatWrite inline highlight.
@@ -3335,6 +3622,9 @@
       cancelStructuredPrintJob();
     }
     currentDocEngine = engineKey;
+    /* Re-arm the table-header warning: a different engine can repeat the
+       header row, and coming back to Paged.js should say so again. */
+    warnedTableHeaderRepeat = false;
     /* Update toggle UI */
     if (engineToggle) {
       engineToggle.className = "engine-toggle " + engineKey;
@@ -3567,6 +3857,12 @@
       + 'thead { display: table-header-group; }'
       + 'tfoot { display: table-footer-group; }'
       + 'tr { break-inside: avoid; page-break-inside: avoid; }'
+      /* Pagination invariants — byte-for-byte the same declarations the
+         server pipeline emits in core/document-css.js. The two pipelines are
+         parallel copies, not shared imports, and the parity tests in
+         test/export-parity.test.js pin them against each other. */
+      + 'p, li { orphans: 2; widows: 2; }'
+      + 'h1, h2, h3, h4, h5, h6 { break-after: avoid; page-break-after: avoid; break-inside: avoid; page-break-inside: avoid; }'
       + 'thead th { background: #333333; color: #fff; }'
       + 'tbody tr:nth-child(even) { background: #f2f2f2; } tbody tr:nth-child(odd) { background: #ffffff; }'
       + 'blockquote { margin: 0; padding: 0 1em; border-left: 3px solid #ccc; }'
@@ -3578,6 +3874,7 @@
       + 'ul { list-style-type: disc; } ul ul { list-style-type: circle; } ul ul ul { list-style-type: disc; } ul ul ul ul { list-style-type: circle; }'
       + 'p { margin: 0.4em 0; } br { margin: 0.3em 0; }'
       + '.fw-pdf-break { display: block; height: calc(var(--fw-break-lines, 1) * 1lh); break-inside: avoid; }'
+      + '.fw-pagebreak { display: block; break-before: page; page-break-before: always; }'
       + 'mark { padding: 0.05em 0.2em; border-radius: 3px; }';
   }
 
@@ -3845,9 +4142,10 @@
     var renderEngineKey = isApp ? null : ((mode === "read") ? "none" : (currentDocEngine || "none"));
     var contentForRender = isApp
       ? applyFlatWriteHighlights(stripYamlFrontMatter(editor.value || ""))
-      : applyFlatWriteHighlights(applyFlatWritePdfBreaks(stripYamlFrontMatter(editor.value || ""), renderEngineKey));
-    var rawHTML = renderToFragment(contentForRender);
+      : applyFlatWriteHighlights(applyFlatWritePageBreaks(applyFlatWritePdfBreaks(stripYamlFrontMatter(editor.value || ""), renderEngineKey), renderEngineKey));
+    var rawHTML = applyFlatWriteColumnWidths(renderToFragment(contentForRender));
     var renderedHTML = sanitizeHTML(resolveRelativeUrls(rawHTML));
+    warnIfTableHeaderWillNotRepeat(renderEngineKey, renderedHTML);
     finalizeMathHtml(renderedHTML).then(function (finalHTML) {
       if (reqId !== previewRequestId) return;
       _commitPreviewHtml(finalHTML, isApp, renderEngineKey, renderId);
@@ -3910,6 +4208,8 @@
         + 'th, td { border: 1px solid #ddd; padding: 8px 12px; text-align: left; word-wrap: break-word; overflow-wrap: break-word; max-width: 100%; }'
         + 'thead { display: table-header-group; }'
         + 'tr { break-inside: avoid; page-break-inside: avoid; }'
+        + 'p, li { orphans: 2; widows: 2; }'
+        + 'h1, h2, h3, h4, h5, h6 { break-after: avoid; page-break-after: avoid; break-inside: avoid; page-break-inside: avoid; }'
         + 'thead th { background: #333333; color: #fff; }'
         + 'tbody tr:nth-child(even) { background: #f2f2f2; }'
         + 'tbody tr:nth-child(odd) { background: #ffffff; }'
@@ -4846,7 +5146,7 @@
     if (surfaceMode === "app") {
       var fw = APP_FRAMEWORKS[currentAppFramework];
       var contentForRender = applyFlatWriteHighlights(stripYamlFrontMatter(editor.value || ""));
-      var rawHTML = renderToFragment(contentForRender);
+      var rawHTML = applyFlatWriteColumnWidths(renderToFragment(contentForRender));
       var renderedHTML0 = sanitizeHTML(resolveRelativeUrls(rawHTML));
       finalizeMathHtml(renderedHTML0).then(function (renderedHTML) {
       var scale = SIZE_SCALE[String(sizeStep)] || 1;
@@ -4915,11 +5215,11 @@
 
     /* === Doc Surface: build from the current committed controls === */
     var engine = DOC_ENGINES[currentDocEngine] || DOC_ENGINES.none;
-    var contentForRender = applyFlatWriteHighlights(applyFlatWritePdfBreaks(
+    var contentForRender = applyFlatWriteHighlights(applyFlatWritePageBreaks(applyFlatWritePdfBreaks(
       stripYamlFrontMatter(editor.value || ""),
       currentDocEngine
-    ));
-    var rawHTML = renderToFragment(contentForRender);
+    ), currentDocEngine));
+    var rawHTML = applyFlatWriteColumnWidths(renderToFragment(contentForRender));
     var renderedHTML0 = sanitizeHTML(resolveRelativeUrls(rawHTML));
     finalizeMathHtml(renderedHTML0).then(function (renderedHTML) {
     var chapterMatch = renderedHTML.match(/<h1(?:\s[^>]*)?>([\s\S]*?)<\/h1>/i);
