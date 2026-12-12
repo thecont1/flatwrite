@@ -50,9 +50,14 @@ cab when the card declines, so an agent loop can never run up a bill.
 the session id) funds the customer's ledger, visibly moving the
 balance; each delivery ingests exactly one Metronome usage event
 (summing complexity units, dimensional by project/engine/renderer),
-which rates against a prepaid commit and invoices through the
-Metronome–Stripe connection. Test card charged end to end in the
-sandbox; the webhook does visible work in our service on the way.
+which meters and rates the usage for reporting and invoicing. The
+Stripe-funded credits ledger above is the one wallet that gates and
+pays for work — the Metronome contract therefore carries **no**
+prepaid commit (see §A step 4), or the customer would be charged
+twice for one delivery. The live test-card charge is exercised at
+rehearsal; until then the checkout/webhook loop is proven in
+dry-run with a fixture webhook, and the webhook does visible work
+in our service on the way either way.
 
 **Why it is original.** Nobody prices agent iteration at zero and
 delivery by measured complexity with a budget-as-work-limit. The
@@ -86,8 +91,12 @@ Create a workspace, then (full API walkthrough in
 3. Customer for the demo (`acct_demo` is our id; set its ingest alias
    or use its UUID as `metronomeCustomerId`), linked to the Stripe
    customer from the Checkout purchase.
-4. Contract on the rate card with a $5 prepaid commit. Auto-recharge
-   is optional for the demo — skip it.
+4. Contract on the rate card with **no prepaid commit and no
+   auto-recharge**. The Stripe-funded credits ledger is the wallet
+   that gates work and is drawn down at delivery; Metronome only
+   meters and rates the usage for reporting/invoicing. A funded
+   prepaid commit here would charge the customer twice for the
+   same delivery — leave committed spend at zero/unset.
 5. `METRONOME_CUSTOMERS='{"acct_demo":{"metronomeCustomerId":"<id-or-alias>","contractId":"<uuid>"}}'`
 
 Step-by-step API/curl details: billing README, Metronome setup §1–6.
@@ -148,8 +157,10 @@ agent at it with env `FLATWRITE_RENDER_API_KEY`,
 4. **Agent iterates (not billed per call).** Through MCP: `open_project` (rate +
    estimate + budget, nothing billed) -> `check_pdf_layout` returns
    findings (fix them: switch engine, split the table, shorten) ->
-   check again until clean. The running total climbs; the balance
-   does not move.
+   check again until clean. The running total climbs; the $5 is
+   *held* (reserved against the open project) and only the spend
+   moves at delivery — the credits endpoint shows the split as
+   `billedSoFar` and `heldMinor`.
 5. **Deliver once.** `render_pdf` bills exactly one Metronome usage
    event and returns a receipt + openable PDF link. Balance drops by
    the delivery amount; open the PDF — headers repeat, ₹ and bold
@@ -163,7 +174,7 @@ agent at it with env `FLATWRITE_RENDER_API_KEY`,
 
 Two funding paths keep the demo fundable without live checkout:
 
-**Signature-checked live path (the real one).** Terminal 2 runs
+**Signature-checked live path (the real one).** Terminal 1 runs
 `stripe listen --forward-to http://127.0.0.1:8789/webhooks/stripe`
 first, and only while it runs prints the `whsec_...` secret. With
 that secret in `STRIPE_WEBHOOK_SECRET`, `FLATWRITE_BILLING_API_KEY`
@@ -196,7 +207,8 @@ it is the fallback and the video.
 
 Steps 4–5 are identical on both paths **only once `acct_demo` is
 funded**: they require a verified balance at or above the project
-budget (500 by default). Check with
+budget ($2.00 by default; the MCP tools clamp an unset budget down
+to the available balance). Check with
 `curl -H "X-Api-Key: $FLATWRITE_BILLING_API_KEY" http://127.0.0.1:8789/customers/acct_demo/credits`
 before step 4 — an unfunded account's `open_project` is refused
 with 402 `INSUFFICIENT_CREDITS`, and delivery spends against the
@@ -204,11 +216,23 @@ reservation taken at open.
 
 ## F. Verified state (12 Dec 2026)
 
-- `bun test ./test/stripe-checkout.test.js ./test/project.test.js ./test/agent-pdf-flow.test.js`
-  -> 71 pass, 0 fail (dry-run; no network money movement).
+- `bun test ./test/*.test.js` -> 699 pass, 0 fail (dry-run; no network
+  money movement). Render-heavy tests drive real Playwright layouts:
+  `bunfig.toml` raises bun's per-test timeout to 30s, and under heavy
+  parallel load a few may still need a re-run — counts quoted from a
+  clean run only.
+- `bunx playwright test test/e2e/pdf-pipeline.spec.js` -> 6 passed
+  (pagination fixture, embedded-font gate, lint CI gate both ways).
+- CI (`.github/workflows/ci.yml`) runs the unit suite and the e2e
+  pipeline spec on every push/PR — first green run on GitHub is the
+  proof; locally both are green as above.
 - Real-HTTP smoke of `scripts/billing-service.mjs`: health, packs,
-  dry-run checkout, webhook funding (balance 500), credits read-back,
-  `[billing]` log lines — all 200.
+  dry-run checkout, webhook funding (balance 500), credits read-back
+  with `billedSoFar`/`heldMinor`, second project opens after the
+  first delivers (follow-ups F1/F2 repro), `[billing]` log lines —
+  all 200. Live mode without `METRONOME_API_TOKEN` refuses to start.
 - Live mode (sandbox + Metronome) not yet exercised: accounts in
-  section A are the remaining setup. First live check after A+B+C:
+  section A are the remaining setup, and the pasted `sk_test_…` key
+  should be rotated before any of it (it lives in a chat transcript,
+  not in this repo). First live check after A+B+C:
   `curl http://127.0.0.1:8789/health` must show `"checkout":"live"`.

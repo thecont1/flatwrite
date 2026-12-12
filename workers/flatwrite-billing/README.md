@@ -265,14 +265,15 @@ the product with a per-unit price of `RATE_PER_UNIT_MINOR` minor units
 (2 cents by default) and the currency. The rate card is what makes the
 two rails agree: the x402 challenge charges the same number.
 
-**4. Prepaid commit and auto-recharge threshold.** A prepaid commit is
-attached to the **contract** (a committed spend that draws down first);
-the auto-recharge threshold is the point at which the customer's credits
-are topped up automatically. Both live on the contract and the customer's
-credit settings in the Metronome workspace, and their exact fields
-differ between workspace API versions — set them in the dashboard, and
-confirm them against your workspace's API reference before you rely on
-them programmatically.
+**4. No prepaid commit — one wallet, charged once.** Do **not**
+attach a funded prepaid commit (or auto-recharge) to the contract:
+the Stripe-funded credits ledger in this service (CustomerDO) is
+the wallet that gates work and draws down at delivery, while
+Metronome meters and rates the same usage event for
+reporting/invoicing. A funded Metronome prepaid balance would
+charge the customer twice for one delivery. Leave committed spend
+at zero/unset in the dashboard; the contract exists to carry the
+rate card, not a second balance.
 
 **5. Contract per customer.**
 
@@ -376,7 +377,9 @@ How it stays honest:
   funds anything; everything else is acknowledged and ignored.
 - A delivery spends from the same ledger, idempotent on the billable
   event id, so the balance a judge reads at
-  `GET /customers/:id/credits` is granted − delivered, always.
+  `GET /customers/:id/credits` is granted − spent − reserved, always,
+  with `billedSoFar` (spent) and `heldMinor` (reserved) breaking out
+  the two deductions — a held budget reads as held, not as spent.
 - An identified account must cover its budget with that balance:
   open and budget-raise are refused with `INSUFFICIENT_CREDITS`
   (402) when the balance is below the budget (gate active whenever

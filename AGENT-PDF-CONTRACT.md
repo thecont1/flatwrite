@@ -16,6 +16,10 @@ This file is the source of truth for tool behaviour. The skill, the MCP surfaces
 | **Delivery** | The moment PDF bytes are handed to the caller. The only billable event. |
 | **Report** | The layout report describing where blocks landed. Free. |
 | **Abandonment** | Explicit abandon, or TTL expiry. Voids the project. Charges nothing. |
+| **Credit pack** | A prepaid top-up sold by card (Stripe Checkout): starter $5.00 / 500, growth $20.00 / 2000, scale $50.00 / 5000 minor units, or a custom amount at or above the $0.50 card floor. Packs are sold at the same unit rate the meter charges. |
+| **Wallet** | The per-customer prepaid credits ledger (grants − spends − reservations). Funded only by the Checkout webhook; drawn down once per delivery. |
+| **Reservation** | The budget held against the wallet at open/raise, settled by the delivery spend, released on abandonment/expiry. |
+| **Download token** | Short-lived HMAC (15 min) authorising the delivered-PDF URL in a browser, which carries no API key. |
 
 Two rules everything else follows from:
 
@@ -73,7 +77,7 @@ Four operations. Free operations return a report and never any part of the PDF.
 
 Opens a project and starts the meter. **There is no price to quote.** Nobody can know how much work the user will ask for once the agent starts changing things — the total depends on the route, and the route is not knowable in advance. What is deterministic is the *rate*: the same document always costs the same per unit.
 
-So the response carries three numbers, none of them a promise about the total: the **rate**, an **estimate** of what the document alone costs (a cab shows an estimate too, and it is not binding), and the **budget** — how much work this project may consume before it stops. **Free.** Gated: an account caller must be able to cover the budget (credit balance at or above `budget.amount`, or a payment method on file). The budget is reserved against that balance at open and on every raise, settled by the delivery spend, and released on abandonment or expiry — the same funds cannot back two projects. If the balance cannot be verified (the credits lookup fails), admission is refused with a retryable 503 `CREDITS_LOOKUP_FAILED`, never waved through. An anonymous caller is admitted without a balance but at a tighter rate cap.
+So the response carries three numbers, none of them a promise about the total: the **rate**, an **estimate** of what the document alone costs (a cab shows an estimate too, and it is not binding), and the **budget** — how much work this project may consume before it stops. **Free.** Gated: an account caller must have a verified available balance covering the budget (or a payment method on file); the default budget is $2.00 — below the smallest $5 credit pack, so a funded account can open project after project as holds settle and release (the MCP tools also clamp an unset budget down to the caller's available balance). The budget is reserved against that balance at open and on every raise, settled by the delivery spend, and released on abandonment or expiry — the same funds cannot back two projects. If the balance cannot be verified (the credits lookup fails), admission is refused with a retryable 503 `CREDITS_LOOKUP_FAILED`, never waved through. An anonymous caller is admitted without a wallet balance; on the x402 rail it settles in USDC at delivery instead.
 
 ### `check_pdf_layout`
 
@@ -127,26 +131,25 @@ The meter keeps running. If a pass would take the running total past the budget,
   ok: true,
   projectId: string,
   artifact: {
-    url: string,                 // signed URL, short TTL
+    url: string,                 // signed download-token URL, 15-minute TTL
     sha256: string,
     bytes: number,
-    pages: number,
-    pageSize: string
+    pages: number
   },
   report: LayoutReport,
   findings: LintFinding[],
   receipt: {
     eventId: string,             // projectId + renderer version
-    units: number,
     amount: number,
     currency: "usd",
-    remainingCredits?: number,   // accounts only
+    formatted: string,
+    billingPending: boolean,     // true when the Metronome usage event is not yet ingested
     rail: "meter" | "x402"
   }
 }
 ```
 
-The only billable call. For account callers: one Metronome usage event, one drawdown from the prepaid balance. For anonymous callers: the first response is HTTP 402 carrying the price; the caller pays USDC on Base and retries with the payment authorisation, and receives the PDF on the retry. A project that is never delivered charges nothing on either rail.
+The only billable call. For account callers: one Metronome usage event (metering/rating for reporting) and one drawdown from the wallet — the credits ledger is the money (see §5); Metronome carries no prepaid commit. When the usage event has not been ingested yet the receipt says so (`billingPending: true`) rather than presenting the amount as charged. For anonymous callers: the first response is HTTP 402 carrying the price; the caller pays USDC on Base and retries with the payment authorisation, and receives the PDF on the retry. A project that is never delivered charges nothing on either rail.
 
 Style supplied at `open_project` and on each pass is stored on the project and merged; check and delivery render with the effective style (stored merged with any per-call overrides), so the billed PDF is the document that was checked. Delivery is bound to its revision: replacement markdown, or a changed style supplied at delivery, is metered as a pass (and budget-checked) before pricing — identical content and style add no pass.
 
@@ -182,7 +185,7 @@ amount = round(units × ratePerUnit)     // minor units
 - **A content pass re-prices the document.** If a content pass changes the markdown, the document's complexity is measured again from the new text and the running total moves with it — so a document that grows from six pages to sixty during iteration costs what it now is, not what it was when the project opened. A style pass changes the typography, not the content, so it never re-prices the content — but its layout is authoritative for the page term: a style pass measured at a new paginated page count updates that term, or delivery would bill for pages nobody laid out. The running total is always derived from the current document plus the passes taken, never accumulated in place, so a re-price cannot leave a stale residue behind.
 - **Explainable.** `breakdown` must sum to `units` and is returned in every response, so an agent can always answer "why does this cost what it costs".
 - **Weights live in one place** (`core/meter.js`) and are calibrated offline against measured browser time over a fixture corpus. Browser seconds are an input to calibration, never to a bill.
-- **One unit price on both rails.** Account holders and anonymous agents pay the same per unit. Credits are sold in packs at the same unit rate; the value of an account is auto-recharge, receipts and invoicing, not a discount.
+- **One unit price on both rails.** Account holders and anonymous agents pay the same per unit. Credits are sold in packs at the same unit rate the meter charges (see §5); there is no auto-recharge in this model, and the Metronome contract carries no prepaid commit — the wallet is the only balance.
 - **Rate per unit** is set per deployment. The default until calibrated is expressed in minor units per unit.
 
 ---
@@ -210,15 +213,27 @@ amount = round(units × ratePerUnit)     // minor units
 
 ---
 
-## 5. Billing
+## 5. Billing — two ledgers, one wallet
 
-**Metronome (account holders).** One billable metric whose unit is a complexity unit, with dimensional properties (pages, blocks, passes, engine, renderer version). Rate card prices the unit. A prepaid commit funds the balance, draws down in real time, and auto-recharges below a threshold. Entitlement is driven by webhook; the service cuts off at zero balance.
+There are two ledgers and **one** of them holds money. Keeping them straight is the whole design:
 
-**Stripe x402 (anonymous agents).** The delivery call returns HTTP 402 with a challenge carrying the exact price. The agent pays USDC on Base, the facilitator settles, Stripe records a PaymentIntent in `transaction_verification` mode, and the retry delivers the PDF. Requires the Stablecoins payment method configuration dedicated to machine payments.
+**The wallet (the money).** A per-customer prepaid credits ledger owned by this service, keyed by *our* customer id (`customerId`, e.g. `acct_demo`). It is funded only by the Stripe Checkout webhook and drawn down exactly once per delivery. In a deployment with a Metronome customer mapping, our id is translated to the Metronome customer id for ingest; the wallet is always keyed by ours.
 
-**Both rails land in one Stripe ledger.** x402's 0.01 USDC floor suits per-unit pricing; the card rail (MPP) has a 0.50 floor and is therefore for credit top-ups only, not for individual deliveries.
+- **Packs.** Starter $5.00 (500 minor units = 250 complexity units at the default rate), growth $20.00 (2000), scale $50.00 (5000), or a custom amount of at least $0.50 (the card floor). Packs sell at the same unit rate the meter charges — $5 buys exactly $5 of metered work.
+- **Checkout.** `GET /checkout/packs` (open pricing information) lists the catalogue. `POST /checkout/credit-pack` (authenticated) creates a Checkout Session with inline `price_data`, `client_reference_id` and `metadata.customer_id`/`pack_id` stamped server-side — the webhook never trusts buyer-typed identity. Buyers land on `/checkout/success?session_id=…` (neutral "confirming" copy; it asserts no payment) or `/checkout/cancel`.
+- **Webhook.** `POST /webhooks/stripe` verifies the Stripe HMAC signature over `${timestamp}.${rawBody}` (5-minute tolerance, timing-safe compare; live mode without a secret is a 503, unsigned posts fund only under the explicit isolated-fixture opt-in). Only `checkout.session.completed` with `payment_status: "paid"` funds, idempotently on the Checkout session id. A validly signed session **funds nothing** when its `metadata.pack_id` is not a configured pack, or when `amount_total` does not equal that pack's price (custom-amount sessions are bounded by the card floor instead). Anything else is acknowledged and ignored.
+- **Arithmetic.** `balanceMinor = grantedMinor − spentMinor − reservedMinor`, single-currency (foreign-currency entries are recorded for audit but never summed into the balance). The spend is idempotent on the billable event id. `GET /customers/:id/credits` (authenticated) returns the grants, spends, active reservations, and the narration split `billedSoFar` / `heldMinor`.
+- **Reservations.** A project's budget is reserved at open and adjusted on raise, settled by the delivery spend, and released on abandonment or expiry. Admission requires a *verified* balance covering the reservation: shortfall is `INSUFFICIENT_CREDITS` (402), an unverifiable lookup is retryable `CREDITS_LOOKUP_FAILED` (503). A spend can never take the balance negative.
 
-**The showcase runs on cards.** The x402 rail stays in the code and works, but it is not the demonstration path: the card rail is the one an ordinary account holder uses, it is what the prepaid wallet is topped up with, and it is the only rail that needs no non-card payment method configuration. Everything about the pricing — the wallet, the drawdown, the budget, the abandonment — is identical on both rails, so the card rail demonstrates the whole model.
+**Metronome (metering and rating, not money).** One billable metric whose unit is a complexity unit, with dimensional properties (pages, blocks, passes, engine, renderer version). The rate card prices the unit; the service ingests exactly one usage event per delivered project (idempotent on the event id, replayed from the outbox with a 12-attempt dead-letter cap). **The contract carries no prepaid commit and no auto-recharge**: a funded Metronome balance would charge the customer twice for one delivery, because the wallet above is already the payment. Metronome's job is the rating/reporting record of work done. When an event cannot be ingested (e.g. live mode without a token — which the local service now refuses to start in), delivery still completes but the receipt is marked `billingPending: true`, and permanent configuration errors dead-letter immediately instead of retrying forever.
+
+**Stripe x402 (anonymous agents).** The delivery call returns HTTP 402 with a challenge carrying the exact price. The agent pays USDC on Base, the facilitator settles, Stripe records a PaymentIntent in `transaction_verification` mode, and the retry delivers the PDF. Requires the Stablecoins payment method configuration dedicated to machine payments. When the rail is unconfigured (no deposit address in live mode) the delivery is refused with a typed 503 `NOT_CONFIGURED` rather than an unpayable challenge, and `/pricing`/`/health` simply do not advertise the rail.
+
+**Both rails settle to the same price.** x402's 0.01 USDC floor suits per-unit pricing; the card rail has a 0.50 floor and is therefore for credit top-ups only, not for individual deliveries.
+
+**Download tokens.** The delivered PDF is served from `GET /projects/:id/document.pdf` behind either the API key or a signed token (`?token=…&expires=…`): HMAC-SHA256 over `${projectId}.${expires}`, 15-minute TTL, constant-time compare, signed with `DOWNLOAD_TOKEN_SECRET` (falling back to the API key). A browser opening the receipt link sends no API key, so the token is what makes the purchased artifact openable.
+
+**The showcase runs on cards.** The x402 rail stays in the code and works, but it is not the demonstration path: the card rail is the one an ordinary account holder uses, it is what the wallet is topped up with, and it is the only rail that needs no non-card payment method configuration. Everything about the pricing — the wallet, the drawdown, the budget, the abandonment — is identical on both rails, so the card rail demonstrates the whole model.
 
 ---
 
@@ -271,21 +286,29 @@ The existing envelope is preserved: `{ ok: false, error: { code, message, retrya
 
 | Code | Status | Retryable | Meaning |
 |---|---:|---|---|
-| `INVALID_INPUT` | 400 | no | A required argument is missing or empty. |
-| `INVALID_MARKDOWN` | 400 | no | The markdown cannot be parsed. |
-| `UNSUPPORTED_ENGINE` | 400 | no | The requested document engine is not available. |
-| `PROJECT_NOT_FOUND` | 404 | no | Unknown project ID. |
+| `INVALID_INPUT` | 400 | no | A required argument is missing or empty (including empty markdown). |
+| `INVALID_SIGNATURE` | 400 | no | The webhook signature did not verify (or is stale). |
+| `UNAUTHORIZED` | 401 | no | Missing or wrong API key. Fix the credential; do not retry as-is. |
+| `MISSING_CUSTOMER_ID` | 422 | no | A paid Checkout session carried no customer id. |
+| `NOT_FOUND` | 404 | no | Unknown project or customer. |
 | `ILLEGAL_TRANSITION` | 409 | no | The action does not apply to the project's current state (for example delivering a delivered or abandoned project). |
+| `PAYMENT_UNRESOLVED` | 409 | no | A settled x402 payment pins the project to its revision; deliver that revision instead of abandoning or repricing. |
 | `PROJECT_EXPIRED` | 410 | no | The project has expired. |
 | `BUDGET_EXCEEDED` | 402 | yes | A pass would take the running total past the budget. Raise the budget or deliver. |
-| `INSUFFICIENT_CREDITS` | 402 | yes | The balance cannot cover the budget. |
-| `PAYMENT_UNRESOLVED` | 409 | no | A settled x402 payment pins the project to its revision; deliver that revision instead of abandoning or repricing. |
+| `INSUFFICIENT_CREDITS` | 402 | yes | The verified available balance cannot cover the budget/reservation. Fund the wallet (`POST /checkout/credit-pack`) or lower the budget. |
+| `PAYMENT_REQUIRED` | 402 | yes | An x402 challenge is attached. Pay it and retry delivery with the authorisation. |
+| `PAYMENT_FAILED` | 402 | yes | x402 settlement was refused by the facilitator (or carried no transaction id). |
+| `NOT_CONFIGURED` | 503 | yes | A required configuration is absent (PDF bucket, x402 deposit address, …). |
+| `WEBHOOK_NOT_CONFIGURED` | 503 | yes | Live mode without `STRIPE_WEBHOOK_SECRET`: webhooks are refused, never trusted unsigned. |
+| `CUSTOMER_DO_NOT_CONFIGURED` | 503 | yes | The credits ledger binding is absent. |
 | `CREDITS_LOOKUP_FAILED` | 503 | yes | The prepaid balance could not be verified; admission was refused rather than waved through. Retry. |
-| `PAYMENT_REQUIRED` | 402 | yes | An x402 challenge is attached. |
-| `TOO_MANY_PAGES` | 413 | no | The document exceeds the page cap. |
-| `RATE_LIMITED` | 429 | yes | The caller's cap was hit. |
-| `RENDER_FAILED` | 500 | maybe | The renderer could not produce a PDF. Not billed. |
-| `GLYPH_UNSUPPORTED` | 422 | no | The document needs a script or symbol the bundled fonts do not cover, and no fallback was authorised. |
+| `SERVICE_UNAVAILABLE` | 503 | yes | An upstream service (render/billing) could not be reached (MCP surfaces). |
+| `INTERNAL_ERROR` | 500 | maybe | Unexpected server error. |
+| `RENDER_FAILED` | 500 | maybe | The renderer could not produce the layout/PDF (MCP surfaces). Not billed. |
+| `ACCOUNT_REQUIRED` | — | no | The hosted MCP caller authenticated with a browser token, which may not reach the metered tools (MCP surfaces). |
+| `PROJECT_OPEN_FAILED` / `PASS_FAILED` / `BUDGET_FAILED` / `DELIVERY_FAILED` / `ABANDON_FAILED` | mirrors billing | mirrors billing | MCP wrapper codes: the status and retryability are those of the underlying billing response, whose code is preserved in the structured error when present. |
+
+Codes that used to appear here but are **not emitted** by any surface today (`TOO_MANY_PAGES`, `RATE_LIMITED`, `UNSUPPORTED_ENGINE`, `INVALID_MARKDOWN`, `GLYPH_UNSUPPORTED`) have been removed; see §9 for the caps that do not exist yet. Glyph problems surface as lint findings (`GLYPH_UNCOVERED`), not error codes.
 
 ---
 
@@ -293,7 +316,7 @@ The existing envelope is preserved: `{ ok: false, error: { code, message, retrya
 
 | Surface | `render_pdf` | `check_pdf_layout` | `open_project` |
 |---|---|---|---|
-| Account API key (bound to a Metronome customer) | allowed | allowed | allowed |
+| Account API key (wallet account) | allowed | allowed | allowed |
 | x402 payment authorisation | allowed on the delivery call | allowed | allowed |
 | `X-Mcp-Token` (60-second, origin-minted) | **not allowed** | not allowed | not allowed |
 | Browser session via WebMCP | not allowed | not allowed | not allowed |
@@ -302,18 +325,19 @@ The browser tier stays free, and the free HTML render stays free. The paid produ
 
 ---
 
-## 9. Caps
+## 9. Caps — what is actually enforced
 
-| Limit | Account | Anonymous |
-|---|---:|---:|
-| Default budget per project (minor units) | 500 | 500 |
-| Budget overridable per project | yes | yes |
-| Layout checks per minute | 30 | 6 |
-| Open projects per caller | 5 | 2 |
-| Project TTL | 24 h | 24 h |
-| Pages per document | 200 | 200 |
+| Limit | Value | Enforced |
+|---|---:|---|
+| Default budget per project (minor units) | 200 | yes — below the smallest $5 pack, so funded accounts can always open again |
+| Budget overridable per project | yes | yes — caller-set, MCP-clamped to the available balance when unset |
+| Project TTL | 24 h | yes — alarm-driven expiry (deferred only while an x402 payment is pinned) |
+| Delivered-PDF retention | 24 h (configurable) | yes — alarm purge of bytes and markdown; the billing record remains |
+| Download-token TTL | 15 min | yes |
+| Outbox retries per entry | 12 attempts, backoff ≤ 15 min | yes — then dead-lettered (`failed`), permanent config errors immediately |
+| Wallet admission | verified balance ≥ reservation | yes — 402 shortfall / 503 unverifiable |
 
-These are the only protection between the service and an agent looping previews forever. The exposure is concurrency, not browser hours: browsers cost $2 each per month after the ten included, and a session held by a looping agent is a session not serving a paying one.
+**Not implemented (do not rely on these).** There is currently **no** per-caller rate limiting (no checks-per-minute cap, no open-projects-per-caller cap, no global concurrency ceiling) and **no** page-count cap. They are planned — the exposure is an agent looping previews or opening projects without bound — but until they exist, the only protections between the service and that behaviour are the budget, the TTL, the reservation gate, and per-project serialized mutations above. Callers must self-limit; operators must watch concurrency by hand.
 
 ---
 
@@ -321,7 +345,7 @@ These are the only protection between the service and an agent looping previews 
 
 - The renderer version string is part of `eventId` and part of every report. Changing the renderer changes the version, which changes the identity of a delivery.
 - Identical input, style and renderer version must produce identical PDF bytes. This is what makes the idempotency guarantee real, and it is why the engines are version-pinned.
-- Delivered bytes are held in object storage with a short TTL and served from a signed URL. The PDF is never returned inline in a tool result.
+- Delivered bytes are held in object storage with a short TTL and served from a signed download-token URL (§5). The PDF is never returned inline in a tool result.
 
 ---
 
