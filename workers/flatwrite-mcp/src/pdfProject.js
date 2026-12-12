@@ -176,7 +176,7 @@ export function registerPdfProjectTools(server, env) {
   async function lookupProject(cfg, projectId) {
     const res = await callService(
       cfg.billingUrl,
-      `/projects/${encodeURIComponent(projectId)}?include=markdown`,
+      `/projects/${encodeURIComponent(projectId)}?include=markdown${cfg.customerId ? `&customerId=${encodeURIComponent(cfg.customerId)}` : ''}`,
       undefined,
       { "X-Api-Key": cfg.apiKey },
       "GET",
@@ -237,7 +237,7 @@ export function registerPdfProjectTools(server, env) {
       );
     }
 
-    const projectId = `p_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+    const projectId = `p_${crypto.randomUUID()}`;
     // Budget clamp (mirrors the stdio surface): no caller budget →
     // clamp the server default (200) down to the available balance.
     let openBudget = args.budget;

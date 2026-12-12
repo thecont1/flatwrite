@@ -255,6 +255,34 @@ function pinEngineScript(head, engine) {
   return replaced;
 }
 
+/**
+ * The renderer fetches resources the markdown references. That is a
+ * deliberate product behaviour for http(s) (a document may embed a
+ * remote image), but local-file access is not: `file:` URLs would
+ * read host files into the delivered PDF. Block everything except
+ * http/https and the inert schemes a rendered page legitimately
+ * uses (data:, blob:, about:).
+ */
+export function isBlockedRenderUrl(url) {
+  try {
+    const protocol = new URL(String(url)).protocol;
+    return !(protocol === 'http:' || protocol === 'https:' || protocol === 'data:'
+      || protocol === 'blob:' || protocol === 'about:');
+  } catch {
+    return true;
+  }
+}
+
+/** Abort blocked-scheme subresource loads on a page about to render. */
+async function guardRenderPage(page) {
+  await page.route('**/*', (route) => {
+    if (isBlockedRenderUrl(route.request().url())) {
+      return route.abort();
+    }
+    return route.continue();
+  });
+}
+
 function buildDocumentHtml(head, body) {
   return '<!DOCTYPE html>\n<html lang="en">\n' + head + '\n' + body + '\n</html>';
 }
@@ -282,7 +310,7 @@ function buildVivliostyleShell(innerHtml, engine, fontFaceCss, documentCss) {
     + '<script type="module">\n'
     + 'import Vivliostyle from ' + JSON.stringify(moduleUrl) + ';\n'
     + 'const CoreViewer = Vivliostyle.CoreViewer;\n'
-    + 'const docHTML = ' + JSON.stringify(innerHtml) + ';\n'
+    + 'const docHTML = ' + JSON.stringify(innerHtml).replaceAll('</script', '<\\/script') + ';\n'
     + 'const blob = new Blob([docHTML], { type: "text/html" });\n'
     + 'const docURL = URL.createObjectURL(blob);\n'
     + 'const viewer = new CoreViewer({\n'
@@ -385,6 +413,7 @@ export async function renderPdf(options) {
   try {
     context = await browser.newContext();
     page = await context.newPage();
+    await guardRenderPage(page);
     await page.setContent(documentHtml, { waitUntil: 'load' });
 
     if (engineKey === 'vivliostyle') {
@@ -443,6 +472,7 @@ export async function renderPdf(options) {
      * half of every pass. */
     if (!options.layoutOnly) {
       printPage = await context.newPage();
+      await guardRenderPage(printPage);
       await printPage.setContent(snapshot.html, { waitUntil: 'load' });
       await printPage.evaluate(() => (document.fonts && document.fonts.ready) || Promise.resolve());
       await printPage.emulateMedia({ media: 'print' });

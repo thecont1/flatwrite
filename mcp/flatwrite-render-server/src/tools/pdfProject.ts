@@ -237,7 +237,7 @@ export function registerPdfProjectTools(server: McpServer, config: ServiceConfig
   async function lookupProject(projectId: string): Promise<any> {
     const res = await callService(
       config.billingUrl,
-      `/projects/${encodeURIComponent(projectId)}?include=markdown`,
+      `/projects/${encodeURIComponent(projectId)}?include=markdown${config.customerId ? `&customerId=${encodeURIComponent(config.customerId)}` : ''}`,
       undefined,
       { 'X-Api-Key': config.apiKey || '' },
       'GET',
@@ -282,7 +282,7 @@ export function registerPdfProjectTools(server: McpServer, config: ServiceConfig
       );
     }
 
-    const projectId = `p_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+    const projectId = `p_${crypto.randomUUID()}`;
     // Budget clamp: with no caller budget, clamp the server default
     // (200 minor units) down to this account's available balance, so
     // a funded account can always open its next project (the whole
