@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    name: Unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+      - name: Install Chromium for Playwright
+        run: bunx playwright install --with-deps chromium
+      - name: Run unit suite
+        run: bun test ./test/*.test.js
+
+  e2e:
+    name: PDF pipeline e2e (font gate + lint CLI)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+      - name: Install poppler (pdfinfo/pdffonts for the embedded-font gate)
+        run: sudo apt-get update && sudo apt-get install -y poppler-utils
+      - name: Install Chromium for Playwright
+        run: bunx playwright install --with-deps chromium
+      - name: Run e2e pipeline spec
+        run: bunx playwright test test/e2e/pdf-pipeline.spec.js
