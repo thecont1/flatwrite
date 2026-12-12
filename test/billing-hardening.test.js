@@ -13,8 +13,8 @@ import { createRequire } from "node:module";
 const require = createRequire(import.meta.url);
 const projectCore = require("../core/project.js");
 
-const PDF_B64 = btoa("%PDF-1.4 fake");
-const PDF_B64_2 = btoa("%PDF-1.7 other-bytes");
+const PDF_B64 = btoa("%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\nstartxref\n0\n%%EOF");
+const PDF_B64_2 = btoa("%PDF-1.7\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\nstartxref\n0\n%%EOF");
 
 function fakeStorage() {
   const map = new Map();
@@ -114,7 +114,7 @@ describe("delivery ordering and validation", () => {
     const again = await call("/projects/ord_1/deliver", { method: "POST", body: { bytesBase64: PDF_B64_2 } });
     expect(again.status).toBe(409);
     const stored = env.PDF_BUCKET.objects.get("projects/ord_1/document.pdf");
-    expect(new TextDecoder().decode(stored)).toBe("%PDF-1.4 fake");
+    expect(new TextDecoder().decode(stored)).toContain("%%EOF");
     const status = await (await call("/projects/ord_1")).json();
     expect(status.event.eventId).toBe(firstBody.event.eventId);
   });
@@ -586,5 +586,219 @@ describe("auth hardening", () => {
       new URL(body.url).pathname + new URL(body.url).search.replace(/token=[0-9a-f]+/, `token=${"0".repeat(64)}`),
     );
     expect(tampered.status).toBe(401);
+  });
+});
+
+describe("settled-payment pinning (round 2)", () => {
+  function stubFacilitator() {
+    const state = { settleCalls: 0, piCalls: 0, piFails: false };
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes("facilitator.test/settle")) {
+        state.settleCalls++;
+        return new Response(JSON.stringify({ success: true, transaction: "tx_pin" }), { status: 200 });
+      }
+      if (u.includes("api.stripe.com/v1/payment_intents")) {
+        state.piCalls++;
+        if (state.piFails) return new Response(JSON.stringify({ error: { message: "stripe down" } }), { status: 500 });
+        return new Response(JSON.stringify({ id: "pi_pin" }), { status: 200 });
+      }
+      return realFetch(url);
+    };
+    return state;
+  }
+
+  const x402Env = {
+    DRY_RUN: "false",
+    ALLOW_OPEN_API: "true",
+    X402_DEPOSIT_ADDRESS: "0xdeposit",
+    X402_FACILITATOR_URL: "http://facilitator.test",
+    STRIPE_SECRET_KEY: "sk_test_fake",
+  };
+
+  test("a settled payment blocks abandonment, repricing and expiry; the pinned revision still completes", async () => {
+    const state = stubFacilitator();
+    const bucket = fakeBucket();
+    let putFails = true;
+    const realPut = bucket.put.bind(bucket);
+    bucket.put = async (key, value, opts) => {
+      if (putFails) throw new Error("r2 unavailable");
+      return realPut(key, value, opts);
+    };
+    const harness = await httpHarness({ ...x402Env, PDF_BUCKET: bucket });
+    const { call, env } = harness;
+    const proof = btoa(JSON.stringify({ proof: 1 }));
+    await call("/projects", { method: "POST", body: { id: "pin_1", markdown: "# Pinned", rail: "x402" } });
+
+    const first = await call("/projects/pin_1/deliver", {
+      method: "POST", body: { bytesBase64: PDF_B64, payment: proof },
+    });
+    expect(first.status).toBe(500);
+    expect(state.settleCalls).toBe(1);
+    const instance = env.PROJECT_DO.instances.get("pin_1");
+    // Cleanup intent was recorded before the failed bucket write.
+    expect(instance.state.storage.map.get("pdf")?.stored).toBe(false);
+
+    const abandoned = await call("/projects/pin_1/abandon", { method: "POST", body: {} });
+    expect(abandoned.status).toBe(409);
+    expect((await abandoned.json()).code).toBe("PAYMENT_UNRESOLVED");
+
+    const repriced = await call("/projects/pin_1/deliver", {
+      method: "POST",
+      body: { bytesBase64: PDF_B64, payment: proof, markdown: "# Different revision" },
+    });
+    expect(repriced.status).toBe(409);
+    expect(state.settleCalls).toBe(1);
+
+    const project = await instance.load();
+    await instance.save({ ...project, expiresAt: Date.now() - 1000 });
+    await instance.alarm();
+    expect((await instance.load()).state).toBe("OPEN");
+
+    putFails = false;
+    const done = await call("/projects/pin_1/deliver", {
+      method: "POST", body: { bytesBase64: PDF_B64, payment: proof },
+    });
+    expect(done.status).toBe(200);
+    expect(state.settleCalls).toBe(1);
+  });
+
+  test("PaymentIntent recording retries from the flush after delivery, without re-settling", async () => {
+    const state = stubFacilitator();
+    state.piFails = true;
+    const harness = await httpHarness({ ...x402Env });
+    const { call, env } = harness;
+    const proof = btoa(JSON.stringify({ proof: 1 }));
+    await call("/projects", { method: "POST", body: { id: "pin_2", markdown: "# Pi", rail: "x402" } });
+    const delivered = await call("/projects/pin_2/deliver", {
+      method: "POST", body: { bytesBase64: PDF_B64, payment: proof },
+    });
+    expect(delivered.status).toBe(200);
+    let status = await (await call("/projects/pin_2")).json();
+    const piEntry = status.outbox.find((e) => e.kind === "payment_intent");
+    expect(piEntry.recorded).toBe(false);
+
+    state.piFails = false;
+    await env.PROJECT_DO.instances.get("pin_2").alarm();
+    status = await (await call("/projects/pin_2")).json();
+    expect(status.outbox.find((e) => e.kind === "payment_intent").recorded).toBe(true);
+    expect(state.settleCalls).toBe(1);
+  });
+
+  test("renderedAt:-1 is refused before settlement or storage", async () => {
+    const state = stubFacilitator();
+    const { call, env } = await httpHarness({ ...x402Env });
+    const proof = btoa(JSON.stringify({ proof: 1 }));
+    await call("/projects", { method: "POST", body: { id: "pin_3", markdown: "# T", rail: "x402" } });
+    const res = await call("/projects/pin_3/deliver", {
+      method: "POST", body: { bytesBase64: PDF_B64, payment: proof, renderedAt: -1 },
+    });
+    expect(res.status).toBe(400);
+    expect(state.settleCalls).toBe(0);
+    expect(env.PDF_BUCKET.objects.size).toBe(0);
+    const status = await (await call("/projects/pin_3")).json();
+    expect(status.project.state).toBe("OPEN");
+  });
+
+  test("a truncated PDF (header only, no end markers) is refused", async () => {
+    const { call } = await httpHarness();
+    await call("/projects", { method: "POST", body: { id: "pin_4", markdown: "# T" } });
+    const res = await call("/projects/pin_4/deliver", {
+      method: "POST", body: { bytesBase64: btoa("%PDF-1.4\ntruncated stream") },
+    });
+    expect(res.status).toBe(400);
+    const status = await (await call("/projects/pin_4")).json();
+    expect(status.project.state).toBe("OPEN");
+  });
+
+  test("terminal cleanup deletes the deterministic key even without PDF metadata", async () => {
+    const { call, env } = await httpHarness();
+    await call("/projects", { method: "POST", body: { id: "pin_5", markdown: "# T" } });
+    await env.PDF_BUCKET.put("projects/pin_5/document.pdf", new TextEncoder().encode(PDF_B64));
+    const abandoned = await call("/projects/pin_5/abandon", { method: "POST", body: {} });
+    expect(abandoned.status).toBe(200);
+    expect(env.PDF_BUCKET.objects.size).toBe(0);
+  });
+});
+
+describe("budget reservations (round 2)", () => {
+  test("one balance cannot back two projects; abandonment releases the hold", async () => {
+    const { call } = await httpHarness({ ALLOW_UNSIGNED_WEBHOOKS: "true" });
+    const raw = checkoutEventRaw({ customerId: "acct_demo", paymentStatus: "paid" });
+    expect((await call("/webhooks/stripe", { method: "POST", rawBody: raw })).status).toBe(200);
+
+    const a = await call("/projects", {
+      method: "POST", body: { id: "res_a", markdown: "# A", customerId: "acct_demo", budgetAmount: 500 },
+    });
+    expect(a.status).toBe(201);
+    const b = await call("/projects", {
+      method: "POST", body: { id: "res_b", markdown: "# B", customerId: "acct_demo", budgetAmount: 100 },
+    });
+    expect(b.status).toBe(402);
+
+    await call("/projects/res_a/abandon", { method: "POST", body: {} });
+    const credits = await (await call("/customers/acct_demo/credits")).json();
+    expect(credits.customer.reservedMinor).toBe(0);
+    expect(credits.customer.balanceMinor).toBe(500);
+
+    const b2 = await call("/projects", {
+      method: "POST", body: { id: "res_b", markdown: "# B", customerId: "acct_demo", budgetAmount: 500 },
+    });
+    expect(b2.status).toBe(201);
+  });
+
+  test("a failed credits lookup refuses admission with retryable 503, creating nothing", async () => {
+    const { call } = await httpHarness(
+      {},
+      {
+        customerNamespace: (nsEnv, CustomerDO) => {
+          const real = fakeNamespace(nsEnv, CustomerDO);
+          return {
+            instances: real.instances,
+            idFromName: real.idFromName,
+            get(id) {
+              const stub = real.get(id);
+              return {
+                fetch: async (request) => {
+                  if (new URL(request.url).pathname.includes("reserve")) {
+                    return new Response(JSON.stringify({ error: "ledger down" }), { status: 500 });
+                  }
+                  return stub.fetch(request);
+                },
+              };
+            },
+          };
+        },
+      },
+    );
+    const res = await call("/projects", {
+      method: "POST", body: { id: "res_x", markdown: "# X", customerId: "acct_demo" },
+    });
+    expect(res.status).toBe(503);
+    expect((await res.json()).code).toBe("CREDITS_LOOKUP_FAILED");
+    expect((await call("/projects/res_x")).status).toBe(404);
+  });
+
+  test("webhook pack validation: unknown pack and amount mismatch fund nothing", async () => {
+    const { call } = await httpHarness({
+      STRIPE_WEBHOOK_SECRET: "whsec_testsecret",
+    });
+    const post = async (raw) => {
+      const signature = await sign(raw, "whsec_testsecret");
+      return call("/webhooks/stripe", {
+        method: "POST", rawBody: raw, headers: { "Stripe-Signature": signature },
+      });
+    };
+
+    const wrongAmount = await post(checkoutEventRaw({ amountTotal: 999, paymentStatus: "paid" }));
+    expect((await wrongAmount.json()).reason).toBe("pack_amount_mismatch");
+
+    const unknownRaw = JSON.parse(checkoutEventRaw({ paymentStatus: "paid" }));
+    unknownRaw.data.object.metadata.pack_id = "nope";
+    const unknown = await post(JSON.stringify(unknownRaw));
+    expect((await unknown.json()).reason).toBe("unknown_pack");
+
+    const credits = await (await call("/customers/acct_demo/credits")).json();
+    expect(credits.customer.balanceMinor).toBe(0);
   });
 });

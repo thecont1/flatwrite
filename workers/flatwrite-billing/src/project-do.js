@@ -840,7 +840,10 @@ export class ProjectDO {
     let earliest = null;
     for (const entry of outbox || []) {
       if (entry.recorded) continue;
-      if (entry.rail !== 'metronome' && entry.rail !== 'credits') continue;
+      const retryable = entry.rail === 'metronome'
+        || entry.rail === 'credits'
+        || (entry.rail === 'x402' && entry.kind === 'payment_intent' && entry.transactionHash);
+      if (!retryable) continue;
       const at = Date.now() + this.retryDelayMs(entry);
       earliest = earliest === null ? at : Math.min(earliest, at);
     }
@@ -880,38 +883,105 @@ export class ProjectDO {
   }
 
   /**
-   * The prepaid balance of a customer, or null when no gate applies
-   * (no ledger configured, or an anonymous project). The gate in
-   * handleOpen/handleBudget compares this against the budget: an
-   * identified account may only consume work it has funded.
+   * Reserve a project's budget against the customer's prepaid balance
+   * in CustomerDO. Admission is verified-only: a failed or unparseable
+   * lookup is a distinct retryable 503 (`CREDITS_LOOKUP_FAILED`),
+   * never a silent pass; a verified shortfall is the contract's 402
+   * `INSUFFICIENT_CREDITS`. Anonymous and x402 projects are skipped
+   * (no local balance to reserve against). Reservations are settled
+   * by the delivery spend and released on abandonment/expiry, so the
+   * same funds cannot be promised to two projects at once.
    */
-  async creditBalanceMinor(customerId) {
-    if (!customerId || customerId === 'anonymous' || !this.env.CUSTOMER_DO) return null;
+  async reserveCredits(target) {
+    const customerId = target && target.customerId;
+    if (
+      !customerId || customerId === 'anonymous' || target.rail === 'x402'
+      || !this.env.CUSTOMER_DO || !target.id
+    ) {
+      return { skipped: true };
+    }
     try {
       const stub = this.env.CUSTOMER_DO.get(
         this.env.CUSTOMER_DO.idFromName(String(customerId)),
       );
-      const response = await stub.fetch(
-        new Request(`https://do.internal/status?customerId=${encodeURIComponent(customerId)}`),
-      );
-      if (!response.ok) return null;
-      const payload = await response.json().catch(() => ({}));
-      const balance = payload && payload.customer && payload.customer.balanceMinor;
-      return Number.isFinite(Number(balance)) ? Number(balance) : null;
+      const response = await stub.fetch(new Request('https://do.internal/reserve', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          customerId,
+          projectId: target.id,
+          amountMinor: target.budget.amount,
+          currency: target.budget.currency,
+        }),
+      }));
+      const payload = await response.json().catch(() => null);
+      if (response.ok && payload && payload.ok === true) return { ok: true };
+      if (response.status === 402) {
+        return {
+          ok: false,
+          status: 402,
+          code: 'INSUFFICIENT_CREDITS',
+          error: (payload && payload.error) || 'insufficient credits',
+        };
+      }
+      return {
+        ok: false,
+        status: 503,
+        code: 'CREDITS_LOOKUP_FAILED',
+        error: 'credit reservation lookup failed',
+      };
     } catch {
-      return null;
+      return {
+        ok: false,
+        status: 503,
+        code: 'CREDITS_LOOKUP_FAILED',
+        error: 'credit reservation lookup failed',
+      };
     }
   }
 
-  /**
-   * Resolve the budget a gate check should compare against. Invalid
-   * amounts return null and let the core validator produce the typed
-   * INVALID_INPUT error where it belongs.
-   */
-  gateBudgetAmount(body) {
-    if (!body || body.budgetAmount == null) return DEFAULT_BUDGET_MINOR_UNITS;
-    const amount = Math.floor(Number(body.budgetAmount));
-    return Number.isFinite(amount) && amount >= 0 ? amount : null;
+  /** Release a project's reservation. Best-effort; returns success. */
+  async releaseCredits(project) {
+    const customerId = project && project.customerId;
+    if (
+      !customerId || customerId === 'anonymous' || project.rail === 'x402'
+      || !this.env.CUSTOMER_DO || !project.id
+    ) {
+      return true;
+    }
+    try {
+      const stub = this.env.CUSTOMER_DO.get(
+        this.env.CUSTOMER_DO.idFromName(String(customerId)),
+      );
+      const response = await stub.fetch(new Request('https://do.internal/release', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ customerId, projectId: project.id }),
+      }));
+      return response.ok;
+    } catch {
+      return false;
+    }
+  }
+
+  /** The settled-but-undelivered x402 payment pinning this project, if any. */
+  settledPayment(outbox) {
+    return (outbox || []).find((e) => (
+      e.rail === 'x402' && e.kind === 'payment_intent' && e.transactionHash
+    )) || null;
+  }
+
+  /** Would this delivery re-price the project (new markdown or changed style)? */
+  deliveryRepricing(project, body) {
+    if (typeof (body && body.markdown) === 'string' && body.markdown !== project.markdown) {
+      return true;
+    }
+    if (body && body.style && typeof body.style === 'object' && !Array.isArray(body.style)) {
+      return Object.entries(body.style).some(
+        ([key, value]) => value !== undefined && (!project.style || project.style[key] !== value),
+      );
+    }
+    return false;
   }
 
   /**
@@ -942,13 +1012,23 @@ export class ProjectDO {
         code: 'INVALID_INPUT',
       });
     }
-    if (
-      !bytes
-      || bytes.byteLength < 4
-      || String.fromCharCode(bytes[0], bytes[1], bytes[2], bytes[3]) !== '%PDF'
-    ) {
+    // Structure, not just magic: a versioned header plus the end
+    // markers in the tail. A truncated stream that merely begins
+    // with %PDF must not settle payment or be stored as the artifact.
+    const head = bytes && bytes.byteLength >= 8
+      ? String.fromCharCode(...bytes.slice(0, 8))
+      : '';
+    if (!bytes || !/^%PDF-\d\.\d/.test(head)) {
       return jsonResponse(400, {
-        error: 'deliver requires a nonempty PDF (%PDF header)',
+        error: 'deliver requires a nonempty PDF (%PDF-x.y header)',
+        code: 'INVALID_INPUT',
+      });
+    }
+    const tailStart = Math.max(0, bytes.byteLength - 2048);
+    const tail = new TextDecoder().decode(bytes.subarray(tailStart));
+    if (!tail.includes('%%EOF') || !tail.includes('startxref')) {
+      return jsonResponse(400, {
+        error: 'deliver requires a complete PDF (missing %%EOF/startxref end marker)',
         code: 'INVALID_INPUT',
       });
     }
@@ -1061,22 +1141,12 @@ export class ProjectDO {
     const { counts, complexity, pageCountSource } = documentComplexityFor(markdown, body.pages);
     const priced = priceQuote(complexity.units, ratePerUnit, { currency });
 
-    // The funding gate (contract §2): an identified account must cover
-    // the budget with its prepaid balance before work starts. Anonymous
-    // and x402 projects are admitted without a local balance — x402
-    // settles at delivery, anonymous callers are rate-capped upstream.
-    const gateBudget = this.gateBudgetAmount(body);
-    if (body.rail !== 'x402' && gateBudget !== null) {
-      const balance = await this.creditBalanceMinor(body.customerId);
-      if (balance !== null && balance < gateBudget) {
-        return jsonResponse(402, {
-          error: `insufficient credits: balance ${balance} minor units does not cover the ${gateBudget} budget`,
-          code: 'INSUFFICIENT_CREDITS',
-          balanceMinor: balance,
-          budgetAmount: gateBudget,
-        });
-      }
-    }
+    // One canonical customer id, trimmed once, used for the ledger
+    // lookup, the stored project, and every later spend — a raw
+    // " acct_x " must not gate against one ledger and spend from another.
+    const customerId = typeof body.customerId === 'string' && body.customerId.trim()
+      ? body.customerId.trim()
+      : undefined;
 
     const now = Number.isFinite(Number(body.now)) ? Number(body.now) : Date.now();
     const ttlMs = Number.isFinite(Number(body.ttlMs)) ? Number(body.ttlMs) : undefined;
@@ -1088,7 +1158,7 @@ export class ProjectDO {
         quote: priced,
         now,
         ttlMs,
-        customerId: body.customerId,
+        customerId,
         rail: body.rail,
         rendererVersion: body.rendererVersion,
         budgetAmount: body.budgetAmount,
@@ -1097,11 +1167,29 @@ export class ProjectDO {
       pageCountSource,
     };
 
+    // The funding gate (contract §2), enforced as a reservation: the
+    // budget is held against the prepaid balance before work starts,
+    // so the same funds cannot be promised to a second project.
+    // A verified shortfall is 402; a failed lookup is a distinct
+    // retryable 503. Anonymous and x402 projects skip the reserve.
+    const reservation = await this.reserveCredits(project);
+    if (reservation.ok === false) {
+      return jsonResponse(reservation.status, {
+        error: reservation.error,
+        code: reservation.code,
+      });
+    }
+
     // Arm the TTL before saving: the alarm IS the TTL, and an alarm
     // for a project that failed to save is a harmless no-op on load,
     // while a saved OPEN project with no alarm never expires.
-    await this.state.storage.setAlarm(project.expiresAt);
-    await this.save(project);
+    try {
+      await this.state.storage.setAlarm(project.expiresAt);
+      await this.save(project);
+    } catch (err) {
+      if (reservation.ok) await this.releaseCredits(project);
+      throw err;
+    }
 
     return jsonResponse(201, {
       project: summarise(project),
@@ -1158,25 +1246,42 @@ export class ProjectDO {
     if (!project) {
       return jsonResponse(404, { error: 'no such project', code: 'NOT_FOUND' });
     }
-    // Server clock fallback, as the pass and delivery routes do: a
-    // budget request that omits `now` must still not revive an
-    // overdue-but-unswept project.
-    const now = Number.isFinite(Number(body.now)) ? Number(body.now) : Date.now();
-    // Raising the budget is opening more work: the same funding gate
-    // as open applies to the new limit.
-    const gateBudget = body.budgetAmount == null ? null : this.gateBudgetAmount(body);
-    if (project.rail !== 'x402' && gateBudget !== null) {
-      const balance = await this.creditBalanceMinor(project.customerId);
-      if (balance !== null && balance < gateBudget) {
-        return jsonResponse(402, {
-          error: `insufficient credits: balance ${balance} minor units does not cover the ${gateBudget} budget`,
-          code: 'INSUFFICIENT_CREDITS',
-          balanceMinor: balance,
-          budgetAmount: gateBudget,
+    // Raising the budget is opening more work: reserve the increase
+    // against the verified balance first. The server clock is sampled
+    // AFTER that lookup, immediately before raiseBudget, so the
+    // expiry guard judges the moment the change is saved (an explicit
+    // body.now is still honoured as supplied).
+    const resolvedAmount = body.budgetAmount == null
+      ? null
+      : Math.floor(Number(body.budgetAmount));
+    let reserved = false;
+    if (
+      project.rail !== 'x402'
+      && Number.isFinite(resolvedAmount)
+      && resolvedAmount >= project.budget.amount
+    ) {
+      const reservation = await this.reserveCredits({
+        ...project,
+        budget: { ...project.budget, amount: resolvedAmount },
+      });
+      if (reservation.ok === false) {
+        return jsonResponse(reservation.status, {
+          error: reservation.error,
+          code: reservation.code,
         });
       }
+      reserved = reservation.ok === true;
     }
-    const next = raiseBudget(project, { budgetAmount: body.budgetAmount, now });
+    const now = Number.isFinite(Number(body.now)) ? Number(body.now) : Date.now();
+    let next;
+    try {
+      next = raiseBudget(project, { budgetAmount: body.budgetAmount, now });
+    } catch (err) {
+      // The raise was refused (expiry, not a raise, invalid amount):
+      // restore the previous reservation hold before propagating.
+      if (reserved) await this.reserveCredits(project);
+      throw err;
+    }
     await this.save(next);
     return jsonResponse(200, { project: summarise(next), budget: next.budget });
   }
@@ -1202,8 +1307,35 @@ export class ProjectDO {
       });
     }
 
+    // A settled x402 payment pins this project to the revision it paid
+    // for. While that checkpoint is unresolved, the delivery may only
+    // complete THAT revision: repricing (replacement markdown or a
+    // changed style) is refused, and the pinned revision may still
+    // deliver after the TTL would otherwise have expired it — expiry
+    // and abandonment must not strand a settled payment undelivered.
+    const outbox = await this.loadOutbox();
+    const pinned = this.settledPayment(outbox);
+    if (pinned && this.deliveryRepricing(project, body)) {
+      return jsonResponse(409, {
+        error: 'a settled x402 payment is pinned to the earlier revision; deliver that revision instead of repricing',
+        code: 'PAYMENT_UNRESOLVED',
+      });
+    }
+    // Validate the transition inputs BEFORE any metering, settlement
+    // or storage: deliverProject would reject renderedAt=-1, but only
+    // after money moved. Same for the budget invariant below.
+    if (
+      body.renderedAt != null
+      && (!Number.isFinite(Number(body.renderedAt)) || Number(body.renderedAt) < 0)
+    ) {
+      return jsonResponse(400, {
+        error: 'renderedAt must be a non-negative epoch millisecond number',
+        code: 'INVALID_INPUT',
+      });
+    }
+
     const now = Number.isFinite(Number(body.now)) ? Number(body.now) : Date.now();
-    if (isExpired(project, now)) {
+    if (isExpired(project, now) && !pinned) {
       return jsonResponse(410, { error: 'project has expired', code: 'PROJECT_EXPIRED' });
     }
 
@@ -1268,9 +1400,20 @@ export class ProjectDO {
     const priced = priceQuote(project.units, project.rate.perUnit, {
       currency: project.rate.currency,
     });
+    if (priced.amount > project.budget.amount) {
+      return jsonResponse(402, {
+        error: 'the metered total exceeds the budget',
+        code: 'BUDGET_EXCEEDED',
+      });
+    }
+    if (pinned && pinned.amount !== priced.amount) {
+      return jsonResponse(409, {
+        error: 'the project was repriced after settlement; the settled payment is pinned to the earlier amount',
+        code: 'PAYMENT_UNRESOLVED',
+      });
+    }
 
     // ── the x402 rail: payment first, bytes second ───────────────────
-    const outbox = await this.loadOutbox();
     let validatedBytes = null;
     if (project.rail === 'x402') {
       // x402 settles in USDC at a 1:1 cent mapping. Labelling a EUR
@@ -1388,6 +1531,17 @@ export class ProjectDO {
     }
     const key = this.r2Key(project.id);
     const bytes = validatedBytes;
+    const pdfMeta = {
+      key,
+      stored: false,
+      size: bytes.byteLength,
+      sha256: body.sha256 || null,
+      pageCount: Number.isFinite(Number(body.pageCount)) ? Number(body.pageCount) : null,
+    };
+    // Cleanup intent BEFORE the bucket write: if this isolate dies
+    // between the two writes, the deterministic key is already
+    // recorded, so terminal cleanup can always find the object.
+    await this.state.storage.put(KEY_PDF, pdfMeta);
     await this.env.PDF_BUCKET.put(key, bytes, {
       httpMetadata: { contentType: 'application/pdf' },
       customMetadata: {
@@ -1396,68 +1550,99 @@ export class ProjectDO {
         units: String(project.units),
       },
     });
-    const pdfMeta = {
-      key,
-      stored: true,
-      size: bytes.byteLength,
-      sha256: body.sha256 || null,
-      pageCount: Number.isFinite(Number(body.pageCount)) ? Number(body.pageCount) : null,
-    };
+    pdfMeta.stored = true;
     await this.state.storage.put(KEY_PDF, pdfMeta);
 
     // ── the billable event ───────────────────────────────────────────
+    // The transition is computed (pure) but NOT yet persisted. First
+    // the usage/spend INTENTS are made durable with their full
+    // original inputs, then the DELIVERED project is saved, then the
+    // intents are processed. A crash anywhere after the commit leaves
+    // durable intents the alarm can finish; a crash before it leaves
+    // intents for a still-OPEN project, which the flush deliberately
+    // skips (nothing was delivered, nothing is billed) and a retry
+    // reuses instead of duplicating — the event id is deterministic.
     const result = deliverProject(project, {
-      now,
+      // A pinned revision was metered and paid before expiry; its
+      // billable event belongs to the settlement instant, and the
+      // core expiry guard must not strand that payment at commit.
+      now: pinned
+        ? Math.min(now, Number(pinned.at) || now, Number(project.expiresAt) - 1)
+        : now,
       renderedAt: Number.isFinite(Number(body.renderedAt)) ? Number(body.renderedAt) : undefined,
     });
+
+    const metronome = createMetronomeAdapter(this.env);
+    let metronomeEntry = null;
+    let creditsEntry = null;
+    if (project.rail !== 'x402') {
+      metronomeEntry = outbox.find(
+        (e) => e.rail === 'metronome' && e.eventId === result.event.eventId,
+      ) || null;
+      if (!metronomeEntry) {
+        metronomeEntry = {
+          rail: 'metronome',
+          kind: 'usage_event',
+          eventId: result.event.eventId,
+          customerId: result.event.customerId,
+          projectId: result.event.projectId,
+          amount: result.event.amount,
+          units: result.event.units,
+          currency: project.rate.currency,
+          rendererVersion: project.rendererVersion,
+          recorded: false,
+          detail: 'pending',
+          request: null,
+          at: result.event.occurredAt,
+          attempts: 0,
+        };
+        outbox.push(metronomeEntry);
+      }
+      // The local credits mirror intent. A Checkout webhook funds the
+      // balance (reserved against this project's budget at open); this
+      // delivery spends from it, idempotently on the event id.
+      if (project.customerId && project.customerId !== 'anonymous' && this.env.CUSTOMER_DO) {
+        creditsEntry = outbox.find(
+          (e) => e.rail === 'credits' && e.eventId === result.event.eventId,
+        ) || null;
+        if (!creditsEntry) {
+          creditsEntry = {
+            rail: 'credits',
+            kind: 'spend',
+            eventId: result.event.eventId,
+            customerId: project.customerId,
+            projectId: project.id,
+            amount: result.event.amount,
+            currency: project.rate.currency,
+            recorded: false,
+            detail: 'pending',
+            at: result.event.occurredAt,
+            attempts: 0,
+          };
+          outbox.push(creditsEntry);
+        }
+      }
+    }
+    await this.saveOutbox(outbox);
     await this.save(result.project);
 
     // One usage event per delivered project. The pending ledger here is
     // the source of truth — Metronome is told once, at delivery.
-    //
-    // The outbox entry is persisted with recorded:false BEFORE the
-    // ingest call. If this isolate dies mid-call, the retry has the
-    // full original event to replay; it no longer depends on the
-    // delivery request surviving. Same eventId on every attempt, so
-    // Metronome ingest stays idempotent.
-    const metronome = createMetronomeAdapter(this.env);
-    if (project.rail !== 'x402') {
-      const entry = {
-        rail: 'metronome',
-        kind: 'usage_event',
-        eventId: result.event.eventId,
-        customerId: result.event.customerId,
-        projectId: result.event.projectId,
-        amount: result.event.amount,
-        units: result.event.units,
-        currency: project.rate.currency,
-        rendererVersion: project.rendererVersion,
-        recorded: false,
-        detail: 'pending',
-        request: null,
-        at: now,
-        attempts: 0,
-      };
-      outbox.push(entry);
-      await this.saveOutbox(outbox);
-
+    if (metronomeEntry) {
       const ingest = await metronome.ingestUsageEvent(result.event, {
         currency: project.rate.currency,
         rendererVersion: project.rendererVersion,
       });
-      entry.recorded = ingest.ok;
-      entry.detail = ingest.dryRun ? 'dry-run' : (ingest.error || 'ingested');
-      entry.request = ingest.request || null;
-      if (!ingest.ok) entry.attempts = (entry.attempts || 0) + 1;
+      metronomeEntry.recorded = ingest.ok;
+      metronomeEntry.detail = ingest.dryRun ? 'dry-run' : (ingest.error || 'ingested');
+      metronomeEntry.request = ingest.request || null;
+      if (!ingest.ok) metronomeEntry.attempts = (metronomeEntry.attempts || 0) + 1;
       await this.saveOutbox(outbox);
     }
 
-    // The local credits mirror. A Checkout webhook funds this balance;
-    // a delivery spends from it. Metronome remains the rating source of
-    // truth — this record exists so a funder, an agent and a judge can
-    // SEE the balance move. A failure here does not unwind a delivery
-    // that Metronome has already ingested; it is queued in the outbox.
-    if (project.rail !== 'x402' && project.customerId && this.env.CUSTOMER_DO) {
+    // A spend failure does not unwind a delivery Metronome has already
+    // ingested; the intent stays queued for the alarm retry.
+    if (creditsEntry) {
       try {
         const stub = this.env.CUSTOMER_DO.get(
           this.env.CUSTOMER_DO.idFromName(String(project.customerId)),
@@ -1475,36 +1660,18 @@ export class ProjectDO {
           }),
         }));
         const spendPayload = await spendResponse.json().catch(() => ({}));
-        if (!spendResponse.ok) {
-          outbox.push({
-            rail: 'credits',
-            kind: 'spend',
-            eventId: result.event.eventId,
-            customerId: project.customerId,
-            projectId: project.id,
-            amount: result.event.amount,
-            currency: project.rate.currency,
-            recorded: false,
-            detail: (spendPayload && spendPayload.error) || 'spend was not recorded',
-            at: now,
-            attempts: 0,
-          });
+        if (spendResponse.ok) {
+          const idx = outbox.indexOf(creditsEntry);
+          if (idx !== -1) outbox.splice(idx, 1);
+          await this.saveOutbox(outbox);
+        } else {
+          creditsEntry.detail = (spendPayload && spendPayload.error) || 'spend was not recorded';
+          creditsEntry.attempts = (creditsEntry.attempts || 0) + 1;
           await this.saveOutbox(outbox);
         }
       } catch (err) {
-        outbox.push({
-          rail: 'credits',
-          kind: 'spend',
-          eventId: result.event.eventId,
-          customerId: project.customerId,
-          projectId: project.id,
-          amount: result.event.amount,
-          currency: project.rate.currency,
-          recorded: false,
-          detail: String((err && err.message) || err),
-          at: now,
-          attempts: 0,
-        });
+        creditsEntry.detail = String((err && err.message) || err);
+        creditsEntry.attempts = (creditsEntry.attempts || 0) + 1;
         await this.saveOutbox(outbox);
       }
     }
@@ -1545,9 +1712,20 @@ export class ProjectDO {
     if (!project) {
       return jsonResponse(404, { error: 'no such project', code: 'NOT_FOUND' });
     }
+    // A settled x402 payment must never be stranded by abandonment:
+    // money moved for this revision, so the only resolution is to
+    // deliver that revision (compensation, if ever wanted, is an
+    // operator action outside this state machine).
+    if (this.settledPayment(await this.loadOutbox())) {
+      return jsonResponse(409, {
+        error: 'project has a settled x402 payment awaiting delivery; deliver the pinned revision instead of abandoning',
+        code: 'PAYMENT_UNRESOLVED',
+      });
+    }
     const now = Number.isFinite(Number(body.now)) ? Number(body.now) : Date.now();
     const result = abandonProject(project, { now });
     await this.save(result.project);
+    await this.releaseCredits(result.project);
     const cleaned = await this.deletePdf();
     if (!cleaned) {
       // Bytes cleanup failed: the record is kept, and the alarm
@@ -1633,8 +1811,17 @@ export class ProjectDO {
 
       if (project.state === STATES.OPEN) {
         if (isExpired(project, now)) {
+          // Never expire a project with a settled-but-undelivered x402
+          // payment: the pinned revision may still deliver (the
+          // delivery path exempts it from the TTL), so poll hourly
+          // until it resolves instead of stranding the payment.
+          if (this.settledPayment(await this.loadOutbox())) {
+            await this.state.storage.setAlarm(now + 3600000);
+            return;
+          }
           const result = expireProject(project, { now });
           await this.save(result.project);
+          await this.releaseCredits(result.project);
           const cleaned = await this.deletePdf();
           if (!cleaned) {
             await this.state.storage.setAlarm(now + 60000);
@@ -1665,7 +1852,9 @@ export class ProjectDO {
         return;
       }
 
-      // ABANDONED / EXPIRED: retry a failed bytes cleanup, if any.
+      // ABANDONED / EXPIRED: retry a failed bytes cleanup, if any, and
+      // make sure the budget reservation was released.
+      await this.releaseCredits(project);
       if (await this.state.storage.get(KEY_PDF)) {
         const cleaned = await this.deletePdf();
         if (!cleaned) {
@@ -1681,22 +1870,29 @@ export class ProjectDO {
    * Delete the delivered bytes from R2. The KEY_PDF cleanup record is
    * removed ONLY after the bucket delete succeeds: on failure the
    * record stays (and the alarm retries), so a rejected delete can
-   * never orphan an object nobody remembers. Returns true when there
-   * is nothing left to clean.
+   * never orphan an object nobody remembers. If the record itself is
+   * missing, the deterministic per-project key is still deleted —
+   * the key is derivable from the project id alone. Returns true
+   * when there is nothing left to clean.
    */
   async deletePdf() {
     const pdf = await this.state.storage.get(KEY_PDF);
-    if (!pdf) return true;
+    let key = pdf && pdf.key;
+    if (!key) {
+      const project = await this.load().catch(() => null);
+      if (project) key = this.r2Key(project.id);
+    }
+    if (!key) return true;
     if (!this.env.PDF_BUCKET) {
-      await this.state.storage.delete(KEY_PDF);
+      if (pdf) await this.state.storage.delete(KEY_PDF);
       return true;
     }
     try {
-      await this.env.PDF_BUCKET.delete(pdf.key);
+      await this.env.PDF_BUCKET.delete(key);
     } catch {
       return false;
     }
-    await this.state.storage.delete(KEY_PDF);
+    if (pdf) await this.state.storage.delete(KEY_PDF);
     return true;
   }
 
@@ -1713,10 +1909,38 @@ export class ProjectDO {
     if (!outbox.length) return;
 
     const metronome = createMetronomeAdapter(this.env);
+    const x402 = createX402Adapter(this.env);
+    // Usage/spend intents are only executable once their project is
+    // DELIVERED: before the commit they describe a delivery that may
+    // never complete (crash between intent and commit), and billing
+    // for it would be wrong. PaymentIntent recording is different —
+    // the money already settled, so recording may proceed any time.
+    const project = await this.load().catch(() => null);
+    const delivered = !!project && project.state === STATES.DELIVERED;
     let changed = false;
 
     for (const entry of outbox) {
       if (entry.recorded) continue;
+
+      if (entry.rail === 'x402') {
+        if (entry.kind !== 'payment_intent' || !entry.transactionHash) continue;
+        const recordedPI = await x402.recordPaymentIntent({
+          amount: entry.amount,
+          currency: entry.currency || 'USD',
+          transactionHash: entry.transactionHash,
+        });
+        if (recordedPI.ok) {
+          entry.recorded = true;
+          entry.detail = recordedPI.paymentIntentId || null;
+        } else {
+          entry.detail = recordedPI.error || entry.detail;
+          entry.attempts = (entry.attempts || 0) + 1;
+        }
+        changed = true;
+        continue;
+      }
+
+      if (!delivered) continue;
 
       if (entry.rail === 'metronome') {
         const ingest = await metronome.ingestUsageEvent(
@@ -1821,14 +2045,26 @@ export class CustomerDO {
   summarise(record, fallbackCustomerId) {
     const grants = (record && record.grants) || [];
     const spends = (record && record.spends) || [];
+    const reservations = (record && record.reservations) || {};
     const grantedMinor = grants.reduce((sum, g) => sum + Number(g.amountMinor || 0), 0);
     const spentMinor = spends.reduce((sum, s) => sum + Number(s.amountMinor || 0), 0);
+    const activeReservations = Object.entries(reservations)
+      .filter(([, r]) => r && r.active)
+      .map(([projectId, r]) => ({
+        projectId,
+        amountMinor: Number(r.amountMinor || 0),
+        currency: r.currency || null,
+      }));
+    const reservedMinor = activeReservations.reduce((sum, r) => sum + r.amountMinor, 0);
     return {
       customerId: (record && record.customerId) || fallbackCustomerId || null,
       currency: (record && record.currency) || this.env.CURRENCY || 'USD',
       grantedMinor,
       spentMinor,
-      balanceMinor: grantedMinor - spentMinor,
+      reservedMinor,
+      reservations: activeReservations,
+      // Available to promise: granted − spent − still-reserved budgets.
+      balanceMinor: grantedMinor - spentMinor - reservedMinor,
       grants,
       spends,
       createdAt: (record && record.createdAt) || null,
@@ -1842,6 +2078,7 @@ export class CustomerDO {
       currency: currency || this.env.CURRENCY || 'USD',
       grants: [],
       spends: [],
+      reservations: {},
       createdAt: now,
       updatedAt: now,
     };
@@ -1858,6 +2095,10 @@ export class CustomerDO {
             return await this.handleFund(request);
           case 'spend':
             return await this.handleSpend(request);
+          case 'reserve':
+            return await this.handleReserve(request);
+          case 'release':
+            return await this.handleRelease(request);
           case 'status':
             return await this.handleStatus(request);
           default:
@@ -1918,6 +2159,85 @@ export class CustomerDO {
     });
   }
 
+  /**
+   * Reserve a project's budget against the available balance. One
+   * active reservation per project; re-reserving adjusts its amount
+   * (budget raise) against funds excluding its own current hold.
+   * Without this, two projects could each pass a balance>=budget gate
+   * against the same funds and spend the balance negative at delivery.
+   */
+  async handleReserve(request) {
+    const body = await readJson(request);
+    const customerId = String(body.customerId || '').trim();
+    const projectId = String(body.projectId || '').trim();
+    const amountMinor = Math.round(Number(body.amountMinor));
+    if (!customerId) {
+      return jsonResponse(400, { error: 'customerId is required', code: 'INVALID_INPUT' });
+    }
+    if (!projectId) {
+      return jsonResponse(400, { error: 'projectId is required', code: 'INVALID_INPUT' });
+    }
+    if (!Number.isFinite(amountMinor) || amountMinor < 0) {
+      return jsonResponse(400, { error: 'amountMinor must be a non-negative integer', code: 'INVALID_INPUT' });
+    }
+
+    const now = Number.isFinite(Number(body.at)) ? Number(body.at) : Date.now();
+    const record = (await this.load()) || (await this.emptyRecord(customerId, body.currency, now));
+    const summary = this.summarise(record);
+    const own = ((record.reservations || {})[projectId] || {});
+    const ownActive = own.active ? Number(own.amountMinor || 0) : 0;
+    const availableExcludingOwn = summary.balanceMinor + ownActive;
+    if (!Number.isFinite(availableExcludingOwn)) {
+      return jsonResponse(503, {
+        error: 'credit balance could not be verified',
+        code: 'CREDITS_LOOKUP_FAILED',
+      });
+    }
+    if (amountMinor > availableExcludingOwn) {
+      return jsonResponse(402, {
+        error: `insufficient credits: available ${availableExcludingOwn} minor units does not cover the ${amountMinor} reservation`,
+        code: 'INSUFFICIENT_CREDITS',
+        balanceMinor: availableExcludingOwn,
+        reservedMinor: summary.reservedMinor,
+      });
+    }
+    record.reservations = record.reservations || {};
+    record.reservations[projectId] = {
+      amountMinor,
+      currency: body.currency || record.currency,
+      active: true,
+      at: own.at || now,
+    };
+    record.updatedAt = now;
+    await this.save(record);
+    return jsonResponse(200, {
+      ok: true,
+      customer: this.summarise(record),
+      reserved: { projectId, amountMinor },
+    });
+  }
+
+  /** Release a project's reservation (abandon/expiry). Idempotent. */
+  async handleRelease(request) {
+    const body = await readJson(request);
+    const customerId = String(body.customerId || '').trim();
+    const projectId = String(body.projectId || '').trim();
+    if (!customerId || !projectId) {
+      return jsonResponse(400, { error: 'customerId and projectId are required', code: 'INVALID_INPUT' });
+    }
+    const record = await this.load();
+    if (!record || !record.reservations || !record.reservations[projectId]) {
+      return jsonResponse(200, { ok: true, released: false });
+    }
+    const existing = record.reservations[projectId];
+    if (existing.active) {
+      record.reservations[projectId] = { ...existing, active: false, releasedAt: Date.now() };
+      record.updatedAt = Date.now();
+      await this.save(record);
+    }
+    return jsonResponse(200, { ok: true, released: true, customer: this.summarise(record) });
+  }
+
   async handleSpend(request) {
     const body = await readJson(request);
     const customerId = String(body.customerId || '').trim();
@@ -1944,6 +2264,27 @@ export class CustomerDO {
       });
     }
 
+    // Never spend the balance negative: the spend must fit in funds
+    // available to this project (its own reservation counts as its).
+    const reservations = record.reservations || {};
+    const ownReservation = body.projectId && reservations[body.projectId] && reservations[body.projectId].active
+      ? Number(reservations[body.projectId].amountMinor || 0)
+      : 0;
+    const availableForSpend = this.summarise(record).balanceMinor + ownReservation;
+    if (!Number.isFinite(availableForSpend)) {
+      return jsonResponse(503, {
+        error: 'credit balance could not be verified',
+        code: 'CREDITS_LOOKUP_FAILED',
+      });
+    }
+    if (amountMinor > availableForSpend) {
+      return jsonResponse(402, {
+        error: `insufficient credits: available ${availableForSpend} minor units does not cover the ${amountMinor} spend`,
+        code: 'INSUFFICIENT_CREDITS',
+        balanceMinor: availableForSpend,
+      });
+    }
+
     record.spends.push({
       eventId,
       projectId: body.projectId || null,
@@ -1951,6 +2292,13 @@ export class CustomerDO {
       currency: body.currency || record.currency,
       at: now,
     });
+    // Settle this project's reservation: the held budget is now spent.
+    if (body.projectId && reservations[body.projectId] && reservations[body.projectId].active) {
+      record.reservations = {
+        ...reservations,
+        [body.projectId]: { ...reservations[body.projectId], active: false, settledAt: now },
+      };
+    }
     record.updatedAt = now;
     await this.save(record);
 

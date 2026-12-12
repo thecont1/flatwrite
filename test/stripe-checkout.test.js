@@ -305,7 +305,7 @@ describe("credits meet the meter", () => {
 
     const delivered = await call("/projects/spend_1/deliver", {
       method: "POST",
-      body: { bytesBase64: btoa("%PDF-1.4 fake"), sha256: "abc" },
+      body: { bytesBase64: btoa("%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\nstartxref\n0\n%%EOF"), sha256: "abc" },
     });
     expect(delivered.status).toBe(200);
     const deliveredBody = await delivered.json();

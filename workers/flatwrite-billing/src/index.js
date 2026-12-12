@@ -379,6 +379,35 @@ async function handleStripeWebhook(request, env) {
     });
   }
 
+  // The paid amount must match a pack we actually sell. A validly
+  // signed session for an unknown pack, or one whose amount_total
+  // disagrees with that pack's price, funds nothing — signature
+  // validity alone never mints credits at an arbitrary amount.
+  // Custom-amount sessions ('custom') carry no catalogue price, so
+  // for them the card-minimum/positive checks above are the catalogue.
+  const packId = (session.metadata && session.metadata.pack_id) || null;
+  const pack = listCreditPacks(env).find((p) => p.id === packId);
+  if (!pack && packId !== 'custom') {
+    return jsonResponse(200, {
+      received: true,
+      handled: false,
+      reason: 'unknown_pack',
+      packId,
+      verified,
+    });
+  }
+  if (pack && amountMinor !== pack.amountMinor) {
+    return jsonResponse(200, {
+      received: true,
+      handled: false,
+      reason: 'pack_amount_mismatch',
+      packId,
+      amountTotal: amountMinor,
+      expectedAmountMinor: pack.amountMinor,
+      verified,
+    });
+  }
+
   if (!env || !env.CUSTOMER_DO) {
     return jsonResponse(503, {
       error: 'CUSTOMER_DO binding is not configured',
