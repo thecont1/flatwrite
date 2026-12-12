@@ -2118,7 +2118,6 @@
       var needle = "<" + tagName;
       var out = "";
       var i = 0;
-      var noCloseAhead = false;
       while (i < text.length) {
         var idx = lower.indexOf(needle, i);
         if (idx === -1) { out += text.slice(i); break; }
@@ -2126,14 +2125,13 @@
         var nextCh = text[after] || "";
         if (/[a-z0-9-]/i.test(nextCh)) { out += text.slice(i, after); i = after; continue; }
         out += text.slice(i, idx);
+        var eol = text.indexOf("\n", idx);
+        if (eol === -1) eol = text.length;
         var close = -1;
-        if (!noCloseAhead) {
-          close = text.indexOf(">", after);
-          if (close === -1) noCloseAhead = true;
+        for (var j = after; j < eol; j++) {
+          if (text[j] === ">") { close = j; break; }
         }
         if (close === -1) {
-          var eol = text.indexOf("\n", idx);
-          if (eol === -1) eol = text.length;
           i = eol;
         } else {
           out += text.slice(idx, after);
@@ -2148,27 +2146,57 @@
       var chunk = [];
       var inFence = false;
       var fenceMarker = "";
+      var inIndented = false;
+      var prevBlank = true;
       function flush() {
         if (!chunk.length) return;
         out.push(
           chunk.join("\n")
-            .split(/(``[\s\S]*?``|`[^`\n]*`)/g)
+            .split(/(``[\s\S]*?``|`[\s\S]*?`)/g)
             .map(function (part, idx) { return idx % 2 === 1 ? part : fn(part); })
             .join("")
         );
         chunk = [];
       }
-      lines.forEach(function (line) {
+      for (var li = 0; li < lines.length; li++) {
+        var line = lines[li];
         var fence = /^\s*(`{3,}|~{3,})/.exec(line);
-        if (fence && (!inFence || (fence[1][0] === fenceMarker[0] && fence[1].length >= fenceMarker.length))) {
-          if (!inFence) { flush(); inFence = true; fenceMarker = fence[1]; }
-          else { inFence = false; fenceMarker = ""; }
+        var isClosingFence = inFence
+          && fence
+          && /^\s*(`{3,}|~{3,})[ \t]*$/.test(line)
+          && fence[1][0] === fenceMarker[0]
+          && fence[1].length >= fenceMarker.length;
+        var isIndented = /^\t|^ {4}/.test(line);
+        if (inFence) {
           out.push(line);
-          return;
+          if (isClosingFence) { inFence = false; fenceMarker = ""; }
+          prevBlank = line.trim() === "";
+          continue;
         }
-        if (inFence) { out.push(line); return; }
+        if (inIndented && (isIndented || line.trim() === "")) {
+          out.push(line);
+          prevBlank = line.trim() === "";
+          continue;
+        }
+        inIndented = false;
+        if (fence) {
+          flush();
+          inFence = true;
+          fenceMarker = fence[1];
+          out.push(line);
+          prevBlank = false;
+          continue;
+        }
+        if (isIndented && prevBlank) {
+          flush();
+          inIndented = true;
+          out.push(line);
+          prevBlank = false;
+          continue;
+        }
         chunk.push(line);
-      });
+        prevBlank = line.trim() === "";
+      }
       flush();
       return out.join("\n");
     }
@@ -2177,7 +2205,7 @@
          never leak into Plain/Read output or become visible prose. */
       var source = stripUnclosed(segment, "fw-break");
       return source.replace(
-        /<fw-break\b([^>]*)\/?\s*>(?:\s*<\/fw-break\s*>)?/gi,
+        /<fw-break\b([^>\r\n]*)\/?\s*>(?:\s*<\/fw-break\s*>)?/gi,
         function (_match, attrs) {
           var countMatch = String(attrs || "").match(/\blines\s*=\s*["']?([^\s"'>]+)/i);
           var numeric = countMatch ? Number(countMatch[1]) : 1;
@@ -2206,7 +2234,6 @@
       var needle = "<" + tagName;
       var out = "";
       var i = 0;
-      var noCloseAhead = false;
       while (i < text.length) {
         var idx = lower.indexOf(needle, i);
         if (idx === -1) { out += text.slice(i); break; }
@@ -2214,14 +2241,13 @@
         var nextCh = text[after] || "";
         if (/[a-z0-9-]/i.test(nextCh)) { out += text.slice(i, after); i = after; continue; }
         out += text.slice(i, idx);
+        var eol = text.indexOf("\n", idx);
+        if (eol === -1) eol = text.length;
         var close = -1;
-        if (!noCloseAhead) {
-          close = text.indexOf(">", after);
-          if (close === -1) noCloseAhead = true;
+        for (var j = after; j < eol; j++) {
+          if (text[j] === ">") { close = j; break; }
         }
         if (close === -1) {
-          var eol = text.indexOf("\n", idx);
-          if (eol === -1) eol = text.length;
           i = eol;
         } else {
           out += text.slice(idx, after);
@@ -2236,27 +2262,57 @@
       var chunk = [];
       var inFence = false;
       var fenceMarker = "";
+      var inIndented = false;
+      var prevBlank = true;
       function flush() {
         if (!chunk.length) return;
         out.push(
           chunk.join("\n")
-            .split(/(``[\s\S]*?``|`[^`\n]*`)/g)
+            .split(/(``[\s\S]*?``|`[\s\S]*?`)/g)
             .map(function (part, idx) { return idx % 2 === 1 ? part : fn(part); })
             .join("")
         );
         chunk = [];
       }
-      lines.forEach(function (line) {
+      for (var li = 0; li < lines.length; li++) {
+        var line = lines[li];
         var fence = /^\s*(`{3,}|~{3,})/.exec(line);
-        if (fence && (!inFence || (fence[1][0] === fenceMarker[0] && fence[1].length >= fenceMarker.length))) {
-          if (!inFence) { flush(); inFence = true; fenceMarker = fence[1]; }
-          else { inFence = false; fenceMarker = ""; }
+        var isClosingFence = inFence
+          && fence
+          && /^\s*(`{3,}|~{3,})[ \t]*$/.test(line)
+          && fence[1][0] === fenceMarker[0]
+          && fence[1].length >= fenceMarker.length;
+        var isIndented = /^\t|^ {4}/.test(line);
+        if (inFence) {
           out.push(line);
-          return;
+          if (isClosingFence) { inFence = false; fenceMarker = ""; }
+          prevBlank = line.trim() === "";
+          continue;
         }
-        if (inFence) { out.push(line); return; }
+        if (inIndented && (isIndented || line.trim() === "")) {
+          out.push(line);
+          prevBlank = line.trim() === "";
+          continue;
+        }
+        inIndented = false;
+        if (fence) {
+          flush();
+          inFence = true;
+          fenceMarker = fence[1];
+          out.push(line);
+          prevBlank = false;
+          continue;
+        }
+        if (isIndented && prevBlank) {
+          flush();
+          inIndented = true;
+          out.push(line);
+          prevBlank = false;
+          continue;
+        }
         chunk.push(line);
-      });
+        prevBlank = line.trim() === "";
+      }
       flush();
       return out.join("\n");
     }
@@ -2264,7 +2320,7 @@
       /* Drop malformed/unclosed tags so they never become visible prose. */
       var source = stripUnclosed(segment, "fw-pagebreak");
       return source.replace(
-        /<fw-pagebreak\b([^>]*)\/?\s*>(?:\s*<\/fw-pagebreak\s*>)?/gi,
+        /<fw-pagebreak\b([^>\r\n]*)\/?\s*>(?:\s*<\/fw-pagebreak\s*>)?/gi,
         function () {
           return isPaged ? '<div class="fw-pagebreak" aria-hidden="true"></div>' : "";
         }

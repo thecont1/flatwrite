@@ -186,15 +186,22 @@ function familiesNeeded(documentFont, html) {
   const families = new Set();
   if (documentFont && FONT_INVENTORY[documentFont]) families.add(documentFont);
   if (FONT_INVENTORY['JetBrains Mono']) families.add('JetBrains Mono');
-  // Capture up to the terminating semicolon, quotes included: a value
-  // like 'Lora',serif starts with a quote, and a character class that
-  // excludes quotes stops dead there and misses the family entirely.
-  const re = /font-family\s*:\s*([^;]+)/gi;
-  let match;
-  while ((match = re.exec(String(html || ''))) !== null) {
-    for (const part of match[1].split(',')) {
-      const name = part.replace(/["']/g, '').trim();
-      if (name && FONT_INVENTORY[name]) families.add(name);
+  // Parse style ATTRIBUTES only, declaration by declaration: matching
+  // font-family anywhere in the markup can run past the attribute
+  // end (a semicolon-less declaration) or into prose, inventing or
+  // losing families. Quoted names and fallback lists are preserved.
+  const attrRe = /style\s*=\s*"([^"]*)"|style\s*=\s*'([^']*)'/gi;
+  let attrMatch;
+  while ((attrMatch = attrRe.exec(String(html || ''))) !== null) {
+    const styleValue = attrMatch[1] !== undefined ? attrMatch[1] : attrMatch[2];
+    for (const decl of String(styleValue).split(';')) {
+      const idx = decl.indexOf(':');
+      if (idx < 1) continue;
+      if (decl.slice(0, idx).trim().toLowerCase() !== 'font-family') continue;
+      for (const part of decl.slice(idx + 1).split(',')) {
+        const name = part.replace(/["']/g, '').trim();
+        if (name && FONT_INVENTORY[name]) families.add(name);
+      }
     }
   }
   return Array.from(families);

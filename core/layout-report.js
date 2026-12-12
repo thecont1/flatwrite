@@ -101,6 +101,7 @@
         var style = win.getComputedStyle(el);
         if (style) {
           return {
+            display: style.display || '',
             fontFamily: style.fontFamily || '',
             fontWeight: style.fontWeight || '400',
             fontStyle: style.fontStyle || 'normal',
@@ -116,6 +117,7 @@
     }
     var inline = String(attr(el, 'style') || '');
     return {
+      display: inlineValue(inline, 'display') || '',
       fontFamily: inlineValue(inline, 'font-family') || '',
       fontWeight: inlineValue(inline, 'font-weight') || '400',
       fontStyle: inlineValue(inline, 'font-style') || 'normal',
@@ -478,6 +480,32 @@
       if (coversWeight(weightRange(styleFaces[i].weight), weight)) { weightFace = styleFaces[i]; break; }
     }
     if (!weightFace) {
+      // No exact weight face: the browser substitutes the closest
+      // bundled face. That is a weight mismatch (warning) — but the
+      // glyphs must still be checked against those substitute faces,
+      // and uncovered glyphs are an error on top of the warning.
+      let bestDistance = Infinity;
+      for (var w = 0; w < styleFaces.length; w++) {
+        var wr = weightRange(styleFaces[w].weight);
+        if (!wr) continue;
+        var dist = weight < wr.min ? wr.min - weight : weight > wr.max ? weight - wr.max : 0;
+        if (dist < bestDistance) bestDistance = dist;
+      }
+      var subRanges = [];
+      styleFaces.forEach(function (face) {
+        var range = weightRange(face.weight);
+        if (!range) return;
+        var distance = weight < range.min ? range.min - weight : weight > range.max ? weight - range.max : 0;
+        if (distance !== bestDistance) return;
+        parseUnicodeRange(face.unicodeRange || unicodeRange).forEach(function (r) { subRanges.push(r); });
+      });
+      var subUncovered = uncoveredCharacters(block.fullText, subRanges);
+      result.weightMismatch = true;
+      if (subUncovered.length) {
+        result.uncoveredChars = subUncovered;
+        result.reason = 'glyph-outside-coverage';
+        return result;
+      }
       result.reason = 'weight-not-covered';
       return result;
     }
@@ -584,6 +612,13 @@
       }
       run.fullText += rawText;
     }
+    function isHidden(el) {
+      try {
+        if (computedStyleFor(el, doc).display === 'none') return true;
+      } catch (e) { /* fall through to the inline check */ }
+      var inline = (el && typeof el.getAttribute === 'function' && el.getAttribute('style')) || '';
+      return /(?:^|;)\s*display\s*:\s*none\b/i.test(String(inline));
+    }
     function walk(node, ownerEl) {
       if (typeof node === 'string') {
         addRun(ownerEl, node);
@@ -595,6 +630,9 @@
         return;
       }
       if (node.nodeType && node.nodeType !== 1) return;
+      // Unrendered subtrees (display:none) produce no text layer:
+      // their fonts must not be checked at all.
+      if (ownerEl !== node && isHidden(node)) return;
       var children = node.childNodes || [];
       for (var c = 0; c < children.length; c++) walk(children[c], node);
     }
@@ -721,6 +759,7 @@
               weight: font.weight,
               style: font.style,
               reason: font.reason,
+              weightMismatch: !!font.weightMismatch,
               uncoveredChars: font.uncoveredChars
             });
           }

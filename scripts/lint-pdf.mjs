@@ -65,7 +65,7 @@ function parseArgs(argv) {
     switch (arg) {
       case '--markdown': {
         const value = argv[++i];
-        if (value === undefined || value.startsWith('--')) {
+        if (value === undefined || value === '' || value.startsWith('--')) {
           throw new Error('--markdown requires a path');
         }
         options.markdown = value;
@@ -145,12 +145,19 @@ function checkEmbeddedFonts(pdfPath) {
   for (const font of fonts) {
     const family = fontFamilyFromName(font.name);
     if (families.indexOf(family) === -1) families.push(family);
-    if (!bundled.has(family)) {
+    if (!font.embedded) {
       offenders.push({
         name: font.name,
         family,
         type: font.type,
-        reason: bundled.has(family.replace(/^l/, 'l')) ? 'unknown-variant' : 'not-a-bundled-family',
+        reason: 'not-embedded',
+      });
+    } else if (!bundled.has(family)) {
+      offenders.push({
+        name: font.name,
+        family,
+        type: font.type,
+        reason: 'not-a-bundled-family',
       });
     }
   }
@@ -181,8 +188,8 @@ function markdownToPlainText(markdown) {
   text = text.replace(/<\/?fw-[a-z-]+\b[^>]*>/g, ' ');              // fw-break, fw-pagebreak, fw-hl
   text = text.replace(/```[^\n]*\n?/g, ' ');                          // fence markers
   text = text.replace(/<\/?[a-zA-Z][^>]*>/g, ' ');                    // raw HTML
-  text = text.replace(/!\[([^\]]*)\]\([^)]*\)/g, ' ');               // images: alt text is not page text when the image renders
-  text = text.replace(/\[([^\]]*)\]\([^)]*\)/g, '$1');                // links → label
+  text = text.replace(/!\[([^\]]*)\]\((?:[^()]|\([^()]*\))*\)/g, ' ');   // images: alt text is not page text when the image renders (destination may contain parentheses)
+  text = text.replace(/\[([^\]]*)\]\((?:[^()]|\([^()]*\))*\)/g, '$1');   // links → label
   text = text.replace(/^\s{0,3}\|?[\s:|-]+\|\s*$/gm, ' ');           // table rules
   text = text.replace(/[|`*_~>#]/g, ' ');                              // inline syntax
   text = text.replace(/^\s*[-+]\s+/gm, ' ');                          // bullet markers
@@ -284,7 +291,10 @@ function printHumanSummary(result) {
   lines.push(`Mode     ${result.mode}`);
   lines.push(`Fonts    ${result.fonts.ok ? 'ok' : 'FAILED'} — ${result.fonts.families.join(', ') || '(none)'}`);
   for (const offender of result.fonts.offenders) {
-    lines.push(`  ✗ ${offender.name} (${offender.type}) is not a bundled family`);
+    const why = offender.reason === 'not-embedded'
+      ? 'is not embedded in the PDF'
+      : 'is not a bundled family';
+    lines.push(`  ✗ ${offender.name} (${offender.type}) ${why}`);
   }
   if (result.text.skipped) {
     lines.push(`Text     skipped (${result.text.reason})`);

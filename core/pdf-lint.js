@@ -167,6 +167,16 @@ function lintLayoutReport(report, options) {
         message: `Characters outside the bundled coverage in "${clampText(issue.text, 60)}": ${codePointList(issue.uncoveredChars)}.`,
         fix: 'Extend the bundled unicode-range to cover the listed code points, or replace the characters with ones the bundled faces cover.',
       });
+      if (issue.weightMismatch) {
+        findings.push({
+          code: 'WEIGHT_NOT_COVERED',
+          severity: FINDING_CODES.WEIGHT_NOT_COVERED.severity,
+          page: issue.page,
+          blockIndex: issue.blockIndex,
+          message: `Weight mismatch in "${clampText(issue.text, 60)}": ${fontReasonMessage({ ...issue, reason: 'weight-not-covered' })}.`,
+          fix: fontReasonFix({ ...issue, reason: 'weight-not-covered' }),
+        });
+      }
       continue;
     }
     if (issue.reason === 'weight-not-covered') {

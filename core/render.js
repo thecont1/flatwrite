@@ -234,19 +234,19 @@ function isPagedEngine(engineKey) {
 }
 
 /**
- * Remove `<fw-<tag>` occurrences that never close with a `>` anywhere
- * ahead of them. Linear: one cached scan decides "is there a closing
- * bracket left at all", instead of a lookahead that rescans the rest
- * of the document for every malformed tag (quadratic on adversarial
- * input). Well-formed tags pass through untouched for the transform
- * regexes below; a malformed run is dropped to end-of-line.
+ * Remove `<fw-<tag>` occurrences that never close with a `>` on their
+ * OWN line. Bounded and linear: the search for `>` stops at the end
+ * of the line, so a malformed directive can never consume prose up
+ * to a later tag's bracket, and repeated malformed tags cannot rescan
+ * the rest of the document. Well-formed tags pass through untouched
+ * for the transform regexes below; a malformed run is dropped to
+ * end-of-line.
  */
 function stripUnclosedFwTags(text, tagName) {
   const lower = text.toLowerCase();
   const needle = '<' + tagName;
   let out = '';
   let i = 0;
-  let noCloseAhead = false;
   while (i < text.length) {
     const idx = lower.indexOf(needle, i);
     if (idx === -1) {
@@ -261,14 +261,13 @@ function stripUnclosedFwTags(text, tagName) {
       continue;
     }
     out += text.slice(i, idx);
+    let eol = text.indexOf('\n', idx);
+    if (eol === -1) eol = text.length;
     let close = -1;
-    if (!noCloseAhead) {
-      close = text.indexOf('>', after);
-      if (close === -1) noCloseAhead = true;
+    for (let j = after; j < eol; j++) {
+      if (text[j] === '>') { close = j; break; }
     }
     if (close === -1) {
-      let eol = text.indexOf('\n', idx);
-      if (eol === -1) eol = text.length;
       i = eol;
     } else {
       out += text.slice(idx, after);
@@ -279,10 +278,12 @@ function stripUnclosedFwTags(text, tagName) {
 }
 
 /**
- * Apply `fn` to markdown OUTSIDE code: fenced blocks pass through
- * verbatim, and inside prose only the parts outside inline code spans
- * are transformed. A `<fw-pagebreak />` shown in a code example is
- * documentation, not a page break.
+ * Apply `fn` to markdown OUTSIDE code: fenced blocks (closing fence =
+ * same marker, at least as long, followed only by spaces/tabs),
+ * four-space/tab indented code blocks at a block boundary, and
+ * inline code spans (including single-backtick spans that cross
+ * lines) pass through verbatim. A `<fw-pagebreak />` shown in a code
+ * example is documentation, not a page break.
  */
 function mapOutsideCode(markdown, fn) {
   const lines = String(markdown).split('\n');
@@ -290,11 +291,13 @@ function mapOutsideCode(markdown, fn) {
   let chunk = [];
   let inFence = false;
   let fenceMarker = '';
+  let inIndented = false;
+  let prevBlank = true;
   const flush = () => {
     if (!chunk.length) return;
     out.push(
       chunk.join('\n')
-        .split(/(``[\s\S]*?``|`[^`\n]*`)/g)
+        .split(/(``[\s\S]*?``|`[\s\S]*?`)/g)
         .map((part, idx) => (idx % 2 === 1 ? part : fn(part)))
         .join(''),
     );
@@ -302,23 +305,44 @@ function mapOutsideCode(markdown, fn) {
   };
   for (const line of lines) {
     const fence = /^\s*(`{3,}|~{3,})/.exec(line);
-    if (fence && (!inFence || (fence[1][0] === fenceMarker[0] && fence[1].length >= fenceMarker.length))) {
-      if (!inFence) {
-        flush();
-        inFence = true;
-        fenceMarker = fence[1];
-      } else {
+    const isClosingFence = inFence
+      && fence
+      && /^\s*(`{3,}|~{3,})[ \t]*$/.test(line)
+      && fence[1][0] === fenceMarker[0]
+      && fence[1].length >= fenceMarker.length;
+    const isIndented = /^\t|^ {4}/.test(line);
+    if (inFence) {
+      out.push(line);
+      if (isClosingFence) {
         inFence = false;
         fenceMarker = '';
       }
-      out.push(line);
+      prevBlank = line.trim() === '';
       continue;
     }
-    if (inFence) {
+    if (inIndented && (isIndented || line.trim() === '')) {
       out.push(line);
+      prevBlank = line.trim() === '';
+      continue;
+    }
+    inIndented = false;
+    if (fence) {
+      flush();
+      inFence = true;
+      fenceMarker = fence[1];
+      out.push(line);
+      prevBlank = false;
+      continue;
+    }
+    if (isIndented && prevBlank) {
+      flush();
+      inIndented = true;
+      out.push(line);
+      prevBlank = false;
       continue;
     }
     chunk.push(line);
+    prevBlank = line.trim() === '';
   }
   flush();
   return out.join('\n');
@@ -338,7 +362,7 @@ function applyFlatWritePdfBreaks(markdown, engineKey) {
        never leak into Plain output or become visible prose. */
     const source = stripUnclosedFwTags(segment, 'fw-break');
     return source.replace(
-      /<fw-break\b([^>]*)\/?\s*>(?:\s*<\/fw-break\s*>)?/gi,
+      /<fw-break\b([^>\r\n]*)\/?\s*>(?:\s*<\/fw-break\s*>)?/gi,
       (match, attrs) => {
         const countMatch = String(attrs || '').match(/\blines\s*=\s*["']?([^\s"'>]+)/i);
         const numeric = countMatch ? Number(countMatch[1]) : 1;
@@ -366,7 +390,7 @@ function applyFlatWritePageBreaks(markdown, engineKey) {
     /* Drop malformed/unclosed tags so they never become visible prose. */
     const source = stripUnclosedFwTags(segment, 'fw-pagebreak');
     return source.replace(
-      /<fw-pagebreak\b([^>]*)\/?\s*>(?:\s*<\/fw-pagebreak\s*>)?/gi,
+      /<fw-pagebreak\b([^>\r\n]*)\/?\s*>(?:\s*<\/fw-pagebreak\s*>)?/gi,
       () => (isPaged ? '<div class="fw-pagebreak" aria-hidden="true"></div>' : ''),
     );
   });

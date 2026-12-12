@@ -355,6 +355,30 @@ describe("layout report + PDF lint", () => {
     expect(codesOf(result)).not.toContain("FALLBACK_FONT");
   });
 
+  test("weight mismatch + uncovered glyph: warning AND glyph error", () => {
+    const html = documentHtml(
+      page('<p style="font-family: Lora; font-weight: 900; top:0px;left:0px;width:500px;height:20px">Total \u20B9 500</p>')
+    );
+
+    const result = lintLayoutReport(buildReport(html));
+    const glyph = result.findings.find((f) => f.code === "GLYPH_UNCOVERED");
+    const weight = result.findings.find((f) => f.code === "WEIGHT_NOT_COVERED");
+    expect(glyph).toBeDefined();
+    expect(glyph.severity).toBe("error");
+    expect(weight).toBeDefined();
+    expect(weight.severity).toBe("warning");
+    expect(result.ok).toBe(false);
+  });
+
+  test("a display:none span is excluded from font checks", () => {
+    const html = documentHtml(
+      page('<p style="font-family: Lora; font-weight: 400; top:0px;left:0px;width:500px;height:20px">Visible <span style="display: none; font-family: Helvetica">hidden</span> text</p>')
+    );
+
+    const result = lintLayoutReport(buildReport(html));
+    expect(codesOf(result)).not.toContain("FALLBACK_FONT");
+  });
+
   test("FALLBACK_FONT: a non-bundled span inside a bundled paragraph is caught per run", () => {
     const html = documentHtml(
       page('<p style="font-family: Lora; font-weight: 400; top:0px;left:0px;width:500px;height:20px">Fine <span style="font-family: Helvetica">system</span> text</p>')

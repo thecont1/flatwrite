@@ -481,6 +481,38 @@ describe("FlatWrite hard page break primitive", () => {
     expect(fn(md, "pagedjs")).toBe(serverOut);
   });
 
+  test("a malformed directive cannot consume prose up to a later tag", () => {
+    const md = "Before <fw-pagebreak \n\nAfter <b>bold</b> end.";
+    const serverOut = applyFlatWritePageBreaks(md, "pagedjs");
+    expect(serverOut).toContain("After <b>bold</b> end.");
+    expect(serverOut).not.toContain("fw-pagebreak");
+    const fn = browserFn("applyFlatWritePageBreaks");
+    expect(fn(md, "pagedjs")).toBe(serverOut);
+  });
+
+  test("multiline spans, indented code and trailing-text fences stay literal", () => {
+    const md = [
+      "Use `<fw-pagebreak />",
+      "and more` inline.",
+      "",
+      "    <fw-pagebreak /> indented",
+      "",
+      "```",
+      "<fw-pagebreak />",
+      "``` trailing text keeps the fence open",
+      "<fw-pagebreak />",
+      "```",
+      "",
+      "<fw-pagebreak />",
+    ].join("\n");
+    const serverOut = applyFlatWritePageBreaks(md, "pagedjs");
+    const divs = serverOut.split('<div class="fw-pagebreak"').length - 1;
+    expect(divs).toBe(1);
+    expect(serverOut).toContain("<fw-pagebreak /> indented");
+    const fn = browserFn("applyFlatWritePageBreaks");
+    expect(fn(md, "pagedjs")).toBe(serverOut);
+  });
+
   test("the server path renders the primitive for paged engines only", async () => {
     const paged = await renderToDocument(MD, { docEngine: "pagedjs" });
     expect(paged.body).toContain('class="fw-pagebreak"');

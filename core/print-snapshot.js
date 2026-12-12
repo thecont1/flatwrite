@@ -480,12 +480,14 @@
              removeProperty is exact; the fallback parser splits
              declarations and compares whole property names. */
           var cleaned;
+          var cellTag = child.tagName ? String(child.tagName).toUpperCase() : '';
+          var preserveWidth = cellTag === 'TD' || cellTag === 'TH';
+          var layoutProps = ['transform', 'zoom', 'width', 'height', 'position', 'top', 'left', 'right', 'bottom']
+            .filter(function (prop) { return !(preserveWidth && prop === 'width'); });
           if (child.style && typeof child.style.removeProperty === 'function') {
-            ['transform', 'zoom', 'width', 'height', 'position', 'top', 'left', 'right', 'bottom']
-              .forEach(function (prop) { child.style.removeProperty(prop); });
+            layoutProps.forEach(function (prop) { child.style.removeProperty(prop); });
             cleaned = child.getAttribute('style') || child.style.cssText || '';
           } else {
-            var layoutProps = ['transform', 'zoom', 'width', 'height', 'position', 'top', 'left', 'right', 'bottom'];
             cleaned = String(child.getAttribute('style') || '')
               .split(';')
               .filter(function (decl) {

@@ -415,7 +415,9 @@ function countMath(text) {
   let body = stripped.join('\n');
 
   // Inline code spans are not math either: `$x$` in backticks is code.
-  body = body.replace(/``[^`]*``|`[^`\n]*`/g, '');
+  // Match complete delimiter runs (same-length opener/closer), so a
+  // shorter run inside a longer-delimited span stays part of the span.
+  body = body.replace(/(`+)[\s\S]*?\1/g, '');
 
   // Display math first, so `$$` is not counted as two inline `$`.
   const display = body.match(/\$\$[\s\S]*?\$\$/g);

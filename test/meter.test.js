@@ -291,6 +291,8 @@ describe("countDocumentComplexity", () => {
     expect(countDocumentComplexity("Costs $5 and $10 total.").mathExpressions).toBe(0);
     expect(countDocumentComplexity("The span `$x$` is code, not math.").mathExpressions).toBe(0);
     expect(countDocumentComplexity("Real math $x^2$ still counts.").mathExpressions).toBe(1);
+    // Shorter runs inside a longer-delimited span stay inside the span.
+    expect(countDocumentComplexity("``code ` $x$ inside`` and real $y$").mathExpressions).toBe(1);
   });
 
   test("is deterministic", () => {
