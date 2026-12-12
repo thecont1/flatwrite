@@ -483,16 +483,31 @@ describe("font inventory ⇄ file system ⇄ generated CSS", () => {
     const inv = extractInventory(readFileSync(INVENTORY, "utf-8"));
     const css = readFileSync(FONTS_CSS, "utf-8");
     const blocks = fontFaceBlocks(css);
-    const missing = Object.entries(inv)
-      .filter(([, faces]) => !faces.some((f) => rangeIntersectsCurrency(f.unicodeRange)))
-      .map(([family]) => family)
-      .filter((family) => {
-        // The currency face is the one whose src points at a *-currency-*.woff2.
-        return !blocks.some(
-          (b) => b.family === family && /-currency[^/]*\.woff2$/.test(b.src || "")
+    const missing = [];
+    const wrongRange = [];
+    for (const [family, faces] of Object.entries(inv)) {
+      const currencyFaces = faces.filter((f) => rangeIntersectsCurrency(f.unicodeRange));
+      if (!currencyFaces.length) {
+        missing.push(`${family} (no currency face in inventory)`);
+        continue;
+      }
+      for (const face of currencyFaces) {
+        const cssFace = blocks.find(
+          (b) => b.family === family
+            && String(b.src || "").replace(/^fonts\//, "") === face.file,
         );
-      });
+        if (!cssFace) {
+          missing.push(`${family} → ${face.file}`);
+        } else if (cssFace.unicodeRange !== face.unicodeRange) {
+          // Declaring the legacy range here would silently exclude the
+          // rupee even though the file contains it: CSS uses the
+          // intersection of the declared range and the font's cmap.
+          wrongRange.push(`${family} → ${face.file}`);
+        }
+      }
+    }
     expect(missing).toEqual([]);
+    expect(wrongRange).toEqual([]);
   });
 });
 

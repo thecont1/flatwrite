@@ -299,7 +299,13 @@
     if (splitTo) return 'ref:' + splitTo;
     var id = attr(el, 'id');
     if (id) return 'id:' + id;
-    return 'text:' + tag + ':' + text.slice(0, 80);
+    // No stable source identity: return null. A text prefix is NOT an
+    // identity — two unrelated paragraphs that start alike would be
+    // grouped as one split block, and fragments of one block rarely
+    // share a prefix anyway. Marker-less continuation detection is
+    // unavailable rather than guessed; callers assign a unique
+    // anonymous signature per occurrence.
+    return null;
   }
 
   /* ── Font inventory helpers ───────────────────────────────────────────── */
@@ -475,8 +481,19 @@
       result.reason = 'weight-not-covered';
       return result;
     }
+    // Coverage is the union over faces COMPATIBLE with this run — same
+    // style and a weight range covering the requested weight — kept as
+    // every compatible subset (a glyph-only italic/currency face at
+    // this weight still contributes its range). Borrowing ranges from
+    // incompatible faces (e.g. a roman-only range for an italic run)
+    // would mark glyphs covered that no face that can actually render
+    // this run declares.
+    var compatibleFaces = styleFaces.filter(function (face) {
+      return coversWeight(weightRange(face.weight), weight);
+    });
+    var rangeFaces = compatibleFaces.length ? compatibleFaces : [weightFace];
     var ranges = [];
-    faces.forEach(function (face) {
+    rangeFaces.forEach(function (face) {
       parseUnicodeRange(face.unicodeRange || unicodeRange).forEach(function (r) { ranges.push(r); });
     });
     var uncovered = uncoveredCharacters(block.fullText, ranges);
@@ -539,6 +556,54 @@
   }
 
   /**
+   * The text runs of a block, grouped by computed font. A block's own
+   * computed style describes only its first font: a span inside a
+   * paragraph can carry a non-bundled font while the paragraph checks
+   * clean. Each text node is therefore checked against the computed
+   * style of its containing element. Handles real DOM text nodes
+   * (nodeType 3) and plain-string child nodes alike.
+   */
+  function collectTextRuns(el, doc) {
+    var runs = [];
+    var byKey = {};
+    function addRun(ownerEl, rawText) {
+      if (!rawText) return;
+      var style = computedStyleFor(ownerEl, doc);
+      var key = [style.fontFamily || '', style.fontWeight || '', style.fontStyle || ''].join('|');
+      var run = byKey[key];
+      if (!run) {
+        run = {
+          fontFamily: style.fontFamily || '',
+          fontWeight: style.fontWeight || '',
+          fontStyle: style.fontStyle || '',
+          fullText: '',
+          text: ''
+        };
+        byKey[key] = run;
+        runs.push(run);
+      }
+      run.fullText += rawText;
+    }
+    function walk(node, ownerEl) {
+      if (typeof node === 'string') {
+        addRun(ownerEl, node);
+        return;
+      }
+      if (!node) return;
+      if (node.nodeType === 3) {
+        addRun(ownerEl, node.nodeValue || node.textContent || '');
+        return;
+      }
+      if (node.nodeType && node.nodeType !== 1) return;
+      var children = node.childNodes || [];
+      for (var c = 0; c < children.length; c++) walk(children[c], node);
+    }
+    walk(el, el);
+    runs.forEach(function (run) { run.text = normalizeText(run.fullText); });
+    return runs;
+  }
+
+  /**
    * Extract the page models (the DOM-derived facts) from a paginated
    * document. Kept separate from the analysis so the analysis stays pure.
    */
@@ -569,7 +634,11 @@
             tag: tag,
             text: excerpt(text),
             fullText: text,
-            signature: blockSignature(el, tag, text),
+            // Stable identity when the engine preserved one; otherwise
+            // a unique anonymous signature, so marker-less fragments
+            // are never grouped into a guessed split/continuation.
+            signature: blockSignature(el, tag, text) || ('anon:' + i + ':' + blocks.length),
+            fontRuns: collectTextRuns(el, doc),
             fontFamily: style.fontFamily,
             fontWeight: style.fontWeight,
             fontStyle: style.fontStyle,
@@ -601,6 +670,7 @@
     var tableContinuations = [];
     var overflow = [];
     var fontIssues = [];
+    var unresolvedFontChecks = [];
     var whitespace = [];
 
     /* signature → occurrences, for split / continuation detection */
@@ -614,10 +684,47 @@
 
       for (var b = 0; b < model.blocks.length; b++) {
         var block = model.blocks[b];
-        var font = opts.fontCheckEnabled
-          ? checkFontCoverage(block, opts.fontInventory, opts.unicodeRange, opts.embeddedFamilies)
-          : { family: firstFamily(block.fontFamily), weight: parseWeight(block.fontWeight), style: normalizeStyle(block.fontStyle), covered: null, reason: null, uncoveredChars: [] };
-        block.font = font;
+        /* Font coverage is per text run: a block can mix a bundled
+           paragraph font with a non-bundled span, and the block's own
+           computed style only ever described the first of them. The
+           block's font field keeps the first run's verdict for shape
+           compatibility; every failing run is reported with the
+           enclosing block index. Unresolved runs (viewer aliases)
+           are reported separately — neither a pass nor a failure. */
+        var fontRuns = (block.fontRuns && block.fontRuns.length) ? block.fontRuns : [block];
+        fontRuns.forEach(function (run, runIndex) {
+          var runBlock = run === block ? block : {
+            fontFamily: run.fontFamily,
+            fontWeight: run.fontWeight,
+            fontStyle: run.fontStyle,
+            fullText: run.fullText || run.text || block.fullText || ''
+          };
+          var font = opts.fontCheckEnabled
+            ? checkFontCoverage(runBlock, opts.fontInventory, opts.unicodeRange, opts.embeddedFamilies)
+            : { family: firstFamily(runBlock.fontFamily), weight: parseWeight(runBlock.fontWeight), style: normalizeStyle(runBlock.fontStyle), covered: null, reason: null, unresolved: false, uncoveredChars: [] };
+          if (runIndex === 0) block.font = font;
+          if (font.covered === null && font.unresolved) {
+            unresolvedFontChecks.push({
+              page: model.index,
+              blockIndex: block.index,
+              type: block.type,
+              text: block.text,
+              family: font.family
+            });
+          } else if (!font.covered && font.reason) {
+            fontIssues.push({
+              page: model.index,
+              blockIndex: block.index,
+              type: block.type,
+              text: block.text,
+              family: font.family,
+              weight: font.weight,
+              style: font.style,
+              reason: font.reason,
+              uncoveredChars: font.uncoveredChars
+            });
+          }
+        });
         pageBlocks.push(block);
 
         if (!Object.prototype.hasOwnProperty.call(occurrences, block.signature)) {
@@ -646,13 +753,18 @@
             var overVertical = overBottom - verticalTolerance;
             var overHorizontal = overRight - horizontalTolerance;
             if (overVertical > 0 || overHorizontal > 0) {
+              var direction = overVertical >= overHorizontal ? 'vertical' : 'horizontal';
               var entry = {
                 page: model.index,
                 blockIndex: block.index,
                 type: block.type,
                 text: block.text,
-                overflowPx: Math.round(Math.max(overRight, overBottom) * 100) / 100,
-                direction: overVertical >= overHorizontal ? 'vertical' : 'horizontal'
+                // The raw distance on the reported axis — not the max
+                // of both axes dressed up with the other axis's label.
+                overflowPx: Math.round(
+                  (direction === 'vertical' ? Math.max(overBottom, 0) : Math.max(overRight, 0)) * 100
+                ) / 100,
+                direction: direction
               };
               pageOverflow.push(entry);
               overflow.push(entry);
@@ -660,19 +772,6 @@
           }
         }
 
-        if (!font.covered && font.reason) {
-          fontIssues.push({
-            page: model.index,
-            blockIndex: block.index,
-            type: block.type,
-            text: block.text,
-            family: font.family,
-            weight: font.weight,
-            style: font.style,
-            reason: font.reason,
-            uncoveredChars: font.uncoveredChars
-          });
-        }
       }
 
       /* An orphaned heading is the last block on a page. */
@@ -716,15 +815,11 @@
       var distinctPages = list.map(function (o) { return o.page; });
       var uniquePages = distinctPages.filter(function (p, i) { return distinctPages.indexOf(p) === i; });
       if (uniquePages.length < 2) return;
-      if (signature.indexOf('text:') === 0) {
-        /* No engine marker for this block (Vivliostyle does not tag split
-           elements), so the match is by text. Two blocks with IDENTICAL text
-           are two separate paragraphs that happen to read the same, not one
-           paragraph cut in two — a real continuation carries different text. */
-        var firstText = list[0].fullText;
-        var differs = list.some(function (o) { return o.fullText !== firstText; });
-        if (!differs) return;
-      }
+      // Text-prefix signatures are not identities (see blockSignature):
+      // two unrelated blocks that merely start alike must not be
+      // reported as one block split across pages. Continuation
+      // detection for marker-less blocks is unavailable, not guessed.
+      if (signature.indexOf('text:') === 0) return;
       splitBlocks.push({
         signature: signature,
         type: list[0].type,
@@ -742,11 +837,7 @@
       var list = occurrences[signature];
       var tableEntries = list.filter(function (o) { return o.type === 'table'; });
       if (tableEntries.length < 2) return;
-      if (signature.indexOf('text:') === 0) {
-        var firstText = tableEntries[0].fullText;
-        var differs = tableEntries.some(function (o) { return o.fullText !== firstText; });
-        if (!differs) return;
-      }
+      if (signature.indexOf('text:') === 0) return;
       for (var t = 1; t < tableEntries.length; t++) {
         var entry = tableEntries[t];
         var pageModel = models[entry.page - 1];
@@ -774,6 +865,7 @@
       tableContinuations: tableContinuations,
       overflow: overflow,
       fontIssues: fontIssues,
+      unresolvedFontChecks: unresolvedFontChecks,
       whitespace: whitespace
     };
   }

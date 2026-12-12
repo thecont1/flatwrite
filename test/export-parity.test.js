@@ -471,6 +471,16 @@ describe("FlatWrite hard page break primitive", () => {
     }
   });
 
+  test("tags inside code examples are preserved; standalone tags still apply", () => {
+    const md = "Example:\n\n```\n<fw-pagebreak />\n```\n\nInline `<fw-pagebreak />` too.\n\n<fw-pagebreak />\n\nAfter.";
+    const serverOut = applyFlatWritePageBreaks(md, "pagedjs");
+    expect(serverOut).toContain("```\n<fw-pagebreak />\n```");
+    expect(serverOut).toContain("`<fw-pagebreak />`");
+    expect(serverOut).toContain('<div class="fw-pagebreak" aria-hidden="true"></div>');
+    const fn = browserFn("applyFlatWritePageBreaks");
+    expect(fn(md, "pagedjs")).toBe(serverOut);
+  });
+
   test("the server path renders the primitive for paged engines only", async () => {
     const paged = await renderToDocument(MD, { docEngine: "pagedjs" });
     expect(paged.body).toContain('class="fw-pagebreak"');

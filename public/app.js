@@ -2111,23 +2111,85 @@
 
   function applyFlatWritePdfBreaks(markdown, renderEngineKey) {
     var isPaged = renderEngineKey === "pagedjs" || renderEngineKey === "vivliostyle";
-    var source = String(markdown || "")
+    /* Self-contained helpers (mirrored in core/render.js): strip tags that
+       never close, in linear time, and transform only outside code. */
+    function stripUnclosed(text, tagName) {
+      var lower = text.toLowerCase();
+      var needle = "<" + tagName;
+      var out = "";
+      var i = 0;
+      var noCloseAhead = false;
+      while (i < text.length) {
+        var idx = lower.indexOf(needle, i);
+        if (idx === -1) { out += text.slice(i); break; }
+        var after = idx + needle.length;
+        var nextCh = text[after] || "";
+        if (/[a-z0-9-]/i.test(nextCh)) { out += text.slice(i, after); i = after; continue; }
+        out += text.slice(i, idx);
+        var close = -1;
+        if (!noCloseAhead) {
+          close = text.indexOf(">", after);
+          if (close === -1) noCloseAhead = true;
+        }
+        if (close === -1) {
+          var eol = text.indexOf("\n", idx);
+          if (eol === -1) eol = text.length;
+          i = eol;
+        } else {
+          out += text.slice(idx, after);
+          i = after;
+        }
+      }
+      return out;
+    }
+    function mapOutsideCode(text, fn) {
+      var lines = String(text).split("\n");
+      var out = [];
+      var chunk = [];
+      var inFence = false;
+      var fenceMarker = "";
+      function flush() {
+        if (!chunk.length) return;
+        out.push(
+          chunk.join("\n")
+            .split(/(``[\s\S]*?``|`[^`\n]*`)/g)
+            .map(function (part, idx) { return idx % 2 === 1 ? part : fn(part); })
+            .join("")
+        );
+        chunk = [];
+      }
+      lines.forEach(function (line) {
+        var fence = /^\s*(`{3,}|~{3,})/.exec(line);
+        if (fence && (!inFence || (fence[1][0] === fenceMarker[0] && fence[1].length >= fenceMarker.length))) {
+          if (!inFence) { flush(); inFence = true; fenceMarker = fence[1]; }
+          else { inFence = false; fenceMarker = ""; }
+          out.push(line);
+          return;
+        }
+        if (inFence) { out.push(line); return; }
+        chunk.push(line);
+      });
+      flush();
+      return out.join("\n");
+    }
+    return mapOutsideCode(String(markdown || ""), function (segment) {
       /* Remove malformed/unclosed FlatWrite break tags as well. They should
          never leak into Plain/Read output or become visible prose. */
-      .replace(/<fw-break\b(?![^>]*>)[^\r\n]*/gi, "");
-    return source.replace(
-      /<fw-break\b([^>]*)\/?\s*>(?:\s*<\/fw-break\s*>)?/gi,
-      function (_match, attrs) {
-        var countMatch = String(attrs || "").match(/\blines\s*=\s*["']?([^\s"'>]+)/i);
-        var numeric = countMatch ? Number(countMatch[1]) : 1;
-        var lines = Number.isFinite(numeric) ? Math.trunc(numeric) : 0;
-        lines = Math.max(0, Math.min(FW_PDF_BREAK_MAX, lines));
-        var replacement = lines > 0
-          ? '<span class="fw-pdf-break" style="--fw-break-lines:' + lines + '" aria-hidden="true"></span>'
-          : "";
-        return isPaged ? replacement : "";
-      }
-    );
+      var source = stripUnclosed(segment, "fw-break");
+      return source.replace(
+        /<fw-break\b([^>]*)\/?\s*>(?:\s*<\/fw-break\s*>)?/gi,
+        function (_match, attrs) {
+          var countMatch = String(attrs || "").match(/\blines\s*=\s*["']?([^\s"'>]+)/i);
+          var numeric = countMatch ? Number(countMatch[1]) : 1;
+          var lines = Number.isFinite(numeric) ? Math.trunc(numeric) : 0;
+          lines = Math.max(0, Math.min(FW_PDF_BREAK_MAX, lines));
+          var replacement = lines > 0
+            ? '<span class="fw-pdf-break" style="--fw-break-lines:' + lines + '" aria-hidden="true"></span>'
+            : "";
+          return isPaged ? replacement : "";
+        }
+      );
+    });
   }
 
   /* FlatWrite hard page break.
@@ -2137,15 +2199,77 @@
      the tag before Markdown is parsed, exactly like <fw-break>. */
   function applyFlatWritePageBreaks(markdown, renderEngineKey) {
     var isPaged = renderEngineKey === "pagedjs" || renderEngineKey === "vivliostyle";
-    var source = String(markdown || "")
-      /* Drop malformed/unclosed tags so they never become visible prose. */
-      .replace(/<fw-pagebreak\b(?![^>]*>)[^\r\n]*/gi, "");
-    return source.replace(
-      /<fw-pagebreak\b([^>]*)\/?\s*>(?:\s*<\/fw-pagebreak\s*>)?/gi,
-      function () {
-        return isPaged ? '<div class="fw-pagebreak" aria-hidden="true"></div>' : "";
+    /* Self-contained helpers (mirrored in core/render.js): strip tags that
+       never close, in linear time, and transform only outside code. */
+    function stripUnclosed(text, tagName) {
+      var lower = text.toLowerCase();
+      var needle = "<" + tagName;
+      var out = "";
+      var i = 0;
+      var noCloseAhead = false;
+      while (i < text.length) {
+        var idx = lower.indexOf(needle, i);
+        if (idx === -1) { out += text.slice(i); break; }
+        var after = idx + needle.length;
+        var nextCh = text[after] || "";
+        if (/[a-z0-9-]/i.test(nextCh)) { out += text.slice(i, after); i = after; continue; }
+        out += text.slice(i, idx);
+        var close = -1;
+        if (!noCloseAhead) {
+          close = text.indexOf(">", after);
+          if (close === -1) noCloseAhead = true;
+        }
+        if (close === -1) {
+          var eol = text.indexOf("\n", idx);
+          if (eol === -1) eol = text.length;
+          i = eol;
+        } else {
+          out += text.slice(idx, after);
+          i = after;
+        }
       }
-    );
+      return out;
+    }
+    function mapOutsideCode(text, fn) {
+      var lines = String(text).split("\n");
+      var out = [];
+      var chunk = [];
+      var inFence = false;
+      var fenceMarker = "";
+      function flush() {
+        if (!chunk.length) return;
+        out.push(
+          chunk.join("\n")
+            .split(/(``[\s\S]*?``|`[^`\n]*`)/g)
+            .map(function (part, idx) { return idx % 2 === 1 ? part : fn(part); })
+            .join("")
+        );
+        chunk = [];
+      }
+      lines.forEach(function (line) {
+        var fence = /^\s*(`{3,}|~{3,})/.exec(line);
+        if (fence && (!inFence || (fence[1][0] === fenceMarker[0] && fence[1].length >= fenceMarker.length))) {
+          if (!inFence) { flush(); inFence = true; fenceMarker = fence[1]; }
+          else { inFence = false; fenceMarker = ""; }
+          out.push(line);
+          return;
+        }
+        if (inFence) { out.push(line); return; }
+        chunk.push(line);
+      });
+      flush();
+      return out.join("\n");
+    }
+    return mapOutsideCode(String(markdown || ""), function (segment) {
+      /* Drop malformed/unclosed tags so they never become visible prose. */
+      var source = stripUnclosed(segment, "fw-pagebreak");
+      return source.replace(
+        /<fw-pagebreak\b([^>]*)\/?\s*>(?:\s*<\/fw-pagebreak\s*>)?/gi,
+        function () {
+          return isPaged ? '<div class="fw-pagebreak" aria-hidden="true"></div>' : "";
+        }
+      );
+    });
   }
 
   /* FlatWrite table column widths.

@@ -186,7 +186,10 @@ function familiesNeeded(documentFont, html) {
   const families = new Set();
   if (documentFont && FONT_INVENTORY[documentFont]) families.add(documentFont);
   if (FONT_INVENTORY['JetBrains Mono']) families.add('JetBrains Mono');
-  const re = /font-family\s*:\s*([^;"']+)/gi;
+  // Capture up to the terminating semicolon, quotes included: a value
+  // like 'Lora',serif starts with a quote, and a character class that
+  // excludes quotes stops dead there and misses the family entirely.
+  const re = /font-family\s*:\s*([^;]+)/gi;
   let match;
   while ((match = re.exec(String(html || ''))) !== null) {
     for (const part of match[1].split(',')) {
@@ -304,6 +307,8 @@ export async function renderPdf(options) {
   if (options.font) frontmatter.font = options.font;
   if (options.pageSize) frontmatter.pageSize = options.pageSize;
   if (options.orientation) frontmatter.orientation = options.orientation;
+  if (options.marginsLR) frontmatter.marginsLR = options.marginsLR;
+  if (options.marginsTB) frontmatter.marginsTB = options.marginsTB;
   if (options.footer !== undefined && options.footer !== null) frontmatter.footer = options.footer;
   /* The server path needs a pagination engine: without one the document is
      one continuous column and "page" means nothing. */
@@ -364,11 +369,15 @@ export async function renderPdf(options) {
   }
 
   const browser = await chromium.launch();
-  const context = await browser.newContext();
-  const page = await context.newPage();
+  let context = null;
+  let page = null;
+  let printPage = null;
   let snapshot;
   let report;
+  let pdfBuffer = null;
   try {
+    context = await browser.newContext();
+    page = await context.newPage();
     await page.setContent(documentHtml, { waitUntil: 'load' });
 
     if (engineKey === 'vivliostyle') {
@@ -420,25 +429,29 @@ export async function renderPdf(options) {
       const snapshotApi = globalThis.FlatWritePrintSnapshot;
       return snapshotApi.buildPrintSnapshot(document, opts);
     }, snapshotOptions);
-  } finally {
-    await page.close().catch(() => {});
-  }
 
-  /* ── Print the snapshot to PDF ────────────────────────────────────────── */
-  const printPage = await context.newPage();
-  let pdfBuffer;
-  try {
-    await printPage.setContent(snapshot.html, { waitUntil: 'load' });
-    await printPage.evaluate(() => (document.fonts && document.fonts.ready) || Promise.resolve());
-    await printPage.emulateMedia({ media: 'print' });
-    pdfBuffer = await printPage.pdf({ printBackground: true, preferCSSPageSize: true });
+    /* ── Print the snapshot to PDF ──────────────────────────────────────
+     * Skipped entirely for layout-only checks: the iteration loop needs
+     * the report and findings, not bytes, and printing is the expensive
+     * half of every pass. */
+    if (!options.layoutOnly) {
+      printPage = await context.newPage();
+      await printPage.setContent(snapshot.html, { waitUntil: 'load' });
+      await printPage.evaluate(() => (document.fonts && document.fonts.ready) || Promise.resolve());
+      await printPage.emulateMedia({ media: 'print' });
+      pdfBuffer = await printPage.pdf({ printBackground: true, preferCSSPageSize: true });
+    }
   } finally {
-    await printPage.close().catch(() => {});
-    await context.close().catch(() => {});
+    /* One browser-level finally: pagination timeouts and every other
+     * failure path close the page, the context and the browser. A
+     * leaked Chromium per failed render is a slow resource death. */
+    if (printPage) await printPage.close().catch(() => {});
+    if (page) await page.close().catch(() => {});
+    if (context) await context.close().catch(() => {});
     await browser.close().catch(() => {});
   }
 
-  const write = options.write !== false;
+  const write = options.write !== false && !options.layoutOnly;
   const outPath = write
     ? path.resolve(
       options.out || path.join(ROOT, 'preview', (inputPath ? path.basename(inputPath).replace(/\.md$/i, '') : 'rendered') + '.pdf')
@@ -463,8 +476,8 @@ export async function renderPdf(options) {
     engineScript: engine.script,
     options: { pageSize, orientation, font: fontName, footer: showFooter },
     pageCount: snapshot.pageCount,
-    bytes: pdfBuffer.length,
-    sha256: crypto.createHash('sha256').update(pdfBuffer).digest('hex'),
+    bytes: pdfBuffer ? pdfBuffer.length : 0,
+    sha256: pdfBuffer ? crypto.createHash('sha256').update(pdfBuffer).digest('hex') : null,
     generatedAt: new Date().toISOString(),
   };
   if (write) fs.writeFileSync(metaPath, JSON.stringify(meta, null, 2) + '\n');
@@ -474,8 +487,8 @@ export async function renderPdf(options) {
     input: inputPath,
     pdf: {
       path: outPath,
-      bytes: pdfBuffer.length,
-      sha256: crypto.createHash('sha256').update(pdfBuffer).digest('hex'),
+      bytes: pdfBuffer ? pdfBuffer.length : 0,
+      sha256: pdfBuffer ? crypto.createHash('sha256').update(pdfBuffer).digest('hex') : null,
       pageCount: snapshot.pageCount,
     },
     buffer: pdfBuffer,
@@ -517,7 +530,12 @@ async function waitForStablePageCount(page, engineKey, timeout) {
     previous = count;
     await page.waitForTimeout(150);
   }
-  return previous;
+  // An unsettled page count is a failed render, not a usable one:
+  // returning the last count would let the caller report and print a
+  // document whose pagination was still moving.
+  throw new Error(
+    `pagination did not stabilize within ${timeout}ms (last page count ${previous})`,
+  );
 }
 
 /* ── CLI ───────────────────────────────────────────────────────────────── */

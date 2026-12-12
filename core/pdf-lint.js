@@ -25,9 +25,11 @@
 //   error    FALLBACK_FONT, GLYPH_UNCOVERED, OVERFLOW
 //            — the PDF itself is wrong (a system fallback font is embedded,
 //              a glyph is missing, content is clipped).
-//   warning  SPLIT_PARAGRAPH, ORPHANED_HEADING, TABLE_HEADER_NOT_REPEATED
+//   warning  SPLIT_PARAGRAPH, ORPHANED_HEADING, TABLE_HEADER_NOT_REPEATED,
+//            WEIGHT_NOT_COVERED, FONT_COVERAGE_UNVERIFIED
 //            — the PDF renders, but the reading order / navigation is
-//              degraded.
+//              degraded, a bundled face is being substituted for the
+//              requested weight, or coverage could not be verified.
 //   info     EXCESS_WHITESPACE
 //            — a hint that the layout can be tightened.
 //
@@ -64,6 +66,14 @@ const FINDING_CODES = {
     severity: 'info',
     summary: 'A page leaves a large part of its content box unused.',
   },
+  WEIGHT_NOT_COVERED: {
+    severity: 'warning',
+    summary: 'No bundled face covers the requested weight; the closest bundled face is substituted. A weight mismatch is not evidence of a system-font fallback.',
+  },
+  FONT_COVERAGE_UNVERIFIED: {
+    severity: 'warning',
+    summary: 'Font coverage could not be verified for this run (the engine renames fonts in its viewer DOM). Neither a pass nor a failure.',
+  },
 };
 
 const DEFAULT_WHITESPACE_THRESHOLD = 0.25;
@@ -90,7 +100,7 @@ function fontReasonMessage(issue) {
     case 'no-bundled-oblique-face':
       return `no bundled ${family} face is oblique, so the oblique run fell back to a system font`;
     case 'weight-not-covered':
-      return `no bundled ${family} face covers weight ${issue.weight}, so the run fell back to a system font`;
+      return `no bundled ${family} face covers weight ${issue.weight}; the browser substitutes the closest bundled face — a weight mismatch, not a verified system-font fallback`;
     case 'face-not-embedded':
       return `${family} is a bundled family but its face is not embedded in this document, so the run fell back to a system font`;
     case 'no-font-family':
@@ -159,6 +169,17 @@ function lintLayoutReport(report, options) {
       });
       continue;
     }
+    if (issue.reason === 'weight-not-covered') {
+      findings.push({
+        code: 'WEIGHT_NOT_COVERED',
+        severity: FINDING_CODES.WEIGHT_NOT_COVERED.severity,
+        page: issue.page,
+        blockIndex: issue.blockIndex,
+        message: `Weight mismatch in "${clampText(issue.text, 60)}": ${fontReasonMessage(issue)}.`,
+        fix: fontReasonFix(issue),
+      });
+      continue;
+    }
     findings.push({
       code: 'FALLBACK_FONT',
       severity: FINDING_CODES.FALLBACK_FONT.severity,
@@ -166,6 +187,19 @@ function lintLayoutReport(report, options) {
       blockIndex: issue.blockIndex,
       message: `Fallback font in "${clampText(issue.text, 60)}": ${fontReasonMessage(issue)}.`,
       fix: fontReasonFix(issue),
+    });
+  }
+
+  /* ── Unresolved font checks ──────────────────────────────────────────── */
+  const unresolvedFontChecks = (report && report.unresolvedFontChecks) || [];
+  for (const item of unresolvedFontChecks) {
+    findings.push({
+      code: 'FONT_COVERAGE_UNVERIFIED',
+      severity: FINDING_CODES.FONT_COVERAGE_UNVERIFIED.severity,
+      page: item.page,
+      blockIndex: item.blockIndex,
+      message: `Font coverage could not be verified for "${clampText(item.text, 60)}" (${item.family || 'viewer font alias'}).`,
+      fix: 'Treat coverage as unverified for this engine: rely on the embedded-fonts gate (pdffonts over the finished PDF), or render with an engine that preserves real family names.',
     });
   }
 

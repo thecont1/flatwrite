@@ -234,6 +234,97 @@ function isPagedEngine(engineKey) {
 }
 
 /**
+ * Remove `<fw-<tag>` occurrences that never close with a `>` anywhere
+ * ahead of them. Linear: one cached scan decides "is there a closing
+ * bracket left at all", instead of a lookahead that rescans the rest
+ * of the document for every malformed tag (quadratic on adversarial
+ * input). Well-formed tags pass through untouched for the transform
+ * regexes below; a malformed run is dropped to end-of-line.
+ */
+function stripUnclosedFwTags(text, tagName) {
+  const lower = text.toLowerCase();
+  const needle = '<' + tagName;
+  let out = '';
+  let i = 0;
+  let noCloseAhead = false;
+  while (i < text.length) {
+    const idx = lower.indexOf(needle, i);
+    if (idx === -1) {
+      out += text.slice(i);
+      break;
+    }
+    const after = idx + needle.length;
+    const nextCh = text[after] || '';
+    if (/[a-z0-9-]/i.test(nextCh)) {
+      out += text.slice(i, after);
+      i = after;
+      continue;
+    }
+    out += text.slice(i, idx);
+    let close = -1;
+    if (!noCloseAhead) {
+      close = text.indexOf('>', after);
+      if (close === -1) noCloseAhead = true;
+    }
+    if (close === -1) {
+      let eol = text.indexOf('\n', idx);
+      if (eol === -1) eol = text.length;
+      i = eol;
+    } else {
+      out += text.slice(idx, after);
+      i = after;
+    }
+  }
+  return out;
+}
+
+/**
+ * Apply `fn` to markdown OUTSIDE code: fenced blocks pass through
+ * verbatim, and inside prose only the parts outside inline code spans
+ * are transformed. A `<fw-pagebreak />` shown in a code example is
+ * documentation, not a page break.
+ */
+function mapOutsideCode(markdown, fn) {
+  const lines = String(markdown).split('\n');
+  const out = [];
+  let chunk = [];
+  let inFence = false;
+  let fenceMarker = '';
+  const flush = () => {
+    if (!chunk.length) return;
+    out.push(
+      chunk.join('\n')
+        .split(/(``[\s\S]*?``|`[^`\n]*`)/g)
+        .map((part, idx) => (idx % 2 === 1 ? part : fn(part)))
+        .join(''),
+    );
+    chunk = [];
+  };
+  for (const line of lines) {
+    const fence = /^\s*(`{3,}|~{3,})/.exec(line);
+    if (fence && (!inFence || (fence[1][0] === fenceMarker[0] && fence[1].length >= fenceMarker.length))) {
+      if (!inFence) {
+        flush();
+        inFence = true;
+        fenceMarker = fence[1];
+      } else {
+        inFence = false;
+        fenceMarker = '';
+      }
+      out.push(line);
+      continue;
+    }
+    if (inFence) {
+      out.push(line);
+      continue;
+    }
+    chunk.push(line);
+  }
+  flush();
+  return out.join('\n');
+}
+
+/**
  * FlatWrite PDF-only vertical spacing.
  * Syntax: <fw-break lines="3"> or <fw-break lines="3" />.
  * The count is an integer line multiple, clamped to keep accidental values
@@ -242,23 +333,24 @@ function isPagedEngine(engineKey) {
  */
 function applyFlatWritePdfBreaks(markdown, engineKey) {
   const isPaged = isPagedEngine(engineKey);
-  const source = String(markdown || '')
+  return mapOutsideCode(String(markdown || ''), (segment) => {
     /* Remove malformed/unclosed FlatWrite break tags as well. They should
        never leak into Plain output or become visible prose. */
-    .replace(/<fw-break\b(?![^>]*>)[^\r\n]*/gi, '');
-  return source.replace(
-    /<fw-break\b([^>]*)\/?\s*>(?:\s*<\/fw-break\s*>)?/gi,
-    (match, attrs) => {
-      const countMatch = String(attrs || '').match(/\blines\s*=\s*["']?([^\s"'>]+)/i);
-      const numeric = countMatch ? Number(countMatch[1]) : 1;
-      let lines = Number.isFinite(numeric) ? Math.trunc(numeric) : 0;
-      lines = Math.max(0, Math.min(FW_PDF_BREAK_MAX, lines));
-      const replacement = lines > 0
-        ? '<span class="fw-pdf-break" style="--fw-break-lines:' + lines + '" aria-hidden="true"></span>'
-        : '';
-      return isPaged ? replacement : '';
-    }
-  );
+    const source = stripUnclosedFwTags(segment, 'fw-break');
+    return source.replace(
+      /<fw-break\b([^>]*)\/?\s*>(?:\s*<\/fw-break\s*>)?/gi,
+      (match, attrs) => {
+        const countMatch = String(attrs || '').match(/\blines\s*=\s*["']?([^\s"'>]+)/i);
+        const numeric = countMatch ? Number(countMatch[1]) : 1;
+        let lines = Number.isFinite(numeric) ? Math.trunc(numeric) : 0;
+        lines = Math.max(0, Math.min(FW_PDF_BREAK_MAX, lines));
+        const replacement = lines > 0
+          ? '<span class="fw-pdf-break" style="--fw-break-lines:' + lines + '" aria-hidden="true"></span>'
+          : '';
+        return isPaged ? replacement : '';
+      },
+    );
+  });
 }
 
 /**
@@ -270,13 +362,14 @@ function applyFlatWritePdfBreaks(markdown, engineKey) {
  */
 function applyFlatWritePageBreaks(markdown, engineKey) {
   const isPaged = isPagedEngine(engineKey);
-  const source = String(markdown || '')
+  return mapOutsideCode(String(markdown || ''), (segment) => {
     /* Drop malformed/unclosed tags so they never become visible prose. */
-    .replace(/<fw-pagebreak\b(?![^>]*>)[^\r\n]*/gi, '');
-  return source.replace(
-    /<fw-pagebreak\b([^>]*)\/?\s*>(?:\s*<\/fw-pagebreak\s*>)?/gi,
-    () => (isPaged ? '<div class="fw-pagebreak" aria-hidden="true"></div>' : '')
-  );
+    const source = stripUnclosedFwTags(segment, 'fw-pagebreak');
+    return source.replace(
+      /<fw-pagebreak\b([^>]*)\/?\s*>(?:\s*<\/fw-pagebreak\s*>)?/gi,
+      () => (isPaged ? '<div class="fw-pagebreak" aria-hidden="true"></div>' : ''),
+    );
+  });
 }
 
 /**

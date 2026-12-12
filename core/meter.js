@@ -414,12 +414,20 @@ function countMath(text) {
   }
   let body = stripped.join('\n');
 
+  // Inline code spans are not math either: `$x$` in backticks is code.
+  body = body.replace(/``[^`]*``|`[^`\n]*`/g, '');
+
   // Display math first, so `$$` is not counted as two inline `$`.
   const display = body.match(/\$\$[\s\S]*?\$\$/g);
   if (display) count += display.length;
   body = body.replace(/\$\$[\s\S]*?\$\$/g, '');
 
-  const inline = body.match(/\$[^$\n]+\$/g);
+  // Inline math, Pandoc-style: the opening $ is followed by a non-space,
+  // the closing $ is preceded by a non-space and not followed by a
+  // digit. Without those rules, "Costs $5 and $10 total" counts the
+  // span `$5 and $` as a math expression — and target documents are
+  // invoices, which are full of currency amounts.
+  const inline = body.match(/\$([^\s$](?:[^$\n]*[^\s$])?)\$(?!\d)/g);
   if (inline) count += inline.length;
 
   const paren = body.match(/\\\([^)]*\\\)/g);

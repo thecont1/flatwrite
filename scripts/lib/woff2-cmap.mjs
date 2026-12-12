@@ -56,12 +56,22 @@ function readUIntBase128(buf, pos) {
 }
 
 function parseCmapFormat4(table, off, out) {
+  if (off + 14 > table.length) return;
+  // Bound every read by this subtable's DECLARED length (clamped to
+  // the enclosing table), not by the table end: an idRangeOffset that
+  // points past the subtable can otherwise read the next subtable's
+  // format word as a glyph id and invent coverage that is not there.
+  const declaredLength = table.readUInt16BE(off + 2);
+  const subEnd = declaredLength > 0
+    ? Math.min(off + declaredLength, table.length)
+    : table.length;
   const segCountX2 = table.readUInt16BE(off + 6);
   const segCount = segCountX2 / 2;
   const endBase = off + 14;
   const startBase = endBase + segCountX2 + 2;
   const deltaBase = startBase + segCountX2;
   const rangeBase = deltaBase + segCountX2;
+  if (segCountX2 === 0 || rangeBase + segCountX2 > subEnd) return;
   for (let s = 0; s < segCount; s++) {
     const end = table.readUInt16BE(endBase + s * 2);
     const start = table.readUInt16BE(startBase + s * 2);
@@ -74,7 +84,7 @@ function parseCmapFormat4(table, off, out) {
         gid = (c + idDelta) & 0xffff;
       } else {
         const gidOffset = rangeBase + s * 2 + idRangeOffset + (c - start) * 2;
-        if (gidOffset + 1 >= table.length) continue;
+        if (gidOffset + 1 >= subEnd) continue;
         gid = table.readUInt16BE(gidOffset);
         if (gid !== 0) gid = (gid + idDelta) & 0xffff;
       }

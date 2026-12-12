@@ -205,7 +205,7 @@ test.describe('server-side PDF pipeline', () => {
     try {
       stdout = execFileSync(
         process.execPath,
-        [LINT_CLI, out, '--json'],
+        [LINT_CLI, out, '--json', '--strict'],
         { encoding: 'utf8' }
       );
     } catch (err) {

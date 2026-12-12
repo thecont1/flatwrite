@@ -287,6 +287,12 @@ describe("countDocumentComplexity", () => {
     expect(countDocumentComplexity(markdown).mathExpressions).toBe(2);
   });
 
+  test("does not count currency amounts or inline code as math", () => {
+    expect(countDocumentComplexity("Costs $5 and $10 total.").mathExpressions).toBe(0);
+    expect(countDocumentComplexity("The span `$x$` is code, not math.").mathExpressions).toBe(0);
+    expect(countDocumentComplexity("Real math $x^2$ still counts.").mathExpressions).toBe(1);
+  });
+
   test("is deterministic", () => {
     expect(countDocumentComplexity(markdown)).toEqual(countDocumentComplexity(markdown));
   });

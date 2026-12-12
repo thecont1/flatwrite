@@ -63,7 +63,14 @@ function parseArgs(argv) {
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     switch (arg) {
-      case '--markdown': options.markdown = argv[++i]; break;
+      case '--markdown': {
+        const value = argv[++i];
+        if (value === undefined || value.startsWith('--')) {
+          throw new Error('--markdown requires a path');
+        }
+        options.markdown = value;
+        break;
+      }
       case '--json': options.json = true; break;
       case '--report': options.mode = 'report'; break;
       case '--strict': options.mode = 'strict'; break;
@@ -82,8 +89,15 @@ function runTool(command, args) {
   try {
     return execFileSync(command, args, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
   } catch (err) {
-    if (err && err.stdout) return err.stdout;
-    throw new Error(`${command} failed: ${err && err.message ? err.message : String(err)}`);
+    // A tool that exits nonzero has NOT completed the inspection, even
+    // when it managed to print a header first. Partial stdout is kept
+    // in the error for diagnosis, but it must never be parsed as a
+    // successful result — main() turns the throw into exit 2.
+    const partial = String((err && (err.stderr || err.stdout)) || '').trim().slice(0, 500);
+    throw new Error(
+      `${command} failed${err && err.status ? ` (exit ${err.status})` : ''}: `
+      + `${(err && err.message ? err.message : String(err))}${partial ? ` — ${partial}` : ''}`,
+    );
   }
 }
 
@@ -167,7 +181,7 @@ function markdownToPlainText(markdown) {
   text = text.replace(/<\/?fw-[a-z-]+\b[^>]*>/g, ' ');              // fw-break, fw-pagebreak, fw-hl
   text = text.replace(/```[^\n]*\n?/g, ' ');                          // fence markers
   text = text.replace(/<\/?[a-zA-Z][^>]*>/g, ' ');                    // raw HTML
-  text = text.replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1');               // images → alt text
+  text = text.replace(/!\[([^\]]*)\]\([^)]*\)/g, ' ');               // images: alt text is not page text when the image renders
   text = text.replace(/\[([^\]]*)\]\([^)]*\)/g, '$1');                // links → label
   text = text.replace(/^\s{0,3}\|?[\s:|-]+\|\s*$/gm, ' ');           // table rules
   text = text.replace(/[|`*_~>#]/g, ' ');                              // inline syntax
@@ -346,5 +360,6 @@ function main() {
 const invokedDirectly = process.argv[1] &&
   pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
 if (invokedDirectly) {
-  process.exit(main());
+  // exitCode, not exit(): immediate exit can truncate piped JSON.
+  process.exitCode = main();
 }

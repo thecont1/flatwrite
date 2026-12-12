@@ -122,6 +122,10 @@
     }
     return {
       engine: opts.engine === 'vivliostyle' ? 'vivliostyle' : 'pagedjs',
+      // Carry the resolved size forward: buildPrintCss re-normalizes its
+      // input, and without pageSizeMm here it would look for pageSize,
+      // find none, and silently fall back to A4 geometry.
+      pageSizeMm: { width: size.width, height: size.height },
       pageWidthMm: size.width,
       pageHeightMm: size.height,
       orientation: orientation,
@@ -332,13 +336,10 @@
     if (!pagesFlow) return { applied: 0, total: 0, chapter: '' };
 
     var candidates = toArray(pagesFlow.querySelectorAll(':scope > .pagedjs_page'));
-    var pages = [];
-    for (var i = 0; i < candidates.length; i++) {
-      var sheet = candidates[i].querySelector(':scope > .pagedjs_sheet');
-      var pagebox = sheet ? sheet.querySelector(':scope > .pagedjs_pagebox') : null;
-      if (!sheet || !pagebox) continue;
-      pages.push(candidates[i]);
-    }
+    // The same printable predicate as snapshot culling: a phantom page
+    // (sheet + pagebox but no content area) must not increment the
+    // footer denominator or receive a number nobody prints.
+    var pages = candidates.filter(isPrintablePage);
     var total = pages.length;
     var chapter = opts.chapterTitle || pickChapterTitle(pages);
 
@@ -472,11 +473,29 @@
            them would stack the footer on top of the chapter title. */
         toArray(page.querySelectorAll('[style]')).forEach(function (child) {
           if (child.closest('[data-vivliostyle-page-margin-box]')) return;
-          var style = child.getAttribute('style') || '';
-          var cleaned = style.replace(
-            /\b(transform|zoom|width|height|position|top|left|right|bottom)\s*:\s*[^;]+;?/gi,
-            ''
-          ).replace(/;\s*;+/g, ';').replace(/^\s+|\s+$/g, '');
+          /* Remove EXACT property names only. A regex over the style
+             text also matches inside other properties — `height`
+             inside `line-height` used to corrupt the declaration and
+             silently drop the author's line spacing. The CSSOM
+             removeProperty is exact; the fallback parser splits
+             declarations and compares whole property names. */
+          var cleaned;
+          if (child.style && typeof child.style.removeProperty === 'function') {
+            ['transform', 'zoom', 'width', 'height', 'position', 'top', 'left', 'right', 'bottom']
+              .forEach(function (prop) { child.style.removeProperty(prop); });
+            cleaned = child.getAttribute('style') || child.style.cssText || '';
+          } else {
+            var layoutProps = ['transform', 'zoom', 'width', 'height', 'position', 'top', 'left', 'right', 'bottom'];
+            cleaned = String(child.getAttribute('style') || '')
+              .split(';')
+              .filter(function (decl) {
+                var idx = decl.indexOf(':');
+                if (idx < 1) return !!decl.trim();
+                return layoutProps.indexOf(decl.slice(0, idx).trim().toLowerCase()) === -1;
+              })
+              .join(';')
+              .replace(/^\s+|\s+$/g, '');
+          }
           if (cleaned) {
             child.setAttribute('style', cleaned);
           } else {

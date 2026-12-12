@@ -156,6 +156,10 @@ function inspectWithNode() {
 // ── Method C: Chromium rendering (approximate) ──────────────────────────
 async function inspectWithPlaywright() {
   const { chromium } = await import('@playwright/test');
+  // Only enumerated font files may be served, by exact basename.
+  // join(fontDir, decodeURIComponent(url)) without that check is a
+  // path-traversal read of any file the process can open (../.env).
+  const allowedFiles = new Set(readdirSync(fontDir).filter((f) => f.endsWith('.woff2')));
   const server = createServer((req, res) => {
     const url = req.url.split('?')[0];
     if (url === '/' || url === '/probe.html') {
@@ -163,19 +167,34 @@ async function inspectWithPlaywright() {
       res.end('<!doctype html><meta charset="utf-8"><style id="s"></style><body>probe</body>');
       return;
     }
+    let name;
+    try {
+      name = decodeURIComponent(url).replace(/^\//, '');
+    } catch {
+      res.writeHead(400);
+      res.end();
+      return;
+    }
+    if (!allowedFiles.has(name)) {
+      res.writeHead(404);
+      res.end();
+      return;
+    }
     try {
       res.writeHead(200, { 'content-type': 'font/woff2' });
-      res.end(readFileSync(join(fontDir, decodeURIComponent(url))));
+      res.end(readFileSync(join(fontDir, name)));
     } catch {
       res.writeHead(404);
       res.end();
     }
   });
-  await new Promise((r) => server.listen(0, r));
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
   const port = server.address().port;
 
-  const browser = await chromium.launch();
-  const page = await browser.newPage();
+  let browser = null;
+  try {
+    browser = await chromium.launch();
+    const page = await browser.newPage();
   await page.goto(`http://localhost:${port}/probe.html`);
 
   const files = readdirSync(fontDir).filter((f) => f.endsWith('.woff2')).sort();
@@ -238,11 +257,14 @@ async function inspectWithPlaywright() {
       if (await probeAll(String.fromCodePoint(cp))) currency.push(cp);
     }
     data[file] = { targets: covered, currency };
-  }
+    }
 
-  await browser.close();
-  await new Promise((r) => server.close(r));
-  return { method: 'Chromium rendering (Playwright, approximate)', exact: false, data };
+    return { method: 'Chromium rendering (Playwright, approximate)', exact: false, data };
+  } finally {
+    // Launch failure included: the server must never outlive the probe.
+    if (browser) await browser.close().catch(() => {});
+    await new Promise((r) => server.close(r));
+  }
 }
 
 // ── Report ─────────────────────────────────────────────────────────────

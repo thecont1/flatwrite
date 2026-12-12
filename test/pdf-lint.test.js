@@ -342,16 +342,45 @@ describe("layout report + PDF lint", () => {
     expect(finding.message).toContain("italic");
   });
 
-  test("FALLBACK_FONT: a weight no bundled face covers", () => {
+  test("WEIGHT_NOT_COVERED: a weight no bundled face covers is a mismatch, not a fallback", () => {
     const html = documentHtml(
       page('<p style="font-family: Lora; font-weight: 900; top:0px;left:0px;width:500px;height:20px">Heavy text</p>')
     );
 
     const result = lintLayoutReport(buildReport(html));
+    const finding = result.findings.find((f) => f.code === "WEIGHT_NOT_COVERED");
+    expect(finding).toBeDefined();
+    expect(finding.severity).toBe("warning");
+    expect(finding.message).toContain("900");
+    expect(codesOf(result)).not.toContain("FALLBACK_FONT");
+  });
+
+  test("FALLBACK_FONT: a non-bundled span inside a bundled paragraph is caught per run", () => {
+    const html = documentHtml(
+      page('<p style="font-family: Lora; font-weight: 400; top:0px;left:0px;width:500px;height:20px">Fine <span style="font-family: Helvetica">system</span> text</p>')
+    );
+
+    const result = lintLayoutReport(buildReport(html));
     const finding = result.findings.find((f) => f.code === "FALLBACK_FONT");
     expect(finding).toBeDefined();
-    expect(finding.severity).toBe("error");
-    expect(finding.message).toContain("900");
+    expect(finding.blockIndex).toBe(0);
+    expect(finding.message).toContain("Helvetica");
+  });
+
+  test("FONT_COVERAGE_UNVERIFIED: a viewer font alias is neither pass nor failure", () => {
+    const html = documentHtml(
+      page('<p style="font-family: Fnt_1; font-weight: 400; top:0px;left:0px;width:500px;height:20px">Aliased</p>')
+    );
+
+    const report = buildReport(html);
+    expect(report.unresolvedFontChecks).toHaveLength(1);
+    expect(report.fontIssues).toHaveLength(0);
+
+    const result = lintLayoutReport(report);
+    const finding = result.findings.find((f) => f.code === "FONT_COVERAGE_UNVERIFIED");
+    expect(finding).toBeDefined();
+    expect(finding.severity).toBe("warning");
+    expect(result.ok).toBe(true);
   });
 
   test("FALLBACK_FONT: a bundled family that is not embedded in this document", () => {
@@ -582,6 +611,12 @@ describe("print snapshot helpers", () => {
       expect(snapshot.width).toBe(canonical.width);
       expect(snapshot.height).toBe(canonical.height);
     }
+  });
+
+  test("a normalized Letter size survives re-normalization in buildPrintCss", () => {
+    const normalized = printSnapshot.normalizeOptions({ engine: "pagedjs", pageSize: "Letter", orientation: "portrait" });
+    const css = printSnapshot.buildPrintCss(normalized);
+    expect(css).toContain("@page { size: 215.9mm 279.4mm; margin: 0; }");
   });
 
   test("the pinned engine URLs carry a version", () => {
