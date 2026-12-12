@@ -127,7 +127,7 @@ describe("the metered PDF tools", () => {
     expect(data.pageCount).toBeGreaterThan(0);
     expect(data.pageCountSource).toBe("paginated");
     expect(data.billing).toBe("free");
-  });
+  }, 30000);
 
   test("the budget bounds the work: a pass past it is refused", async () => {
     const opened = await tools.get("open_project").handler({ markdown: MARKDOWN, budget: 4 });
@@ -148,7 +148,7 @@ describe("the metered PDF tools", () => {
     expect(allowed.structuredContent.billed).toBe(false);
 
     await tools.get("abandon_project").handler({ projectId });
-  });
+  }, 30000);
 
   test("check_pdf_layout reports findings and bills nothing", async () => {
     const opened = await tools.get("open_project").handler({ markdown: MARKDOWN });
@@ -169,7 +169,7 @@ describe("the metered PDF tools", () => {
     expect(data.budget.amount).toBeGreaterThan(0);
 
     await tools.get("abandon_project").handler({ projectId });
-  });
+  }, 30000);
 
   test("render_pdf delivers a PDF and a receipt, and bills exactly once", async () => {
     const opened = await tools.get("open_project").handler({ markdown: MARKDOWN });
@@ -200,7 +200,7 @@ describe("the metered PDF tools", () => {
 
     const again = await tools.get("render_pdf").handler({ projectId });
     expect(again.structuredContent.ok).toBe(false);
-  });
+  }, 30000);
 
   test("abandon_project charges nothing", async () => {
     const opened = await tools.get("open_project").handler({ markdown: MARKDOWN });
@@ -214,7 +214,7 @@ describe("the metered PDF tools", () => {
     const status = await fetch(`${billingUrl}/projects/${projectId}`).then((r) => r.json());
     expect(status.event).toBe(null);
     expect(status.pending.billable).toBe(false);
-  });
+  }, 30000);
 
   test("an unknown project is a typed error, not a crash", async () => {
     const result = await tools.get("check_pdf_layout").handler({ projectId: "nope" });
@@ -240,7 +240,7 @@ describe("the metered PDF tools", () => {
     const allowed = await keyServer.tools.get("open_project").handler({ markdown: "# hi" });
     expect(allowed.structuredContent.ok).toBe(true);
     expect(allowed.structuredContent.projectId).toBeTruthy();
-  });
+  }, 30000);
 
   test("a service that is down is a typed error, not a crash", async () => {
     const brokenServer = fakeServer();

@@ -9,8 +9,8 @@ Built 12 Dec 2026; live activation needs the two accounts in section A.
 
 ## One-pager (submission text — edit the customer line, keep the numbers)
 
-**Track:** Usage-Based (with Micro-Transactions). Built on Stripe
-Billing meters via Metronome, Checkout, credit grants, and Invoicing.
+**Track:** Micro-Transactions. Built on Stripe
+Billing (Checkout credit packs); Metronome meters the usage.
 
 **Problem.** AI agents can write and iterate a document without per-call
 billing, but
@@ -65,6 +65,10 @@ meter is a pure function of the input — same document, same price,
 every machine — and the layout report, not guesswork, drives the
 agent's fixes (fallback fonts, unrepeated table headers, orphaned
 headings, overflow all come back as machine-readable findings).
+Measured in CI (`docs/skill-eval.md`): following the skill takes
+four flawed drafts from defect scores 8/32/8 to 0/0/0 at a delivery
+cost within one pass weight ($0.02) of delivering them broken, and
+an already-clean draft costs exactly the same either way ($0.06).
 
 ---
 
@@ -217,13 +221,15 @@ reservation taken at open.
 ## F. Verified state (12 Dec 2026)
 
 - `bun run test` (i.e. `bun test --timeout 30000 ./test/*.test.js`)
-  -> 722 pass, 0 fail (dry-run; no network money movement).
+  -> 726 pass, 0 fail (dry-run; no network money movement).
   Render-heavy tests drive real Playwright layouts. Bun 1.4.4
   ignores the `[test]` timeout in `bunfig.toml` (verified — tests
   still timed out at 5s with it present), so the 30s budget lives in
-  the `--timeout` flag in the test scripts and CI; under heavy
-  parallel load a few may still need a re-run — counts quoted from a
-  clean run only.
+  the `--timeout` flag in the test scripts and CI, and per-test
+  timeouts in the render-heavy files (`agent-pdf-flow`, `skill-eval`):
+  the bare `bun test ./test/*.test.js` also passes (726, verified).
+- Skill eval (`docs/skill-eval.md`, `test/skill-eval.test.js`):
+  naive vs skill-loop scores 8/32/8/1 -> 0/0/0/1 in CI.
 - `bunx playwright test test/e2e/pdf-pipeline.spec.js` -> 6 passed
   (pagination fixture, embedded-font gate, lint CI gate both ways).
 - CI (`.github/workflows/ci.yml`) runs the unit suite and the e2e
