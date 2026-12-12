@@ -78,6 +78,12 @@ X402_DEPOSIT_ADDRESS = ""
 STRIPE_CHECKOUT_SUCCESS_URL = ""
 STRIPE_CHECKOUT_CANCEL_URL = ""
 
+# Explicit opt-ins (empty = off). Live mode fails closed without an
+# API key unless ALLOW_OPEN_API="true"; unsigned webhooks are refused
+# unless ALLOW_UNSIGNED_WEBHOOKS="true" (isolated local fixture only).
+ALLOW_OPEN_API = ""
+ALLOW_UNSIGNED_WEBHOOKS = ""
+
 # Workers Logs (free tier).
 [observability]
 enabled = true
@@ -94,6 +100,7 @@ local = true
 #   METRONOME_API_TOKEN       — Metronome bearer token.
 #   STRIPE_SECRET_KEY         — Stripe secret key (machine payments).
 #   STRIPE_WEBHOOK_SECRET     — Checkout webhook signing secret (whsec_...).
+#   DOWNLOAD_TOKEN_SECRET     — optional; downloaded-PDF token signing secret.
 #   CDP_API_KEY_ID            — Coinbase Developer Platform facilitator key id.
 #   CDP_API_KEY_SECRET        — Coinbase Developer Platform facilitator secret.
 #

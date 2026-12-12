@@ -59,7 +59,6 @@ import {
   isDryRun,
   documentComplexityFor,
   DEFAULT_RATE_PER_UNIT,
-  DEFAULT_EVENT_TYPE,
   DEFAULT_X402_NETWORK,
   ATOMIC_USDC_PER_CENT,
   STRIPE_API_VERSION,
@@ -83,14 +82,24 @@ function jsonResponse(status, payload, extraHeaders = {}) {
 }
 
 /**
- * Auth. `X-Api-Key` is a server-to-server key; it is not optional in
- * production but it is optional in local development, where there is no
- * key to leak. A missing key in production is a hard 500 — a billing
- * endpoint without auth is worse than a billing endpoint that is down.
+ * Auth. `X-Api-Key` is a server-to-server key. It is optional only in
+ * dry-run (local development, where there is no key to leak) or when
+ * the deployment explicitly opts in with ALLOW_OPEN_API=true. In live
+ * mode with no key configured the protected routes fail closed with
+ * 503: a billing endpoint without auth is worse than one that is down.
+ * Public discovery (health, pricing, packs, webhook, landing pages)
+ * is handled before this gate and stays available.
  */
 function authenticate(request, env) {
   const configured = env && env.API_KEY;
   if (!configured) {
+    if (!isDryRun(env) && !(env && env.ALLOW_OPEN_API === 'true')) {
+      return {
+        ok: false,
+        status: 503,
+        body: { error: 'API_KEY is not configured', code: 'NOT_CONFIGURED' },
+      };
+    }
     return { ok: true, mode: 'open' };
   }
   const provided = request.headers.get('X-Api-Key') || '';
@@ -98,6 +107,56 @@ function authenticate(request, env) {
     return { ok: true, mode: 'key' };
   }
   return { ok: false, status: 401, body: { error: 'Unauthorized', code: 'UNAUTHORIZED' } };
+}
+
+/** Decode a path segment, or null when the percent-encoding is malformed. */
+function decodePathParam(value) {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The secret that signs delivered-PDF download tokens. A dedicated
+ * DOWNLOAD_TOKEN_SECRET wins; otherwise the API key itself signs, so
+ * a deployment that already has a key needs no new secret to hand
+ * buyers a working link.
+ */
+function downloadSecret(env) {
+  return (env && (env.DOWNLOAD_TOKEN_SECRET || env.API_KEY)) || null;
+}
+
+async function signDownloadToken(projectId, expires, secret) {
+  const key = await crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign'],
+  );
+  const mac = await crypto.subtle.sign(
+    'HMAC',
+    key,
+    new TextEncoder().encode(`${projectId}.${expires}`),
+  );
+  return [...new Uint8Array(mac)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+async function verifyDownloadToken(projectId, expires, token, secret) {
+  if (!secret || !token || !expires) return false;
+  const exp = Number(expires);
+  if (!Number.isFinite(exp) || exp < Date.now()) return false;
+  if (!globalThis.crypto || !crypto.subtle) return false;
+  const expected = await signDownloadToken(projectId, expires, secret);
+  const provided = String(token).toLowerCase();
+  if (provided.length !== expected.length) return false;
+  let diff = 0;
+  for (let i = 0; i < expected.length; i++) {
+    diff |= provided.charCodeAt(i) ^ expected.charCodeAt(i);
+  }
+  return diff === 0;
 }
 
 /** Read the rate from the environment, falling back to the default. */
@@ -125,7 +184,7 @@ function pricingPayload(env) {
     rendererVersion: DEFAULT_RENDERER_VERSION,
     rails: {
       metronome: {
-        eventType: DEFAULT_EVENT_TYPE,
+        eventType: createMetronomeAdapter(env).eventType(),
         billableMetricId: (env && env.METRONOME_BILLABLE_METRIC_ID) || null,
       },
       x402: {
@@ -217,13 +276,17 @@ function escapeHtml(value) {
     .replace(/'/g, '&#39;');
 }
 
-/** The page Stripe redirects the buyer to after paying (or not). */
+/** The page Stripe redirects the buyer to after paying (or not). Landing
+ * is navigation, not fulfilment: until the webhook confirms payment and
+ * funds the ledger, this page claims nothing. */
 function checkoutLandingResponse(kind, url) {
   const sessionId = escapeHtml(url.searchParams.get('session_id') || '');
+  const confirming = 'We are confirming your payment with Stripe — your credits '
+    + 'appear as soon as confirmation lands, usually within a second or two. '
+    + 'There is nothing else to do here.';
   const body = kind === 'success'
-    ? `<h1>Payment received</h1><p>Checkout session <code>${sessionId}</code> is complete.</p>`
-      + '<p>Your credits are applied when the Stripe webhook lands — usually within a '
-      + 'second or two. You can now go back to your agent and deliver your PDF.</p>'
+    ? `<h1>Checkout complete</h1>${sessionId ? `<p>Checkout session <code>${sessionId}</code>.</p>` : ''}`
+      + `<p>${confirming}</p>`
     : '<h1>Checkout cancelled</h1><p>No payment was taken and no credits were granted. '
       + 'You can start again whenever you are ready.</p>';
   return new Response(
@@ -236,11 +299,12 @@ function checkoutLandingResponse(kind, url) {
 /**
  * The Stripe webhook. Stripe does not send our API key, so the
  * signature IS the auth — verify it over the raw body, then fund the
- * credits. Verification rules, mirroring authenticate():
- * secret configured -> always verify, in both modes; no secret and
- * dry-run -> accept unverified (local development only); no secret
- * and live -> refuse, because an unverifiable webhook in production
- * is a free-credits endpoint.
+ * credits. Verification rules:
+ * secret configured -> always verify, in both modes;
+ * no secret -> refuse with 503, UNLESS the deployment explicitly opts
+ * in with ALLOW_UNSIGNED_WEBHOOKS=true (an isolated local fixture
+ * ledger only — never a persistent one, because credits granted by
+ * unsigned notifications would otherwise survive into live mode).
  */
 async function handleStripeWebhook(request, env) {
   const rawBody = await request.text();
@@ -257,7 +321,7 @@ async function handleStripeWebhook(request, env) {
       return jsonResponse(400, { error: verdict.error, code: 'INVALID_SIGNATURE' });
     }
     verified = true;
-  } else if (!isDryRun(env)) {
+  } else if (!(env && env.ALLOW_UNSIGNED_WEBHOOKS === 'true')) {
     return jsonResponse(503, {
       error: 'STRIPE_WEBHOOK_SECRET is not configured',
       code: 'WEBHOOK_NOT_CONFIGURED',
@@ -282,12 +346,15 @@ async function handleStripeWebhook(request, env) {
   }
 
   const session = (event.data && event.data.object) || {};
-  if (session.payment_status && session.payment_status !== 'paid') {
+  // Funding requires an explicit `paid`. An absent status funds
+  // nothing: a completed-session fixture that omits payment_status
+  // must not mint credits.
+  if (session.payment_status !== 'paid') {
     return jsonResponse(200, {
       received: true,
       handled: false,
       reason: 'payment_not_paid',
-      paymentStatus: session.payment_status,
+      paymentStatus: session.payment_status || null,
       verified,
     });
   }
@@ -408,6 +475,40 @@ export default {
       return handleStripeWebhook(request, env);
     }
 
+    // The delivered artifact. This is the URL the MCP tool hands back,
+    // and a buyer opens it in a browser — no X-Api-Key there. So this
+    // route sits before the key gate and authorizes by either the API
+    // key OR the expiring download token baked into the delivery URL
+    // (signed with DOWNLOAD_TOKEN_SECRET or the API key itself).
+    const docMatch = /^\/projects\/([^/]+)\/document\.pdf$/.exec(path);
+    if (docMatch && method === 'GET') {
+      const projectId = decodePathParam(docMatch[1]);
+      if (projectId === null) {
+        return jsonResponse(400, { error: 'invalid project id encoding', code: 'INVALID_INPUT' });
+      }
+      const configuredKey = env && env.API_KEY;
+      const keyOk = configuredKey
+        ? request.headers.get('X-Api-Key') === configuredKey
+        : (isDryRun(env) || (env && env.ALLOW_OPEN_API === 'true'));
+      const tokenOk = await verifyDownloadToken(
+        projectId,
+        url.searchParams.get('expires'),
+        url.searchParams.get('token'),
+        downloadSecret(env),
+      );
+      if (!keyOk && !tokenOk) {
+        return jsonResponse(
+          configuredKey ? 401 : 503,
+          configuredKey
+            ? { error: 'Unauthorized', code: 'UNAUTHORIZED' }
+            : { error: 'API_KEY is not configured', code: 'NOT_CONFIGURED' },
+        );
+      }
+      const stub = projectStub(env, projectId);
+      const response = await stub.fetch(new Request('https://do.internal/document', { method: 'GET' }));
+      return response;
+    }
+
     const auth = authenticate(request, env);
     if (!auth.ok) {
       return jsonResponse(auth.status, auth.body);
@@ -420,7 +521,7 @@ export default {
       if (!projectId) {
         return jsonResponse(400, { error: 'id is required', code: 'INVALID_INPUT' });
       }
-      const result = await forward(env, projectId, 'open', 'POST', body);
+      const result = await forward(env, projectId, 'open', 'POST', { ...body, id: projectId });
       return jsonResponse(result.status, result.payload);
     }
 
@@ -462,7 +563,10 @@ export default {
     // GET /customers/:id/credits — the prepaid balance and its history.
     const creditsMatch = /^\/customers\/([^/]+)\/credits$/.exec(path);
     if (creditsMatch && method === 'GET') {
-      const customerId = decodeURIComponent(creditsMatch[1]);
+      const customerId = decodePathParam(creditsMatch[1]);
+      if (customerId === null) {
+        return jsonResponse(400, { error: 'invalid customer id encoding', code: 'INVALID_INPUT' });
+      }
       if (!env || !env.CUSTOMER_DO) {
         return jsonResponse(503, {
           error: 'CUSTOMER_DO binding is not configured',
@@ -478,19 +582,13 @@ export default {
       return jsonResponse(result.status, result.payload);
     }
 
-    // The delivered artifact. This is the URL the MCP tool hands back.
-    const docMatch = /^\/projects\/([^/]+)\/document\.pdf$/.exec(path);
-    if (docMatch && method === 'GET') {
-      const projectId = decodeURIComponent(docMatch[1]);
-      const stub = projectStub(env, projectId);
-      const response = await stub.fetch(new Request('https://do.internal/document', { method: 'GET' }));
-      return response;
-    }
-
     // /projects/:id/...
     const match = /^\/projects\/([^/]+)(?:\/([a-z]+))?$/.exec(path);
     if (match) {
-      const projectId = decodeURIComponent(match[1]);
+      const projectId = decodePathParam(match[1]);
+      if (projectId === null) {
+        return jsonResponse(400, { error: 'invalid project id encoding', code: 'INVALID_INPUT' });
+      }
       const action = match[2] || '';
 
       if (action === '' && method === 'GET') {
@@ -538,6 +636,18 @@ export default {
             'PAYMENT-REQUIRED': encodeHeader(result.payload.x402),
           });
         }
+        // Bake a short-lived download token into the artifact URL so
+        // the buyer can open it in a browser (see the document route
+        // above). Without a signing secret the URL stays key-gated.
+        if (result.status === 200 && result.payload && result.payload.url) {
+          const secret = downloadSecret(env);
+          if (secret) {
+            const expires = Date.now() + 15 * 60 * 1000;
+            const token = await signDownloadToken(projectId, expires, secret);
+            const separator = result.payload.url.includes('?') ? '&' : '?';
+            result.payload.url = `${result.payload.url}${separator}expires=${expires}&token=${token}`;
+          }
+        }
         return jsonResponse(result.status, result.payload);
       }
 
@@ -573,7 +683,12 @@ async function readJson(request) {
   try {
     const text = await request.text();
     if (!text) return {};
-    return JSON.parse(text);
+    const parsed = JSON.parse(text);
+    // JSON null/arrays/primitives parse fine and then throw on
+    // property reads in dispatch. Treat them as an empty body so the
+    // handlers return their typed 400s instead of a 500.
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    return parsed;
   } catch {
     return {};
   }

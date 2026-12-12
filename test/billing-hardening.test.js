@@ -1,0 +1,590 @@
+/**
+ * Regression tests for the CodeRabbit review on PR #48 (billing core):
+ * delivery side-effect ordering, crash-safe outbox replay, paid-bytes
+ * checkpointing, the credits funding gate, serialized mutations,
+ * retention/cleanup, signed download tokens, and fail-closed auth.
+ * All dry-run or stubbed — no network money movement.
+ */
+
+import { describe, test, expect, afterEach } from "bun:test";
+import { createServer } from "node:http";
+import { createRequire } from "node:module";
+
+const require = createRequire(import.meta.url);
+const projectCore = require("../core/project.js");
+
+const PDF_B64 = btoa("%PDF-1.4 fake");
+const PDF_B64_2 = btoa("%PDF-1.7 other-bytes");
+
+function fakeStorage() {
+  const map = new Map();
+  let alarm = null;
+  return {
+    map,
+    getAlarm: () => alarm,
+    async get(key) { return map.get(key); },
+    async put(key, value) { map.set(key, value); },
+    async delete(key) { map.delete(key); },
+    async setAlarm(at) { alarm = at; },
+    async deleteAlarm() { alarm = null; },
+  };
+}
+
+function fakeBucket() {
+  const objects = new Map();
+  return {
+    objects,
+    async put(key, value) { objects.set(key, value); },
+    async get(key) { return objects.get(key); },
+    async delete(key) { objects.delete(key); },
+  };
+}
+
+function fakeNamespace(env, DOClass) {
+  const instances = new Map();
+  return {
+    instances,
+    idFromName(name) { return String(name); },
+    get(id) {
+      if (!instances.has(id)) {
+        instances.set(id, new DOClass({ storage: fakeStorage() }, env));
+      }
+      const instance = instances.get(id);
+      return { fetch: (request) => instance.fetch(request) };
+    },
+  };
+}
+
+async function httpHarness(envOverrides = {}, opts = {}) {
+  const { ProjectDO, CustomerDO } = await import("../workers/flatwrite-billing/src/project-do.js");
+  const worker = (await import("../workers/flatwrite-billing/src/index.js")).default;
+  const env = { DRY_RUN: "true", PDF_BUCKET: fakeBucket(), ...envOverrides };
+  env.PROJECT_DO = fakeNamespace(env, ProjectDO);
+  env.CUSTOMER_DO = opts.customerNamespace
+    ? opts.customerNamespace(env, CustomerDO)
+    : fakeNamespace(env, CustomerDO);
+  const call = (path, options = {}) => worker.fetch(new Request(`https://billing.test${path}`, {
+    method: options.method || "GET",
+    headers: { "Content-Type": "application/json", ...(options.headers || {}) },
+    body: options.rawBody !== undefined
+      ? options.rawBody
+      : options.body === undefined ? undefined : JSON.stringify(options.body),
+  }), env, {});
+  return { env, call, worker };
+}
+
+async function projectInstance(harness, id) {
+  return harness.env.PROJECT_DO.instances.get(id);
+}
+
+async function sign(raw, secret, t = Math.floor(Date.now() / 1000)) {
+  const key = await crypto.subtle.importKey(
+    "raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"],
+  );
+  const mac = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(`${t}.${raw}`));
+  const hex = [...new Uint8Array(mac)].map((b) => b.toString(16).padStart(2, "0")).join("");
+  return `t=${t},v1=${hex}`;
+}
+
+function checkoutEventRaw({ customerId = "acct_demo", amountTotal = 500, sessionId = "cs_test_x", paymentStatus } = {}) {
+  const session = {
+    id: sessionId, object: "checkout.session", status: "complete",
+    amount_total: amountTotal, currency: "usd",
+    client_reference_id: customerId, customer: "cus_x", payment_intent: "pi_x",
+    metadata: { customer_id: customerId, pack_id: "starter" },
+  };
+  if (paymentStatus !== undefined) session.payment_status = paymentStatus;
+  return JSON.stringify({
+    id: "evt_x", type: "checkout.session.completed",
+    created: Math.floor(Date.now() / 1000), data: { object: session },
+  });
+}
+
+const realFetch = globalThis.fetch;
+afterEach(() => { globalThis.fetch = realFetch; });
+
+describe("delivery ordering and validation", () => {
+  test("a second delivery cannot settle or overwrite the stored bytes", async () => {
+    const { call, env } = await httpHarness();
+    await call("/projects", { method: "POST", body: { id: "ord_1", markdown: "# Hi" } });
+    const first = await call("/projects/ord_1/deliver", { method: "POST", body: { bytesBase64: PDF_B64 } });
+    expect(first.status).toBe(200);
+    const firstBody = await first.json();
+
+    const again = await call("/projects/ord_1/deliver", { method: "POST", body: { bytesBase64: PDF_B64_2 } });
+    expect(again.status).toBe(409);
+    const stored = env.PDF_BUCKET.objects.get("projects/ord_1/document.pdf");
+    expect(new TextDecoder().decode(stored)).toBe("%PDF-1.4 fake");
+    const status = await (await call("/projects/ord_1")).json();
+    expect(status.event.eventId).toBe(firstBody.event.eventId);
+  });
+
+  test("delivery to an abandoned project stores nothing", async () => {
+    const { call, env } = await httpHarness();
+    await call("/projects", { method: "POST", body: { id: "ord_2", markdown: "# Hi" } });
+    await call("/projects/ord_2/abandon", { method: "POST", body: {} });
+    const res = await call("/projects/ord_2/deliver", { method: "POST", body: { bytesBase64: PDF_B64 } });
+    expect(res.status).toBe(409);
+    expect(env.PDF_BUCKET.objects.size).toBe(0);
+  });
+
+  test("delivery without valid PDF bytes is refused and the project stays open", async () => {
+    const { call } = await httpHarness();
+    await call("/projects", { method: "POST", body: { id: "ord_3", markdown: "# Hi" } });
+
+    const missing = await call("/projects/ord_3/deliver", { method: "POST", body: {} });
+    expect(missing.status).toBe(400);
+    const garbage = await call("/projects/ord_3/deliver", {
+      method: "POST", body: { bytesBase64: btoa("not a pdf at all") },
+    });
+    expect(garbage.status).toBe(400);
+
+    const status = await (await call("/projects/ord_3")).json();
+    expect(status.project.state).toBe("OPEN");
+    expect(status.event).toBe(null);
+
+    const ok = await call("/projects/ord_3/deliver", { method: "POST", body: { bytesBase64: PDF_B64 } });
+    expect(ok.status).toBe(200);
+  });
+
+  test("replacement markdown at delivery is metered before pricing", async () => {
+    const { call } = await httpHarness();
+    const opened = await (await call("/projects", {
+      method: "POST", body: { id: "ord_4", markdown: "# Small" },
+    })).json();
+
+    const big = "# Big\n\n" + "word ".repeat(2000);
+    const delivered = await call("/projects/ord_4/deliver", {
+      method: "POST", body: { bytesBase64: PDF_B64, markdown: big, pages: 40 },
+    });
+    expect(delivered.status).toBe(200);
+    const body = await delivered.json();
+    // 40 pages + 1 content pass, at 2c/unit.
+    expect(body.receipt.amount).toBe(82);
+    expect(body.receipt.amount).toBeGreaterThan(opened.estimate.amount);
+    const status = await (await call("/projects/ord_4")).json();
+    expect(status.project.passes).toBe(1);
+    expect(status.project.baseUnits).toBe(40);
+  });
+
+  test("identical markdown at delivery adds no pass", async () => {
+    const { call } = await httpHarness();
+    await call("/projects", { method: "POST", body: { id: "ord_5", markdown: "# Same" } });
+    const delivered = await call("/projects/ord_5/deliver", {
+      method: "POST", body: { bytesBase64: PDF_B64, markdown: "# Same" },
+    });
+    expect(delivered.status).toBe(200);
+    const status = await (await call("/projects/ord_5")).json();
+    expect(status.project.passes).toBe(0);
+  });
+
+  test("serialized mutations: deliver vs abandon cannot interleave", async () => {
+    const { call, env } = await httpHarness();
+    await call("/projects", { method: "POST", body: { id: "ord_6", markdown: "# Race" } });
+    const [delivered, abandoned] = await Promise.all([
+      call("/projects/ord_6/deliver", { method: "POST", body: { bytesBase64: PDF_B64 } }),
+      call("/projects/ord_6/abandon", { method: "POST", body: {} }),
+    ]);
+    expect(delivered.status).toBe(200);
+    expect(abandoned.status).toBe(409);
+    const status = await (await call("/projects/ord_6")).json();
+    expect(status.project.state).toBe("DELIVERED");
+    expect(env.PDF_BUCKET.objects.size).toBe(1);
+  });
+});
+
+describe("the funding gate", () => {
+  test("an unfunded identified account cannot open; a funded one can", async () => {
+    const { call } = await httpHarness({ ALLOW_UNSIGNED_WEBHOOKS: "true" });
+
+    const refused = await call("/projects", {
+      method: "POST", body: { id: "gate_1", markdown: "# Hi", customerId: "acct_unfunded" },
+    });
+    expect(refused.status).toBe(402);
+    expect((await refused.json()).code).toBe("INSUFFICIENT_CREDITS");
+    expect((await call("/projects/gate_1")).status).toBe(404);
+
+    const raw = checkoutEventRaw({ customerId: "acct_demo", paymentStatus: "paid" });
+    const webhook = await call("/webhooks/stripe", { method: "POST", rawBody: raw });
+    expect(webhook.status).toBe(200);
+
+    const opened = await call("/projects", {
+      method: "POST",
+      body: { id: "gate_2", markdown: "# Hi", customerId: "acct_demo", budgetAmount: 500 },
+    });
+    expect(opened.status).toBe(201);
+
+    const raised = await call("/projects/gate_2/budget", {
+      method: "POST", body: { budgetAmount: 600 },
+    });
+    expect(raised.status).toBe(402);
+    const status = await (await call("/projects/gate_2")).json();
+    expect(status.project.budget.amount).toBe(500);
+  });
+
+  test("budgetAmount validation: garbage and Infinity are rejected, not coerced", () => {
+    const quote = { units: 1, amount: 2, ratePerUnit: 2, currency: "USD", formatted: "$0.02" };
+    expect(() => projectCore.openProject({
+      id: "v1", markdown: "# Hi", quote, now: 1000, budgetAmount: "abc",
+    })).toThrow(projectCore.ProjectError);
+    expect(() => projectCore.openProject({
+      id: "v2", markdown: "# Hi", quote, now: 1000, budgetAmount: Infinity,
+    })).toThrow(projectCore.ProjectError);
+    expect(() => projectCore.openProject({
+      id: "v3", markdown: "# Hi", quote, now: 1000, budgetAmount: -5,
+    })).toThrow(projectCore.ProjectError);
+    expect(() => projectCore.openProject({
+      id: "v4", markdown: "# Hi", quote, now: 1000, rail: "X402",
+    })).toThrow(projectCore.ProjectError);
+  });
+
+  test("fractional page counts are estimates, not authoritative", async () => {
+    const { documentComplexityFor } = await import("../workers/flatwrite-billing/src/project-do.js");
+    const fractional = documentComplexityFor("# Hi", 0.5);
+    expect(fractional.pageCountSource).toBe("estimated");
+    const whole = documentComplexityFor("# Hi", 3);
+    expect(whole.pageCountSource).toBe("paginated");
+    expect(whole.counts.pages).toBe(3);
+  });
+});
+
+describe("crash-safe outbox replay", () => {
+  test("a failed Metronome ingest is persisted first and replayed unchanged by the alarm", async () => {
+    const received = [];
+    const stub = createServer((req, res) => {
+      let buf = "";
+      req.on("data", (c) => { buf += c; });
+      req.on("end", () => {
+        received.push(JSON.parse(buf));
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end("{}");
+      });
+    });
+    await new Promise((r) => stub.listen(0, "127.0.0.1", r));
+    const stubPort = stub.address().port;
+
+    try {
+      const harness = await httpHarness({
+        DRY_RUN: "false",
+        // Local fixture: explicit opt-in to the open-API live mode.
+        ALLOW_OPEN_API: "true",
+        METRONOME_API_TOKEN: "test-token",
+        METRONOME_BASE_URL: "http://127.0.0.1:1",
+      });
+      const { call, env } = harness;
+      // Seed the prepaid balance so the funding gate admits the open.
+      await env.CUSTOMER_DO.get(env.CUSTOMER_DO.idFromName("acct_42")).fetch(
+        new Request("https://do.internal/fund", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ customerId: "acct_42", creditId: "cs_seed", amountMinor: 500 }),
+        }),
+      );
+      await call("/projects", {
+        method: "POST", body: { id: "retry_1", markdown: "# Hi", customerId: "acct_42" },
+      });
+      const delivered = await call("/projects/retry_1/deliver", {
+        method: "POST", body: { bytesBase64: PDF_B64 },
+      });
+      expect(delivered.status).toBe(200);
+      const deliveredBody = await delivered.json();
+
+      let status = await (await call("/projects/retry_1")).json();
+      const entry = status.outbox.find((e) => e.rail === "metronome");
+      expect(entry.recorded).toBe(false);
+      expect(entry.customerId).toBe("acct_42");
+      const instance = await projectInstance(harness, "retry_1");
+      expect(instance.state.storage.getAlarm()).not.toBe(null);
+
+      env.METRONOME_BASE_URL = `http://127.0.0.1:${stubPort}`;
+      await instance.alarm();
+
+      expect(received).toHaveLength(1);
+      const event = received[0][0];
+      expect(event.transaction_id).toBe(deliveredBody.event.eventId);
+      expect(event.customer_id).toBe("acct_42");
+      expect(event.properties.project_id).toBe("retry_1");
+
+      status = await (await call("/projects/retry_1")).json();
+      expect(status.outbox.find((e) => e.rail === "metronome").recorded).toBe(true);
+    } finally {
+      await new Promise((r) => stub.close(r));
+    }
+  });
+
+  test("a failed credits spend is replayed by the retry flush", async () => {
+    let spendFails = true;
+    const { call, env } = await httpHarness(
+      { ALLOW_UNSIGNED_WEBHOOKS: "true" },
+      {
+        customerNamespace: (nsEnv, CustomerDO) => {
+          const real = fakeNamespace(nsEnv, CustomerDO);
+          return {
+            instances: real.instances,
+            idFromName: real.idFromName,
+            get(id) {
+              const stub = real.get(id);
+              return {
+                fetch: async (request) => {
+                  if (spendFails && new URL(request.url).pathname.includes("spend")) {
+                    return new Response(JSON.stringify({ error: "ledger unavailable" }), { status: 500 });
+                  }
+                  return stub.fetch(request);
+                },
+              };
+            },
+          };
+        },
+      },
+    );
+
+    const raw = checkoutEventRaw({ customerId: "acct_demo", paymentStatus: "paid" });
+    expect((await call("/webhooks/stripe", { method: "POST", rawBody: raw })).status).toBe(200);
+
+    await call("/projects", {
+      method: "POST", body: { id: "spend_retry", markdown: "# Hi", customerId: "acct_demo" },
+    });
+    const delivered = await call("/projects/spend_retry/deliver", {
+      method: "POST", body: { bytesBase64: PDF_B64 },
+    });
+    expect(delivered.status).toBe(200);
+    const deliveredBody = await delivered.json();
+
+    let credits = await (await call("/customers/acct_demo/credits")).json();
+    expect(credits.customer.spentMinor).toBe(0);
+
+    spendFails = false;
+    const customerNs = env.CUSTOMER_DO;
+    // Drive the retry through the project alarm (also flushes outbox).
+    const instances = env.PROJECT_DO.instances;
+    await instances.get("spend_retry").alarm();
+
+    credits = await (await call("/customers/acct_demo/credits")).json();
+    expect(credits.customer.spentMinor).toBe(deliveredBody.event.amount);
+    expect(customerNs.instances.size).toBeGreaterThan(0);
+  });
+});
+
+describe("x402 settlement integrity", () => {
+  test("non-USD projects are refused before any x402 challenge", async () => {
+    const { call } = await httpHarness({ CURRENCY: "EUR" });
+    await call("/projects", {
+      method: "POST", body: { id: "xcur_1", markdown: "# Hi", rail: "x402" },
+    });
+    const res = await call("/projects/xcur_1/deliver", {
+      method: "POST", body: { bytesBase64: PDF_B64 },
+    });
+    expect(res.status).toBe(400);
+    expect((await res.json()).error).toContain("USD-only");
+  });
+
+  test("a facilitator response without a transaction id is not a settlement", async () => {
+    const { createX402Adapter } = await import("../workers/flatwrite-billing/src/project-do.js");
+    globalThis.fetch = async () => new Response("not json", { status: 200 });
+    const adapter = createX402Adapter({
+      DRY_RUN: "false", X402_FACILITATOR_URL: "http://facilitator.test",
+    });
+    const settled = await adapter.settle({ paymentHeader: btoa(JSON.stringify({})), requirements: {} });
+    expect(settled.ok).toBe(false);
+
+    globalThis.fetch = async () => new Response(JSON.stringify({ success: true, transaction: "tx_1" }), { status: 200 });
+    const ok = await adapter.settle({ paymentHeader: btoa(JSON.stringify({})), requirements: {} });
+    expect(ok.ok).toBe(true);
+    expect(ok.transaction).toBe("tx_1");
+  });
+
+  test("a paid delivery resumes from its checkpoint without settling twice", async () => {
+    let settleCalls = 0;
+    let piCalls = 0;
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes("facilitator.test/settle")) {
+        settleCalls++;
+        return new Response(JSON.stringify({ success: true, transaction: "tx_abc" }), { status: 200 });
+      }
+      if (u.includes("api.stripe.com/v1/payment_intents")) {
+        piCalls++;
+        return new Response(JSON.stringify({ id: "pi_abc" }), { status: 200 });
+      }
+      return realFetch(url);
+    };
+
+    const bucket = fakeBucket();
+    let putFails = true;
+    const realPut = bucket.put.bind(bucket);
+    bucket.put = async (key, value, opts) => {
+      if (putFails) throw new Error("r2 unavailable");
+      return realPut(key, value, opts);
+    };
+
+    const { call } = await httpHarness({
+      DRY_RUN: "false",
+      // Local fixture: explicit opt-in to the open-API live mode.
+      ALLOW_OPEN_API: "true",
+      X402_DEPOSIT_ADDRESS: "0xdeposit",
+      X402_FACILITATOR_URL: "http://facilitator.test",
+      STRIPE_SECRET_KEY: "sk_test_fake",
+      PDF_BUCKET: bucket,
+    });
+    await call("/projects", {
+      method: "POST", body: { id: "xres_1", markdown: "# Hi", rail: "x402" },
+    });
+
+    const proof = btoa(JSON.stringify({ proof: 1 }));
+    const first = await call("/projects/xres_1/deliver", {
+      method: "POST", body: { bytesBase64: PDF_B64, payment: proof },
+    });
+    expect(first.status).toBe(500);
+    expect(settleCalls).toBe(1);
+
+    putFails = false;
+    const second = await call("/projects/xres_1/deliver", {
+      method: "POST", body: { bytesBase64: PDF_B64, payment: proof },
+    });
+    expect(second.status).toBe(200);
+    expect(settleCalls).toBe(1);
+    expect(piCalls).toBe(1);
+  });
+});
+
+describe("retention and cleanup", () => {
+  test("delivered projects purge bytes and markdown at retention; the event stays", async () => {
+    const harness = await httpHarness({ PDF_RETENTION_MS: "1000" });
+    const { call, env } = harness;
+    await call("/projects", {
+      method: "POST", body: { id: "ret_1", markdown: "# Secret draft" },
+    });
+    await call("/projects/ret_1/deliver", { method: "POST", body: { bytesBase64: PDF_B64 } });
+    expect(env.PDF_BUCKET.objects.size).toBe(1);
+
+    const instance = env.PROJECT_DO.instances.get("ret_1");
+    const project = await instance.load();
+    await instance.save({ ...project, deliveredAt: Date.now() - 100000 });
+    await instance.alarm();
+
+    expect(env.PDF_BUCKET.objects.size).toBe(0);
+    const status = await (await call("/projects/ret_1?include=markdown")).json();
+    expect(status.markdown).toBe("");
+    expect(status.event).not.toBe(null);
+    const doc = await call("/projects/ret_1/document.pdf");
+    expect(doc.status).toBe(404);
+  });
+
+  test("a failed bucket delete keeps the cleanup record and retries", async () => {
+    const harness = await httpHarness({ PDF_RETENTION_MS: "1000" });
+    const { call, env } = harness;
+    await call("/projects", {
+      method: "POST", body: { id: "ret_2", markdown: "# Draft" },
+    });
+    await call("/projects/ret_2/deliver", { method: "POST", body: { bytesBase64: PDF_B64 } });
+
+    const instance = env.PROJECT_DO.instances.get("ret_2");
+    const project = await instance.load();
+    await instance.save({ ...project, deliveredAt: Date.now() - 100000 });
+
+    let deleteFails = true;
+    const bucket = env.PDF_BUCKET;
+    const realDelete = bucket.delete.bind(bucket);
+    bucket.delete = async (key) => {
+      if (deleteFails) throw new Error("r2 delete failed");
+      return realDelete(key);
+    };
+
+    await instance.alarm();
+    // Record retained, alarm re-armed, bytes not served for a purged doc.
+    expect(instance.state.storage.map.has("pdf")).toBe(true);
+    expect(instance.state.storage.getAlarm()).not.toBe(null);
+
+    deleteFails = false;
+    await instance.alarm();
+    expect(instance.state.storage.map.has("pdf")).toBe(false);
+    expect(env.PDF_BUCKET.objects.size).toBe(0);
+  });
+});
+
+describe("customer ledger serialization", () => {
+  test("parallel funds for one customer both land", async () => {
+    const { CustomerDO } = await import("../workers/flatwrite-billing/src/project-do.js");
+    const env = {};
+    const stub = new CustomerDO({ storage: fakeStorage() }, env);
+    const fund = (creditId, amountMinor) => stub.fetch(new Request("https://do.internal/fund", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ customerId: "acct_par", creditId, amountMinor }),
+    }));
+    const [a, b] = await Promise.all([fund("cs_1", 500), fund("cs_2", 200)]);
+    expect(a.status).toBe(200);
+    expect(b.status).toBe(200);
+    const status = await (await stub.fetch(
+      new Request("https://do.internal/status?customerId=acct_par"),
+    )).json();
+    expect(status.customer.grantedMinor).toBe(700);
+    expect(status.customer.grants).toHaveLength(2);
+  });
+});
+
+describe("auth hardening", () => {
+  test("live mode without an API key fails closed on protected routes", async () => {
+    const { call } = await httpHarness({ DRY_RUN: "false", API_KEY: undefined });
+    expect((await call("/health")).status).toBe(200);
+    expect((await call("/pricing")).status).toBe(200);
+    const res = await call("/projects", { method: "POST", body: { id: "x1", markdown: "# Hi" } });
+    expect(res.status).toBe(503);
+    expect((await res.json()).code).toBe("NOT_CONFIGURED");
+  });
+
+  test("unsigned webhooks need the explicit opt-in", async () => {
+    const raw = checkoutEventRaw({ paymentStatus: "paid" });
+    const closed = await httpHarness({ STRIPE_WEBHOOK_SECRET: undefined });
+    const refused = await closed.call("/webhooks/stripe", { method: "POST", rawBody: raw });
+    expect(refused.status).toBe(503);
+
+    const open = await httpHarness({ STRIPE_WEBHOOK_SECRET: undefined, ALLOW_UNSIGNED_WEBHOOKS: "true" });
+    const accepted = await open.call("/webhooks/stripe", { method: "POST", rawBody: raw });
+    expect(accepted.status).toBe(200);
+    expect((await accepted.json()).verified).toBe(false);
+  });
+
+  test("a session with no payment_status funds nothing", async () => {
+    const { call } = await httpHarness({
+      STRIPE_WEBHOOK_SECRET: "whsec_testsecret", ALLOW_UNSIGNED_WEBHOOKS: "true",
+    });
+    const raw = checkoutEventRaw({}); // no payment_status at all
+    const signature = await sign(raw, "whsec_testsecret");
+    const res = await call("/webhooks/stripe", {
+      method: "POST", rawBody: raw, headers: { "Stripe-Signature": signature },
+    });
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.handled).toBe(false);
+    expect(body.reason).toBe("payment_not_paid");
+    const credits = await (await call("/customers/acct_demo/credits")).json();
+    expect(credits.customer.balanceMinor).toBe(0);
+  });
+
+  test("the delivered URL carries a working expiring download token", async () => {
+    const { call } = await httpHarness({
+      API_KEY: "secret-key", PUBLIC_BASE_URL: "https://billing.test",
+    });
+    const key = { "X-Api-Key": "secret-key" };
+    await call("/projects", { method: "POST", body: { id: "tok_1", markdown: "# Hi" }, headers: key });
+    const delivered = await call("/projects/tok_1/deliver", {
+      method: "POST", body: { bytesBase64: PDF_B64 }, headers: key,
+    });
+    expect(delivered.status).toBe(200);
+    const body = await delivered.json();
+    expect(body.url).toContain("token=");
+
+    const noKey = await call("/projects/tok_1/document.pdf");
+    expect(noKey.status).toBe(401);
+
+    const viaWorker = await call(new URL(body.url).pathname + new URL(body.url).search);
+    expect(viaWorker.status).toBe(200);
+    expect(viaWorker.headers.get("content-type")).toBe("application/pdf");
+
+    const tampered = await call(
+      new URL(body.url).pathname + new URL(body.url).search.replace(/token=[0-9a-f]+/, `token=${"0".repeat(64)}`),
+    );
+    expect(tampered.status).toBe(401);
+  });
+});

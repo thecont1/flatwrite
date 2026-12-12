@@ -539,7 +539,10 @@ describe("billing worker — DRY_RUN, no credentials", () => {
       body: JSON.stringify(body || {}),
     }));
 
-    await post("/open", { id: "w_3", markdown: "# Hi" });
+    // Opened already overdue (now=0 + default TTL is in 1970): the
+    // alarm only expires a project whose deadline has actually
+    // passed, because retry wake-ups fire the same alarm early.
+    await post("/open", { id: "w_3", markdown: "# Hi", now: 0 });
     expect(storage.getAlarm()).not.toBe(null);
 
     await stub.alarm();

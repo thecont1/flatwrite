@@ -30,7 +30,7 @@
  */
 
 import { createServer } from 'node:http';
-import { ProjectDO, CustomerDO } from '../workers/flatwrite-billing/src/project-do.js';
+import { ProjectDO, CustomerDO, isDryRun } from '../workers/flatwrite-billing/src/project-do.js';
 import worker from '../workers/flatwrite-billing/src/index.js';
 
 const DEFAULT_PORT = 8789;
@@ -97,6 +97,9 @@ export function createBillingService(env = {}) {
     STRIPE_WEBHOOK_SECRET: process.env.STRIPE_WEBHOOK_SECRET,
     STRIPE_CHECKOUT_SUCCESS_URL: process.env.STRIPE_CHECKOUT_SUCCESS_URL,
     STRIPE_CHECKOUT_CANCEL_URL: process.env.STRIPE_CHECKOUT_CANCEL_URL,
+    ALLOW_OPEN_API: process.env.FLATWRITE_ALLOW_OPEN_API,
+    ALLOW_UNSIGNED_WEBHOOKS: process.env.FLATWRITE_ALLOW_UNSIGNED_WEBHOOKS,
+    DOWNLOAD_TOKEN_SECRET: process.env.FLATWRITE_DOWNLOAD_TOKEN_SECRET,
     X402_DEPOSIT_ADDRESS: process.env.X402_DEPOSIT_ADDRESS,
     RATE_PER_UNIT_MINOR: process.env.RATE_PER_UNIT_MINOR,
     CURRENCY: process.env.CURRENCY,
@@ -112,7 +115,7 @@ export function createBillingService(env = {}) {
     for await (const chunk of req) chunks.push(chunk);
     const body = chunks.length ? Buffer.concat(chunks) : undefined;
 
-    const url = new URL(req.url, 'http://localhost');
+    const url = new URL(req.url, `http://127.0.0.1:${server.address()?.port || DEFAULT_PORT}`);
     const request = new Request(url.toString(), {
       method: req.method,
       headers: Object.fromEntries(
@@ -154,11 +157,23 @@ if (invokedDirectly) {
   const portArg = process.argv.indexOf('--port');
   const port = portArg !== -1 ? Number(process.argv[portArg + 1]) : DEFAULT_PORT;
   const server = createBillingService();
-  server.listen(port, () => {
+  // Fail closed at startup, not per request: a live local service with
+  // no API key is an unauthenticated billing endpoint on whatever
+  // network this machine is on (conference Wi-Fi, say). Dry-run or an
+  // explicit FLATWRITE_ALLOW_OPEN_API=true opt-in may start open.
+  const live = !isDryRun(server.runtimeEnv);
+  if (live && !server.runtimeEnv.API_KEY && server.runtimeEnv.ALLOW_OPEN_API !== 'true') {
+    process.stderr.write(
+      'refusing to start live without FLATWRITE_BILLING_API_KEY '
+      + '(set it, or set FLATWRITE_ALLOW_OPEN_API=true for an explicitly open local run)\n',
+    );
+    process.exit(1);
+  }
+  // Loopback only: the MCP tools and the presenter are on this machine.
+  server.listen(port, '127.0.0.1', () => {
     // The artifact URL the MCP tool hands back points here unless the
     // deployment publishes one of its own.
     server.runtimeEnv.PUBLIC_BASE_URL = process.env.PUBLIC_BASE_URL || `http://127.0.0.1:${port}`;
-    const live = String(server.runtimeEnv.DRY_RUN).toLowerCase() === 'false';
     process.stdout.write(
       `flatwrite billing service listening on http://127.0.0.1:${port} (${live ? 'LIVE — Stripe/Metronome' : 'DRY_RUN'})\n`,
     );

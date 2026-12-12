@@ -142,6 +142,44 @@ function requirePositive(value, label) {
 }
 
 /**
+ * Validate a budget amount (minor units) the same way everywhere:
+ * non-finite or negative input is rejected, never silently coerced.
+ * Coercion turned "abc" into a zero budget and 1e999 into an
+ * unbounded one whose JSON rendering was null.
+ */
+function requireBudgetAmount(value) {
+  const amount = Math.floor(Number(value));
+  if (!Number.isFinite(amount) || amount < 0) {
+    throw new ProjectError('INVALID_INPUT', 'budgetAmount must be a non-negative integer (minor units)');
+  }
+  return amount;
+}
+
+/** The two rails a project may settle on. Anything else is a typo, not a rail. */
+const RAILS = ['metronome', 'x402'];
+
+function requireRail(value) {
+  if (value == null || value === '') return 'metronome';
+  if (!RAILS.includes(value)) {
+    throw new ProjectError('INVALID_INPUT', `rail must be one of: ${RAILS.join(', ')}`);
+  }
+  return value;
+}
+
+function plainStyle(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
+  return { ...value };
+}
+
+function mergeStyle(base, patch) {
+  const next = { ...plainStyle(base) };
+  for (const [key, value] of Object.entries(plainStyle(patch))) {
+    if (value !== undefined) next[key] = value;
+  }
+  return next;
+}
+
+/**
  * Validate and normalise a quote. The quote comes from core/meter.js —
  * `units` is complexity, `amount` is integer minor units.
  */
@@ -243,7 +281,9 @@ function getBillableEvent(project) {
  * @param {number} [options.ttlMs=86400000]
  * @param {string} [options.customerId='anonymous']
  * @param {string} [options.rendererVersion='1']
- * @param {string} [options.rail='metronome']
+ * @param {string} [options.rail='metronome'] - 'metronome' or 'x402'
+ * @param {object} [options.style] - initial effective style, merged
+ *                                   with every later pass's style
  * @returns {object} the new project
  */
 function openProject(options) {
@@ -258,7 +298,7 @@ function openProject(options) {
   const rate = estimate.ratePerUnit;
   const budgetAmount = opts.budgetAmount == null
     ? DEFAULT_BUDGET_MINOR_UNITS
-    : Math.max(0, Math.floor(Number(opts.budgetAmount) || 0));
+    : requireBudgetAmount(opts.budgetAmount);
   // A free rate has no money limit, so the budget is unlimited in units.
   const budgetUnits = rate > 0 ? meter.roundUnits(budgetAmount / rate) : null;
 
@@ -276,7 +316,11 @@ function openProject(options) {
     customerId: typeof opts.customerId === 'string' && opts.customerId.trim()
       ? opts.customerId.trim()
       : 'anonymous',
-    rail: typeof opts.rail === 'string' && opts.rail ? opts.rail : 'metronome',
+    rail: requireRail(opts.rail),
+    // The style supplied at open, merged with every later pass's style.
+    // Delivery renders with this effective style unless a call overrides
+    // it — the billed PDF must be the document that was checked.
+    style: plainStyle(opts.style),
     rendererVersion: typeof opts.rendererVersion === 'string' && opts.rendererVersion
       ? opts.rendererVersion
       : DEFAULT_RENDERER_VERSION,
@@ -327,16 +371,19 @@ function openProject(options) {
  * Record one iteration pass.
  *
  * Increments the pass counters and the running total. Nothing is
- * billed. When the project passes its allowance, the returned
- * `reQuote` is a NEW CEILING that the agent must accept before the
- * project can be delivered — it is never a bill.
+ * billed. A pass that would take the running total past the budget
+ * is refused with BUDGET_EXCEEDED — raise the budget or deliver.
  *
  * @param {object} project
  * @param {object} options
  * @param {'style'|'content'} options.kind
+ * @param {object} [options.document] - measured complexity of the
+ *                                      document as laid out ({units})
+ * @param {object} [options.style] - style patch, merged into the
+ *                                   project's effective style
  * @param {number} [options.now] - epoch ms; when given, an expired
  *                                 project is rejected
- * @returns {{ project: object, reQuote?: object }}
+ * @returns {{ project: object }}
  */
 function recordPass(project, options) {
   const opts = options && typeof options === 'object' ? options : {};
@@ -360,17 +407,19 @@ function recordPass(project, options) {
   };
   const passes = project.passes + 1;
 
-  // A CONTENT pass can change the document itself — more pages, more
-  // table rows, more images. The document's complexity is therefore
-  // RE-PRICED on every content pass, using the complexity the caller
-  // measured from the new markdown. Only a style pass carries nothing but
-  // its own iteration cost, because the text did not change.
+  // A pass supplies the complexity measured from the document AS LAID
+  // OUT for that pass. A content pass re-prices because the text changed.
+  // A style pass does not re-price the content — but its layout is
+  // authoritative for the page term: a style change that takes the
+  // document from 2 pages to 20 must move the page contribution, or
+  // delivery bills for a document nobody laid out. So whenever a caller
+  // supplies measured document units, they become the document base for
+  // either kind; the pass's own weight is what differs.
   //
   // Without this, an agent could add a hundred pages in the first content
   // pass and pay for the two pages it started with.
   const documentUnits = (
-    kind === PASS_KINDS.CONTENT
-    && opts.document
+    opts.document
     && Number.isFinite(Number(opts.document.units))
   )
     ? meter.roundUnits(Number(opts.document.units))
@@ -414,6 +463,7 @@ function recordPass(project, options) {
     ...project,
     units,
     baseUnits: documentUnits,
+    style: mergeStyle(project.style, opts.style),
     counters,
     passes,
     pendingLedger,
@@ -441,10 +491,7 @@ function raiseBudget(project, options) {
     }
   }
 
-  const amount = Math.floor(Number(opts.budgetAmount));
-  if (!Number.isFinite(amount) || amount < 0) {
-    throw new ProjectError('INVALID_INPUT', 'budgetAmount must be a non-negative integer (minor units)');
-  }
+  const amount = requireBudgetAmount(opts.budgetAmount);
   if (amount < project.budget.amount) {
     throw new ProjectError(
       'INVALID_INPUT',
@@ -464,16 +511,6 @@ function raiseBudget(project, options) {
   };
 }
 
-/**
- * Accept a pending re-quote, raising the ceiling the agent committed to.
- * The project stays OPEN; the agent may keep iterating inside the new
- * ceiling.
- *
- * @param {object} project
- * @param {object} [options]
- * @param {number} [options.now]
- * @returns {object} the new project
- */
 /**
  * Deliver the project. This is the ONLY billable transition.
  *
