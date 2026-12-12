@@ -179,6 +179,17 @@ function checkEmbeddedFonts(pdfPath) {
 function markdownToPlainText(markdown) {
   let text = String(markdown || '');
   text = text.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '');       // frontmatter
+  /* Literal code (fenced blocks and inline spans) is page text exactly
+     as written: a fenced `<widget>` must stay expected text, not be
+     erased by the raw-HTML pass below. Park code content behind
+     placeholders before any syntax stripping, restore it at the end. */
+  const codeSegments = [];
+  const park = (literal) => {
+    codeSegments.push(literal);
+    return `\uE000${codeSegments.length - 1}\uE001`;
+  };
+  text = text.replace(/```[^\n]*\n([\s\S]*?)(?:\n```|$)/g, (_m, literal) => park(literal));
+  text = text.replace(/`([^`\n]+)`/g, (_m, literal) => park(literal));
   /* FlatWrite's own directives never reach the page: the column-width
      comment is consumed before rendering and the break tags become
      layout elements. They are not text, so they must not count as
@@ -186,25 +197,34 @@ function markdownToPlainText(markdown) {
      uses the very conventions the skill recommends. */
   text = text.replace(/<!--[\s\S]*?-->/g, ' ');                      // fw-cols and friends
   text = text.replace(/<\/?fw-[a-z-]+\b[^>]*>/g, ' ');              // fw-break, fw-pagebreak, fw-hl
-  text = text.replace(/```[^\n]*\n?/g, ' ');                          // fence markers
   text = text.replace(/<\/?[a-zA-Z][^>]*>/g, ' ');                    // raw HTML
   text = text.replace(/!\[([^\]]*)\]\((?:[^()]|\([^()]*\))*\)/g, ' ');   // images: alt text is not page text when the image renders (destination may contain parentheses)
   text = text.replace(/\[([^\]]*)\]\((?:[^()]|\([^()]*\))*\)/g, '$1');   // links → label
   text = text.replace(/^\s{0,3}\|?[\s:|-]+\|\s*$/gm, ' ');           // table rules
-  text = text.replace(/[|`*_~>#]/g, ' ');                              // inline syntax
+  /* Emphasis/strikethrough markers are REMOVED, not blanked: blanking
+     splits `**bold**.` into `bold` + `.` while the PDF carries the
+     single token `bold.`. Structural characters (|, #, >) separate
+     words, so they still become spaces. */
+  text = text.replace(/[*_~]/g, '');
+  text = text.replace(/[`|>#]/g, ' ');
   text = text.replace(/^\s*[-+]\s+/gm, ' ');                          // bullet markers
   text = text.replace(/^\s*\d+[.)]\s+/gm, ' ');                       // ordered markers
   text = text.replace(/^\s*>\s?/gm, ' ');                             // quote markers
+  text = text.replace(/\uE000(\d+)\uE001/g, (_m, i) => codeSegments[Number(i)] ?? '');
   return text;
 }
 
 /**
  * Strip the punctuation that carries markdown meaning, so the source side
  * and the extracted side are compared on words rather than on syntax. The
- * same treatment is applied to both sides.
+ * same treatment is applied to both sides. Emphasis markers are removed
+ * outright (keeping `bold.` one token); structural characters become
+ * separators.
  */
 function stripInlineSyntax(text) {
-  return String(text || '').replace(/[`*_~>#\[\]()|]/g, ' ');
+  return String(text || '')
+    .replace(/[*_~]/g, '')
+    .replace(/[`>#\[\]()|]/g, ' ');
 }
 
 function normalizeWords(text) {
@@ -366,6 +386,8 @@ function main() {
   if (ok) return 0;
   return mode === 'report' ? 0 : 1;
 }
+
+export { markdownToPlainText, normalizeWords };
 
 const invokedDirectly = process.argv[1] &&
   pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;

@@ -220,6 +220,7 @@ function computedStyleFor(element) {
         fontStyle: "normal",
         fontSize: "16px",
         lineHeight: "normal",
+        display: "block",
         paddingTop: "0px",
         paddingBottom: "0px",
         paddingLeft: "0px",
@@ -231,6 +232,7 @@ function computedStyleFor(element) {
     fontStyle: pick("font-style", inherited.fontStyle),
     fontSize: pick("font-size", inherited.fontSize),
     lineHeight: pick("line-height", inherited.lineHeight),
+    display: pick("display", inherited.display),
     paddingTop: pick("padding-top", inherited.paddingTop),
     paddingBottom: pick("padding-bottom", inherited.paddingBottom),
     paddingLeft: pick("padding-left", inherited.paddingLeft),
@@ -340,6 +342,10 @@ describe("layout report + PDF lint", () => {
     expect(finding).toBeDefined();
     expect(finding.severity).toBe("error");
     expect(finding.message).toContain("italic");
+    // Missing italic face = unverified coverage, not proven fallback:
+    // the browser may synthesize oblique from the bundled roman face.
+    expect(finding.message).toContain("unverified");
+    expect(finding.message).not.toContain("fell back to a system font");
   });
 
   test("WEIGHT_NOT_COVERED: a weight no bundled face covers is a mismatch, not a fallback", () => {
@@ -376,6 +382,21 @@ describe("layout report + PDF lint", () => {
     );
 
     const result = lintLayoutReport(buildReport(html));
+    expect(codesOf(result)).not.toContain("FALLBACK_FONT");
+  });
+
+  test("a display:none top-level block is excluded entirely (runs and fullText fallback)", () => {
+    const html = documentHtml(
+      page(
+        '<p style="font-family: Lora; font-weight: 400; top:0px;left:0px;width:500px;height:20px">Visible</p>' +
+        '<p style="display: none; font-family: Helvetica; font-weight: 400; top:30px;left:0px;width:500px;height:20px">Hidden system text</p>'
+      )
+    );
+
+    const report = buildReport(html);
+    expect(report.pages[0].blocks).toHaveLength(1);
+    expect(report.pages[0].blocks[0].text).toBe("Visible");
+    const result = lintLayoutReport(report);
     expect(codesOf(result)).not.toContain("FALLBACK_FONT");
   });
 

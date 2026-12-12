@@ -391,7 +391,7 @@ function applyFlatWritePageBreaks(markdown, engineKey) {
     const source = stripUnclosedFwTags(segment, 'fw-pagebreak');
     return source.replace(
       /<fw-pagebreak\b([^>\r\n]*)\/?\s*>(?:\s*<\/fw-pagebreak\s*>)?/gi,
-      () => (isPaged ? '<div class="fw-pagebreak" aria-hidden="true"></div>' : ''),
+      () => (isPaged ? '\n\n<div class="fw-pagebreak" aria-hidden="true"></div>\n\n' : ''),
     );
   });
 }

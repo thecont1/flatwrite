@@ -240,7 +240,14 @@ function extractDocumentCss(headHtml) {
 
 function pinEngineScript(head, engine) {
   if (engine.key !== 'pagedjs') return head;
-  const pinned = `<script src="${engine.script}" defer></script>`;
+  /* Completion signal: the pinned Paged.js 0.4.3 polyfill awaits
+     `window.PagedConfig.after(done)` after `previewer.preview`
+     resolves (verified in the pinned dist). Registering it before
+     the engine script loads lets the pipeline wait for pagination
+     to be DONE, not merely stable for a few hundred ms. */
+  const hook = '<script>window.PagedConfig = Object.assign({}, window.PagedConfig, '
+    + '{ after: function () { window.__fwPagedDone = true; } });</script>';
+  const pinned = hook + `<script src="${engine.script}" defer></script>`;
   const replaced = head.replace(
     /<script src="[^"]*pagedjs[^"]*"[^>]*>\s*<\/script>/,
     pinned
@@ -248,8 +255,12 @@ function pinEngineScript(head, engine) {
   if (replaced === head) {
     /* The render head may already carry the pinned URL — the inventory
      * pins it now — or no engine script at all. Either is fine; only a
-     * stale URL is worth rewriting. */
-    if (/pagedjs@/.test(String(head || ''))) return head;
+     * stale URL is worth rewriting. The completion hook still goes in
+     * ahead of the engine script the head already carries. */
+    if (/pagedjs@/.test(String(head || ''))) {
+      if (String(head).includes('__fwPagedDone')) return head;
+      return head.replace(/(<script src="[^"]*pagedjs@[^"]*"[^>]*>)/, hook + '$1');
+    }
     throw new Error(`Could not pin the Paged.js script URL (no Paged.js <script> in the render head)`);
   }
   return replaced;
@@ -257,20 +268,60 @@ function pinEngineScript(head, engine) {
 
 /**
  * The renderer fetches resources the markdown references. That is a
- * deliberate product behaviour for http(s) (a document may embed a
- * remote image), but local-file access is not: `file:` URLs would
- * read host files into the delivered PDF. Block everything except
- * http/https and the inert schemes a rendered page legitimately
- * uses (data:, blob:, about:).
+ * deliberate product behaviour for public http(s) (a document may
+ * embed a remote image), but neither local-file access nor private
+ * network destinations are: `file:` would read host files into the
+ * delivered PDF, and a loopback/private/link-local http(s) target
+ * would make the render host call its own internal endpoints.
+ * Block non-web schemes outright, and IP-literal (or localhost)
+ * destinations in loopback/private/link-local/CGNAT ranges.
+ * Residual (deployment responsibility, contract section 10): DNS
+ * names resolving to private addresses and redirects — an
+ * in-process check cannot pin the connection IP; egress filtering
+ * must enforce the boundary outside this process.
  */
+function isPrivateIpLiteral(hostname) {
+  const host = String(hostname || '').replace(/^\[|\]$/g, '').toLowerCase();
+  if (host === 'localhost' || host.endsWith('.localhost')) return true;
+  const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (v4) {
+    const [a, b] = [Number(v4[1]), Number(v4[2])];
+    if (a === 10 || a === 127 || a === 0) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    return false;
+  }
+  if (host.includes(':')) {
+    if (host === '::1' || host === '::') return true;
+    const firstHextet = host.split(':')[0];
+    const first = firstHextet === '' ? 0 : parseInt(firstHextet, 16);
+    if (first >= 0xfe80 && first <= 0xfebf) return true; // link-local fe80::/10
+    if ((first & 0xfe00) === 0xfc00) return true; // unique-local fc00::/7
+    const mapped = /::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(host);
+    if (mapped) return isPrivateIpLiteral(mapped[1]);
+    return false;
+  }
+  return false;
+}
+
 export function isBlockedRenderUrl(url) {
+  let parsed;
   try {
-    const protocol = new URL(String(url)).protocol;
-    return !(protocol === 'http:' || protocol === 'https:' || protocol === 'data:'
-      || protocol === 'blob:' || protocol === 'about:');
+    parsed = new URL(String(url));
   } catch {
     return true;
   }
+  const protocol = parsed.protocol;
+  if (!(protocol === 'http:' || protocol === 'https:' || protocol === 'data:'
+    || protocol === 'blob:' || protocol === 'about:')) {
+    return true;
+  }
+  if ((protocol === 'http:' || protocol === 'https:') && isPrivateIpLiteral(parsed.hostname)) {
+    return true;
+  }
+  return false;
 }
 
 /** Abort blocked-scheme subresource loads on a page about to render. */
@@ -410,6 +461,14 @@ export async function renderPdf(options) {
   let snapshot;
   let report;
   let pdfBuffer = null;
+  /* One total deadline for the whole render: every phase draws from
+     the same budget instead of restarting a full timeout per wait,
+     so a caller-selected timeout bounds the browser's lifetime. */
+  const timeoutMs = Number.isFinite(Number(options.timeout)) && Number(options.timeout) > 0
+    ? Number(options.timeout)
+    : 120000;
+  const deadline = Date.now() + timeoutMs;
+  const remainingMs = () => Math.max(250, deadline - Date.now());
   try {
     context = await browser.newContext();
     page = await context.newPage();
@@ -420,17 +479,27 @@ export async function renderPdf(options) {
       await page.waitForFunction(
         () => window.__fwVivlReady === true || window.__fwVivlError,
         null,
-        { timeout: options.timeout }
+        { timeout: remainingMs() }
       );
       const vivlError = await page.evaluate(() => window.__fwVivlError);
       if (vivlError) throw new Error('Vivliostyle failed to load the document: ' + vivlError);
-      await page.waitForSelector('[data-vivliostyle-page-container]', { timeout: options.timeout });
+      await page.waitForSelector('[data-vivliostyle-page-container]', { timeout: remainingMs() });
     } else {
-      await page.waitForSelector('.pagedjs_pages > .pagedjs_page', { timeout: options.timeout });
+      await page.waitForSelector('.pagedjs_pages > .pagedjs_page', { timeout: remainingMs() });
+      /* Pagination COMPLETE, not merely stable: the pinned polyfill
+         awaits PagedConfig.after(done) once preview resolves (hook
+         registered in pinEngineScript). Without this gate a page
+         added after the stability window would leave the layout
+         report and the printed snapshot counting different sets. */
+      await page.waitForFunction(
+        () => window.__fwPagedDone === true,
+        null,
+        { timeout: remainingMs() }
+      );
     }
     /* Let the engine settle: the page count must stop changing before the
        snapshot is taken, otherwise the report and the PDF disagree. */
-    await waitForStablePageCount(page, engineKey, options.timeout);
+    await waitForStablePageCount(page, engineKey, remainingMs());
 
     await page.addScriptTag({ content: fs.readFileSync(path.join(ROOT, 'core/print-snapshot.js'), 'utf8') });
     await page.addScriptTag({ content: fs.readFileSync(path.join(ROOT, 'core/layout-report.js'), 'utf8') });

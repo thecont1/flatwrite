@@ -2322,7 +2322,11 @@
       return source.replace(
         /<fw-pagebreak\b([^>\r\n]*)\/?\s*>(?:\s*<\/fw-pagebreak\s*>)?/gi,
         function () {
-          return isPaged ? '<div class="fw-pagebreak" aria-hidden="true"></div>' : "";
+          /* Blank-line isolation: a bare <div> here interrupts the
+             paragraph and turns following Markdown (a heading on the
+             next line) into literal text. Block boundaries on both
+             sides keep the break effective without eating prose. */
+          return isPaged ? '\n\n<div class="fw-pagebreak" aria-hidden="true"></div>\n\n' : "";
         }
       );
     });

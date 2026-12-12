@@ -43,6 +43,21 @@ import { renderPdf } from './render-pdf.mjs';
 
 const DEFAULT_PORT = 8788;
 const MAX_MARKDOWN_BYTES = 2 * 1024 * 1024;
+const DEFAULT_RENDER_TIMEOUT_MS = 30000;
+const MAX_RENDER_TIMEOUT_MS = 120000;
+
+/**
+ * A caller may ask for a longer render, within limits: only a
+ * finite positive number counts, the service default applies
+ * otherwise, and the effective value is capped so one request
+ * cannot hold a Chromium (and its slot) indefinitely. renderPdf
+ * enforces the value as ONE total deadline across all phases.
+ */
+export function sanitizeRenderTimeout(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return DEFAULT_RENDER_TIMEOUT_MS;
+  return Math.min(n, MAX_RENDER_TIMEOUT_MS);
+}
 
 function parseArgs(argv) {
   const options = { port: DEFAULT_PORT };
@@ -168,7 +183,7 @@ export function createRenderService() {
         marginsLR: body.marginsLR,
         marginsTB: body.marginsTB,
         footer: body.footer,
-        timeout: body.timeout || 30000,
+        timeout: sanitizeRenderTimeout(body.timeout),
         write: false,
         layoutOnly: path === '/layout',
       });

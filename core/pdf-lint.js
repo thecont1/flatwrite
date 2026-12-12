@@ -96,9 +96,12 @@ function fontReasonMessage(issue) {
     case 'family-not-bundled':
       return `${family} is not a bundled font family, so the browser fell back to a system font`;
     case 'no-bundled-italic-face':
-      return `no bundled ${family} face is italic, so the italic run fell back to a system font`;
+      // No italic face was declared for the family. That establishes
+      // unverified coverage, not a proven system-font fallback: the
+      // browser may synthesize oblique from the bundled roman face.
+      return `no bundled ${family} face is italic, so italic coverage is unverified`;
     case 'no-bundled-oblique-face':
-      return `no bundled ${family} face is oblique, so the oblique run fell back to a system font`;
+      return `no bundled ${family} face is oblique, so oblique coverage is unverified`;
     case 'weight-not-covered':
       return `no bundled ${family} face covers weight ${issue.weight}; the browser substitutes the closest bundled face — a weight mismatch, not a verified system-font fallback`;
     case 'face-not-embedded':

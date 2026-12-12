@@ -65,11 +65,40 @@ describe("render URL guard (F4)", () => {
     expect(isBlockedRenderUrl("ftp://example.com/x")).toBe(true);
     expect(isBlockedRenderUrl("ws://127.0.0.1:9/")).toBe(true);
     expect(isBlockedRenderUrl("not a url")).toBe(true);
-    expect(isBlockedRenderUrl("http://127.0.0.1:8793/x.png")).toBe(false);
+    expect(isBlockedRenderUrl("http://127.0.0.1:8793/x.png")).toBe(true);
     expect(isBlockedRenderUrl("https://unpkg.com/@vivliostyle/core@2/index.js")).toBe(false);
     expect(isBlockedRenderUrl("data:image/png;base64,iVBORw0KGgo=")).toBe(false);
     expect(isBlockedRenderUrl("blob:http://127.0.0.1/abc")).toBe(false);
     expect(isBlockedRenderUrl("about:blank")).toBe(false);
+  });
+
+  test("predicate: private/loopback/link-local IP literals and localhost are blocked (r3 SSRF)", async () => {
+    const { isBlockedRenderUrl } = await import("../scripts/render-pdf.mjs");
+    expect(isBlockedRenderUrl("http://169.254.169.254/latest/meta-data/")).toBe(true);
+    expect(isBlockedRenderUrl("http://10.0.0.5/admin")).toBe(true);
+    expect(isBlockedRenderUrl("http://192.168.1.1/router")).toBe(true);
+    expect(isBlockedRenderUrl("http://172.16.0.1/x")).toBe(true);
+    expect(isBlockedRenderUrl("http://172.31.255.255/x")).toBe(true);
+    expect(isBlockedRenderUrl("http://[::1]/x")).toBe(true);
+    expect(isBlockedRenderUrl("http://[fe80::1]/x")).toBe(true);
+    expect(isBlockedRenderUrl("http://[fd00::1]/x")).toBe(true);
+    expect(isBlockedRenderUrl("http://localhost:8789/projects")).toBe(true);
+    expect(isBlockedRenderUrl("http://svc.localhost/x")).toBe(true);
+    // Public destinations stay allowed.
+    expect(isBlockedRenderUrl("https://8.8.8.8/x.png")).toBe(false);
+    expect(isBlockedRenderUrl("https://172.32.0.1/x.png")).toBe(false);
+    expect(isBlockedRenderUrl("https://example.com/x.png")).toBe(false);
+  });
+
+  test("sanitizeRenderTimeout: finite positive only, capped, default 30s (r3)", async () => {
+    const { sanitizeRenderTimeout } = await import("../scripts/render-service.mjs");
+    expect(sanitizeRenderTimeout(undefined)).toBe(30000);
+    expect(sanitizeRenderTimeout("soon")).toBe(30000);
+    expect(sanitizeRenderTimeout(0)).toBe(30000);
+    expect(sanitizeRenderTimeout(-5)).toBe(30000);
+    expect(sanitizeRenderTimeout(Infinity)).toBe(30000);
+    expect(sanitizeRenderTimeout(5000)).toBe(5000);
+    expect(sanitizeRenderTimeout(999999999)).toBe(120000);
   });
 
   test("integration: a file:// image is not read into the delivered PDF", async () => {

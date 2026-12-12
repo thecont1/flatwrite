@@ -35,19 +35,51 @@ import worker from '../workers/flatwrite-billing/src/index.js';
 
 const DEFAULT_PORT = 8789;
 
-/** A Durable Object storage stand-in. */
-function fakeStorage() {
+/** A Durable Object storage stand-in. Alarms are real timers: one
+ * replaceable timer per storage (setAlarm replaces, deleteAlarm
+ * cancels), dispatched to the owning instance's alarm() — without
+ * this the local adapter never expires projects, retries the
+ * outbox, or purges retained PDFs. */
+function fakeStorage(alarmTimers) {
   const map = new Map();
   let alarm = null;
-  return {
+  let timer = null;
+  const clearTimer = () => {
+    if (timer) {
+      clearTimeout(timer);
+      if (alarmTimers) alarmTimers.delete(timer);
+      timer = null;
+    }
+  };
+  const storage = {
     map,
     getAlarm: () => alarm,
+    _onAlarm: null,
     async get(key) { return map.get(key); },
     async put(key, value) { map.set(key, value); },
     async delete(key) { map.delete(key); },
-    async setAlarm(at) { alarm = at; },
-    async deleteAlarm() { alarm = null; },
+    async setAlarm(at) {
+      alarm = at;
+      clearTimer();
+      const delay = Math.max(0, Number(at) - Date.now());
+      timer = setTimeout(() => {
+        if (alarmTimers) alarmTimers.delete(timer);
+        timer = null;
+        alarm = null;
+        if (storage._onAlarm) {
+          Promise.resolve()
+            .then(() => storage._onAlarm())
+            .catch((err) => {
+              process.stderr.write(`[billing] alarm failed: ${err && err.message ? err.message : err}\n`);
+            });
+        }
+      }, delay);
+      if (typeof timer.unref === 'function') timer.unref();
+      if (alarmTimers) alarmTimers.add(timer);
+    },
+    async deleteAlarm() { alarm = null; clearTimer(); },
   };
+  return storage;
 }
 
 /** An R2 bucket stand-in. */
@@ -63,6 +95,7 @@ function fakeBucket() {
 
 export function createBillingService(env = {}) {
   const bucket = fakeBucket();
+  const alarmTimers = new Set();
 
   /** A Durable Object namespace stand-in for either DO class. */
   function fakeNamespace(DOClass) {
@@ -71,7 +104,10 @@ export function createBillingService(env = {}) {
       idFromName(name) { return String(name); },
       get(id) {
         if (!instances.has(id)) {
-          instances.set(id, new DOClass({ storage: fakeStorage() }, runtimeEnv));
+          const storage = fakeStorage(alarmTimers);
+          const instance = new DOClass({ storage }, runtimeEnv);
+          storage._onAlarm = () => instance.alarm();
+          instances.set(id, instance);
         }
         const instance = instances.get(id);
         return { fetch: (request) => instance.fetch(request) };
@@ -145,6 +181,10 @@ export function createBillingService(env = {}) {
       res.writeHead(500, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: String(err && err.message ? err.message : err), code: 'INTERNAL_ERROR' }));
     }
+  });
+  server.on('close', () => {
+    for (const timer of alarmTimers) clearTimeout(timer);
+    alarmTimers.clear();
   });
   server.runtimeEnv = runtimeEnv;
   return server;

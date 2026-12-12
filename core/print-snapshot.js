@@ -481,7 +481,14 @@
              declarations and compares whole property names. */
           var cleaned;
           var cellTag = child.tagName ? String(child.tagName).toUpperCase() : '';
-          var preserveWidth = cellTag === 'TD' || cellTag === 'TH';
+          /* Width survives on table cells (paginator column sizing)
+             and on replaced elements such as images (an authored
+             width:25% is content, not an engine override — stripping
+             it would print the image at intrinsic size). */
+          var preserveWidth = cellTag === 'TD' || cellTag === 'TH'
+            || cellTag === 'IMG' || cellTag === 'VIDEO' || cellTag === 'CANVAS'
+            || cellTag === 'SVG' || cellTag === 'PICTURE' || cellTag === 'EMBED'
+            || cellTag === 'OBJECT' || cellTag === 'IFRAME';
           var layoutProps = ['transform', 'zoom', 'width', 'height', 'position', 'top', 'left', 'right', 'bottom']
             .filter(function (prop) { return !(preserveWidth && prop === 'width'); });
           if (child.style && typeof child.style.removeProperty === 'function') {

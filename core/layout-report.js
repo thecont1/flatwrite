@@ -666,6 +666,10 @@
           var tag = tagOf(el).toLowerCase();
           var text = normalizeText(el.textContent);
           var style = computedStyleFor(el, doc);
+          // Hidden blocks never print: excluding them here (not just
+          // in the run walker) keeps their text out of block.fullText
+          // fallbacks and out of lint entirely.
+          if (style && style.display === 'none') return;
           blocks.push({
             index: blocks.length,
             type: classifyBlock(el),
