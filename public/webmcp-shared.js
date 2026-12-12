@@ -972,7 +972,7 @@ export const PDF_PROJECT_TOOLS = [
         billing: 'free',
         notes: [
             'The rate is deterministic; the total is metered and depends on what you change.',
-            'Iteration is free until delivery. The budget bounds the work, not the bill.',
+            'Checks are not billed per call; completed passes add small weights to the metered total. The budget bounds the work, not the bill before delivery.',
             'Abandoning the project costs nothing.',
         ],
     },

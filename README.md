@@ -23,7 +23,7 @@ Local files are converted in your browser; their bytes do not leave your device.
 
 Sharing is the deliberate exception: the markdown and style settings are sent to the paste service FlatWrite uses so the link can be opened elsewhere. Shared links may expire, so do not treat them as private or permanent storage.
 
-The metered PDF service is the second exception, and it only applies when an agent asks for a server-rendered PDF: the markdown is sent to the renderer, the delivered file is held in object storage for a short window, and the link that fetches it expires with that window. Nothing is kept afterwards.
+The metered PDF service is the second exception, and it only applies when an agent asks for a server-rendered PDF: the markdown is sent to the renderer, and the delivered PDF is held in object storage for a short retention window (24 hours by default) behind a download link that itself expires after 15 minutes. When the window closes the PDF is deleted and the markdown is cleared from the project record; abandoned and expired projects have their bytes deleted immediately. What remains afterwards is the billing record only — amounts, event ids and timestamps, no document content.
 
 ## Limits
 
@@ -72,7 +72,8 @@ The MCP server exposes four tools for turning markdown into a finished PDF:
 `open_project` starts the meter and returns the rate, an estimate and a budget,
 `check_pdf_layout` reports what is wrong with the pagination (free, and
 repeatable), `render_pdf` delivers the file, and `abandon_project` closes the
-project for nothing. Iteration is free; a document is charged once, when the
+project for nothing. Checks are not billed per call (completed passes add
+small weights to the metered total); a document is charged once, when the
 PDF is delivered, and the total is whatever the meter recorded.
 
 The [skill](./skills/flatwrite-pdf/SKILL.md) teaches an agent how to use

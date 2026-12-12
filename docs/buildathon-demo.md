@@ -12,7 +12,8 @@ Built 12 Dec 2026; live activation needs the two accounts in section A.
 **Track:** Usage-Based (with Micro-Transactions). Built on Stripe
 Billing meters via Metronome, Checkout, credit grants, and Invoicing.
 
-**Problem.** AI agents can write and iterate a document for free, but
+**Problem.** AI agents can write and iterate a document without per-call
+billing, but
 the moment they need a finished, print-verified PDF — correct fonts,
 repeated table headers, page numbers, a clean text layer — there is
 no programmatic, pay-per-delivery way to get one. Per-call API pricing
@@ -22,9 +23,10 @@ punishes exactly the iteration that makes the output good.
 volume and the convenience of automated execution. FlatWrite's free
 markdown editor stays free; an agent drives the same renderer through
 MCP tools (`open_project`, `check_pdf_layout`, `render_pdf`,
-`abandon_project`), iterates freely against a layout report, and is
+`abandon_project`), iterates against a layout report (passes add small
+weights, bounded by the budget), and is
 charged **once, at delivery**, metered by the complexity of the
-finished document — never by the number of attempts, and never if the
+finished document — never per attempt, and never if the
 project is abandoned.
 
 **Customer (draft — winged, replace with your real segment):**
@@ -141,9 +143,9 @@ agent at it with env `FLATWRITE_RENDER_API_KEY`,
    Pay `4242 4242 4242 4242`, any future expiry/CVC.
 3. **Webhook funds visibly.** Terminal 2 logs
    `[billing] POST /webhooks/stripe -> 200`; terminal 1 shows the
-   event. `curl http://127.0.0.1:8789/customers/acct_demo/credits`
-   (with the API key header) shows `balanceMinor: 500`, one grant.
-4. **Agent iterates free.** Through MCP: `open_project` (rate +
+   event. `curl -H "X-Api-Key: $FLATWRITE_BILLING_API_KEY" http://127.0.0.1:8789/customers/acct_demo/credits`
+   shows `balanceMinor: 500`, one grant.
+4. **Agent iterates (not billed per call).** Through MCP: `open_project` (rate +
    estimate + budget, nothing billed) -> `check_pdf_layout` returns
    findings (fix them: switch engine, split the table, shorten) ->
    check again until clean. The running total climbs; the balance

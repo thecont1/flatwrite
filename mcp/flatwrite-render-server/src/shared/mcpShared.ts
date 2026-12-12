@@ -1116,8 +1116,8 @@ export const RENDER_TOOLS_APPS: readonly ToolSpec[] = [
  *
  * The pricing model is part of the contract, so it belongs in the tool
  * descriptions: an agent that assumes pay-per-call will under-iterate
- * and produce worse documents. The short version is "iterate freely,
- * deliver once, abandon for free".
+ * and produce worse documents. The short version is "checks are not
+ * billed per call, deliver once, abandon for free".
  */
 
 export type PdfProjectToolName =
@@ -1223,7 +1223,7 @@ export const PDF_PROJECT_TOOLS: readonly PdfProjectToolSpec[] = [
     billing: 'free',
     notes: [
       'The rate is deterministic; the total is metered and depends on what you change.',
-      'Iteration is free until delivery. The budget bounds the work, not the bill.',
+      'Checks are not billed per call; completed passes add small weights to the metered total. The budget bounds the work, not the bill before delivery.',
       'Abandoning the project costs nothing.',
     ],
   },

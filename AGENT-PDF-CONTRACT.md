@@ -20,7 +20,7 @@ This file is the source of truth for tool behaviour. The skill, the MCP surfaces
 Two rules everything else follows from:
 
 1. **Nothing is charged until the PDF leaves the building.**
-2. **Iteration is free.** The price is for the finished document's complexity, not for the number of attempts.
+2. **Iteration is not billed per attempt.** Completed passes add their small defined weights to the metered total, and a pass past the budget is refused; delivery bills the metered total once. Abandonment and expiry void the pending total entirely, so walking away costs nothing.
 
 ---
 
@@ -146,6 +146,8 @@ The meter keeps running. If a pass would take the running total past the budget,
 
 The only billable call. For account callers: one Metronome usage event, one drawdown from the prepaid balance. For anonymous callers: the first response is HTTP 402 carrying the price; the caller pays USDC on Base and retries with the payment authorisation, and receives the PDF on the retry. A project that is never delivered charges nothing on either rail.
 
+Style supplied at `open_project` and on each pass is stored on the project and merged; check and delivery render with the effective style (stored merged with any per-call overrides), so the billed PDF is the document that was checked. Delivery is bound to its revision: replacement markdown, or a changed style supplied at delivery, is metered as a pass (and budget-checked) before pricing — identical content and style add no pass.
+
 ### `abandon_project`
 
 **Input:** `{ projectId: string }`
@@ -173,7 +175,7 @@ amount = round(units × ratePerUnit)     // minor units
 - **The rate is deterministic; the total is not.** The same document always costs the same per unit, so the price of any given piece of work is predictable. The total depends on how much the user asks for, which nobody can know in advance — so it is metered, not quoted. An estimate is shown at open and is not binding.
 - **The page count is the paginated count.** The `pages` term in the estimate must be the number of pages the document actually lays out to, measured by pagination. A heuristic word-count estimate is a fallback for a pre-pagination preview only, and any estimate computed from one must say so with `pageCountSource: "estimated"`.
 - **The budget is a work limit, not a price.** It bounds how much work a project may consume; the bill is the metered total at delivery, which can never exceed it. A pass that would take the running total past the budget is refused, and the caller raises the budget or delivers what it has.
-- **A content pass re-prices the document.** If a content pass changes the markdown, the document's complexity is measured again from the new text and the running total moves with it — so a document that grows from six pages to sixty during iteration costs what it now is, not what it was when the project opened. A style pass changes the typography, not the document, so it never re-prices the content. The running total is always derived from the current document plus the passes taken, never accumulated in place, so a re-price cannot leave a stale residue behind.
+- **A content pass re-prices the document.** If a content pass changes the markdown, the document's complexity is measured again from the new text and the running total moves with it — so a document that grows from six pages to sixty during iteration costs what it now is, not what it was when the project opened. A style pass changes the typography, not the content, so it never re-prices the content — but its layout is authoritative for the page term: a style pass measured at a new paginated page count updates that term, or delivery would bill for pages nobody laid out. The running total is always derived from the current document plus the passes taken, never accumulated in place, so a re-price cannot leave a stale residue behind.
 - **Explainable.** `breakdown` must sum to `units` and is returned in every response, so an agent can always answer "why does this cost what it costs".
 - **Weights live in one place** (`core/meter.js`) and are calibrated offline against measured browser time over a fixture corpus. Browser seconds are an input to calibration, never to a bill.
 - **One unit price on both rails.** Account holders and anonymous agents pay the same per unit. Credits are sold in packs at the same unit rate; the value of an account is auto-recharge, receipts and invoicing, not a discount.
@@ -246,6 +248,8 @@ interface LintFinding {
 | Code | Severity | Meaning |
 |---|---|---|
 | `FALLBACK_FONT` | error | Text is set in a face outside the bundled family — a bold or italic the inventory does not ship. |
+| `WEIGHT_NOT_COVERED` | warning | No bundled face covers the requested weight, so the closest bundled face is substituted. A mismatch, not evidence of a system fallback. |
+| `FONT_COVERAGE_UNVERIFIED` | warning | Coverage could not be verified for this run (the engine renames fonts in its viewer DOM). Neither a pass nor a failure; the embedded-fonts gate is the backstop. |
 | `GLYPH_UNCOVERED` | error | A character (typically ₹) is outside the bundled unicode coverage, so the browser substitutes another font. |
 | `SPLIT_PARAGRAPH` | warning | A paragraph spans a page boundary. |
 | `ORPHANED_HEADING` | warning | A heading is the last block on a page. |
@@ -267,7 +271,8 @@ The existing envelope is preserved: `{ ok: false, error: { code, message, retrya
 | `INVALID_MARKDOWN` | 400 | no | The markdown cannot be parsed. |
 | `UNSUPPORTED_ENGINE` | 400 | no | The requested document engine is not available. |
 | `PROJECT_NOT_FOUND` | 404 | no | Unknown project ID. |
-| `PROJECT_CLOSED` | 409 | no | The project is already delivered, abandoned or expired. |
+| `ILLEGAL_TRANSITION` | 409 | no | The action does not apply to the project's current state (for example delivering a delivered or abandoned project). |
+| `PROJECT_EXPIRED` | 410 | no | The project has expired. |
 | `BUDGET_EXCEEDED` | 402 | yes | A pass would take the running total past the budget. Raise the budget or deliver. |
 | `INSUFFICIENT_CREDITS` | 402 | yes | The balance cannot cover the budget. |
 | `PAYMENT_REQUIRED` | 402 | yes | An x402 challenge is attached. |
@@ -338,7 +343,7 @@ Scripts outside the bundled coverage — Indic languages, most CJK, most emoji �
 
 - The free operations return a report good enough to act on; a second guess is never needed.
 - The report's findings carry a `fix` string, so the loop is "read finding, apply fix, check again".
-- Iteration is free, so the correct behaviour is to iterate until the findings are clean, then deliver once.
+- Iteration is not billed per attempt — passes add small weights to the metered total, bounded by the budget — so the correct behaviour is to iterate until the findings are clean, then deliver once.
 - Abandoning is free, so a caller that decides not to proceed simply stops; there is no cost to walk away.
 - The meter runs and the budget bounds it. A response always carries the running total and the budget, so the caller can see where it stands.
 - Walking away is free, and the work an abandoned project consumed is absorbed within its budget.

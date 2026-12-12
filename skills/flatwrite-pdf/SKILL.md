@@ -18,7 +18,7 @@ open_project  →  check_pdf_layout  →  read findings  →  fix  →  check ag
 2. **`check_pdf_layout`** after every change. It returns a report, findings, and the running total. Each finding has a `fix` string — apply it literally.
 3. **`render_pdf`** once, when the findings are clean. Returns the PDF and a receipt.
 
-**Iteration is free. Delivery is billed. Abandoning is free.** So iterate until it is right, deliver once, and never deliver something you know is broken. If the user abandons the task, just stop — it costs them nothing.
+**Iteration is not billed per attempt; delivery is billed; abandoning is free.** Completed passes add small weights to the metered total, so iterate until it is right, deliver once, and never deliver something you know is broken. If the user abandons the task, just stop — it costs them nothing.
 
 **The meter runs the whole time.** Every response carries the running total and the budget. If a check comes back `BUDGET_EXCEEDED`, the work has run out of room: either pass a higher `budget` on the next call, or deliver what you have. Do not fight the budget by delivering early — a rushed document is the expensive outcome.
 
@@ -91,7 +91,7 @@ Call `render_pdf` once the findings are clean. Return the signed URL, the page c
 ## Cost discipline
 
 - Deliver once. Every delivery is a billed event.
-- Do not deliver a document you know has unresolved errors, and do not "deliver early to check" — checking is free, delivery is not.
+- Do not deliver a document you know has unresolved errors, and do not "deliver early to check" — checking is not billed per call, delivery is.
 - If the user is deciding whether to proceed, give them the estimate from `open_project` and say plainly that the total is metered and depends on how much they change.
 - If a check is refused for budget, tell the user before raising it: the budget is their money.
 - If a human is present and only wants to look at the document, point them at the free web app. This service is for automated execution.

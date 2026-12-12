@@ -124,7 +124,7 @@ POST /checkout/credit-pack    →  Stripe Checkout session      (credits)
 | `POST` | `/projects/:id/budget` | raise the project's budget |
 | `POST` | `/projects/:id/deliver` | deliver → the billable event |
 | `POST` | `/projects/:id/abandon` | abandon → nothing is charged |
-| `POST` | `/projects/:id/quote` | price a document without opening |
+| `POST` | `/projects/:id/estimate` | price a document without opening (id segment accepted for symmetry, ignored) |
 | `POST` | `/checkout/credit-pack` | Stripe Checkout session for a credit pack |
 | `POST` | `/webhooks/stripe` | `checkout.session.completed` → fund credits (signature-verified) |
 | `GET` | `/customers/:id/credits` | prepaid balance, grants and spends |
@@ -201,6 +201,9 @@ wrangler deploy --config wrangler.toml --var DRY_RUN:false
 | `X402_DEPOSIT_ADDRESS` | `""` | the Stripe deposit address (`payTo`) |
 | `STRIPE_CHECKOUT_SUCCESS_URL` | `""` | buyer redirect after paying; empty builds it from the request with the literal `{CHECKOUT_SESSION_ID}` template |
 | `STRIPE_CHECKOUT_CANCEL_URL` | `""` | buyer redirect after cancelling; empty builds it from the request |
+| `ALLOW_OPEN_API` | `""` | explicit opt-in (`"true"`) to run the protected routes without an API key; live mode otherwise fails closed with 503 |
+| `ALLOW_UNSIGNED_WEBHOOKS` | `""` | explicit opt-in (`"true"`) to accept unsigned webhook fixtures into an isolated local ledger only; otherwise a missing webhook secret is a 503 |
+| `PDF_RETENTION_MS` | `86400000` | delivered-PDF (and markdown) retention before the alarm purges both |
 
 ### Secrets (`wrangler secret put` — never commit)
 
@@ -210,6 +213,7 @@ wrangler deploy --config wrangler.toml --var DRY_RUN:false
 | `METRONOME_API_TOKEN` | Metronome bearer token |
 | `STRIPE_SECRET_KEY` | Stripe secret key (machine payments) |
 | `STRIPE_WEBHOOK_SECRET` | Checkout webhook signing secret (`whsec_...`) |
+| `DOWNLOAD_TOKEN_SECRET` | optional dedicated secret for signed PDF download tokens (defaults to `API_KEY`) |
 | `CDP_API_KEY_ID` | Coinbase Developer Platform facilitator key id |
 | `CDP_API_KEY_SECRET` | Coinbase Developer Platform facilitator secret |
 
@@ -339,6 +343,10 @@ $20 = 1000 units, scale $50 = 2500 units** (`GET /checkout/packs`).
    prints a `whsec_...` secret. Put it in `STRIPE_WEBHOOK_SECRET`,
    then (re)start the billing service with `FLATWRITE_DRY_RUN=false`.
    Order matters: the secret exists only while `stripe listen` runs.
+   Also set the local redirect targets explicitly in the billing
+   service env: `STRIPE_CHECKOUT_SUCCESS_URL=http://127.0.0.1:8789/checkout/success?session_id={CHECKOUT_SESSION_ID}`
+   and `STRIPE_CHECKOUT_CANCEL_URL=http://127.0.0.1:8789/checkout/cancel`
+   (keep the literal `{CHECKOUT_SESSION_ID}` — Stripe substitutes it).
 3. Create a session and pay it:
 
 ```bash
@@ -347,7 +355,8 @@ curl -s -X POST http://127.0.0.1:8789/checkout/credit-pack \
   -H "X-Api-Key: $FLATWRITE_BILLING_API_KEY" \
   -d '{"customerId":"acct_demo","packId":"starter"}'
 # -> open session.url in a browser, pay with 4242 4242 4242 4242
-curl -s http://127.0.0.1:8789/customers/acct_demo/credits
+curl -s http://127.0.0.1:8789/customers/acct_demo/credits \
+  -H "X-Api-Key: $FLATWRITE_BILLING_API_KEY"
 # -> balanceMinor: 500, one grant keyed by the checkout session id
 ```
 
@@ -368,9 +377,15 @@ How it stays honest:
 - A delivery spends from the same ledger, idempotent on the billable
   event id, so the balance a judge reads at
   `GET /customers/:id/credits` is granted − delivered, always.
+- An identified account must cover its budget with that balance:
+  open and budget-raise are refused with `INSUFFICIENT_CREDITS`
+  (402) when the balance is below the budget (gate active whenever
+  `CUSTOMER_DO` is configured; anonymous and x402 projects exempt).
 
 In `DRY_RUN` the whole loop still runs — session request captured,
-webhook accepted (signature-checked when a secret is set) — with no
+webhook signature-checked whenever a secret is set (unsigned
+notifications are refused unless `ALLOW_UNSIGNED_WEBHOOKS=true`
+opts an isolated local fixture ledger in explicitly) — with no
 network call and no money moved. Tests: `test/stripe-checkout.test.js`.
 
 ---
