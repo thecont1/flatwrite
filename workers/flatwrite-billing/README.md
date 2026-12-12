@@ -381,6 +381,13 @@ How it stays honest:
   open and budget-raise are refused with `INSUFFICIENT_CREDITS`
   (402) when the balance is below the budget (gate active whenever
   `CUSTOMER_DO` is configured; anonymous and x402 projects exempt).
+  The budget is **reserved** against the balance at open and on
+  every raise, settled by the delivery spend, and released on
+  abandonment or expiry — the same funds cannot back two projects,
+  and a spend can never take the balance negative. If the balance
+  cannot be verified (the ledger lookup fails or returns garbage),
+  admission is refused with a retryable 503 `CREDITS_LOOKUP_FAILED`
+  — never waved through on an unverified balance.
 
 In `DRY_RUN` the whole loop still runs — session request captured,
 webhook signature-checked whenever a secret is set (unsigned

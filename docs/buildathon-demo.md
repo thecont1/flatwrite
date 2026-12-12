@@ -161,13 +161,46 @@ agent at it with env `FLATWRITE_RENDER_API_KEY`,
 
 ## E. If the live rails fail on the day
 
-Restart terminal 2 with `FLATWRITE_DRY_RUN=true` (or unset). The
-whole loop still runs — checkout sessions are captured not sent,
-webhooks are signature-checked when a secret is set, receipts and
-ledger events are produced — and steps 4–5 demo identically. The
-checkout URL in dry-run is not payable; narrate step 2 from the
-recorded live run / screenshots taken during rehearsal. Record one
-full live run the day before; it is the fallback and the video.
+Two funding paths keep the demo fundable without live checkout:
+
+**Signature-checked live path (the real one).** Terminal 2 runs
+`stripe listen --forward-to http://127.0.0.1:8789/webhooks/stripe`
+first, and only while it runs prints the `whsec_...` secret. With
+that secret in `STRIPE_WEBHOOK_SECRET`, `FLATWRITE_BILLING_API_KEY`
+set, `FLATWRITE_DRY_RUN=false`, and the redirect URLs from section B,
+restart the billing service: `/health` must show
+`"checkout":"live"`, and a paid session funds only when its
+`metadata.pack_id` is a configured pack whose price equals
+`amount_total`. Missing-secret live mode refuses webhooks with 503;
+unsigned notifications are refused in every mode unless
+`FLATWRITE_ALLOW_UNSIGNED_WEBHOOKS=true` explicitly opts the local
+fixture ledger in.
+
+**No-live-checkout path (same loop, no Stripe account).** Restart
+terminal 2 with `FLATWRITE_DRY_RUN=true` and
+`FLATWRITE_ALLOW_UNSIGNED_WEBHOOKS=true` (isolated local ledger
+only — never a persistent one). Dry-run checkout sessions are
+captured, not payable, so fund `acct_demo` with one fixture webhook
+instead of a browser payment:
+
+```
+curl -s -X POST http://127.0.0.1:8789/webhooks/stripe \
+  -H 'Content-Type: application/json' \
+  -d '{"id":"evt_demo","type":"checkout.session.completed","created":1760000000,"data":{"object":{"id":"cs_demo_1","payment_status":"paid","amount_total":500,"currency":"usd","client_reference_id":"acct_demo","payment_intent":"pi_demo","customer":"cus_demo","metadata":{"customer_id":"acct_demo","pack_id":"starter"}}}}'
+```
+
+That credits 500 (the starter pack price the webhook validates
+against). Narrate step 2 from the recorded live run / screenshots
+taken during rehearsal — record one full live run the day before;
+it is the fallback and the video.
+
+Steps 4–5 are identical on both paths **only once `acct_demo` is
+funded**: they require a verified balance at or above the project
+budget (500 by default). Check with
+`curl -H "X-Api-Key: $FLATWRITE_BILLING_API_KEY" http://127.0.0.1:8789/customers/acct_demo/credits`
+before step 4 — an unfunded account's `open_project` is refused
+with 402 `INSUFFICIENT_CREDITS`, and delivery spends against the
+reservation taken at open.
 
 ## F. Verified state (12 Dec 2026)
 
