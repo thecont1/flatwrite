@@ -480,7 +480,19 @@ function fakeBucket() {
   return {
     objects,
     async put(key, value, options) { objects.set(key, { value, options }); },
-    async get(key) { return objects.get(key); },
+    // R2-shaped read: callers use .arrayBuffer(), while `objects`
+    // keeps the raw { value, options } entries for inspection.
+    async get(key) {
+      const entry = objects.get(key);
+      if (!entry) return null;
+      const value = entry.value;
+      const bytes = value instanceof Uint8Array ? value : new Uint8Array(value || []);
+      return {
+        key,
+        size: bytes.byteLength,
+        async arrayBuffer() { return bytes.slice().buffer; },
+      };
+    },
     async delete(key) { objects.delete(key); },
   };
 }
@@ -894,6 +906,10 @@ describe('delivery worker — the shared wallet', () => {
     const fetched = await call(new URL(body.url).pathname + new URL(body.url).search);
     expect(fetched.status).toBe(200);
     expect(fetched.headers.get('content-type')).toContain('application/pdf');
+    // The body is the uploaded artifact byte-for-byte, not a stub.
+    const served = new Uint8Array(await fetched.arrayBuffer());
+    const uploaded = Uint8Array.from(atob(PDF_B64), (c) => c.charCodeAt(0));
+    expect(Buffer.from(served).equals(Buffer.from(uploaded))).toBe(true);
 
     // A tampered token does not.
     const bad = await call(`/v1/projects/dl_1/document.pdf?expires=${Date.now() + 60000}&token=deadbeef`);

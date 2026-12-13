@@ -261,9 +261,7 @@ export class ProjectDO {
       };
       const result = deliverProject(effective, {
         now,
-        renderedAt: hold.renderedAt == null
-          ? undefined
-          : (Number.isFinite(Number(hold.renderedAt)) ? Number(hold.renderedAt) : undefined),
+        renderedAt: heldRenderedAt(hold),
       });
       result.event.micros = chargedMicros;
       const next = { ...result.project, deliveryHold: null };
@@ -957,7 +955,12 @@ export class ProjectDO {
     // would hand out a free PDF.
     const result = deliverProject(project, {
       now,
-      renderedAt: Number.isFinite(Number(body.renderedAt)) ? Number(body.renderedAt) : undefined,
+      // A hold replay settles the revision the reservation was opened
+      // for — its recorded renderedAt, not whatever this retry claims.
+      // A new delivery takes the validated body value.
+      renderedAt: reusingHold
+        ? heldRenderedAt(hold)
+        : (Number.isFinite(Number(body.renderedAt)) ? Number(body.renderedAt) : undefined),
     });
 
     // ── settle: commit the reservation at the actual units ───────────
@@ -999,10 +1002,15 @@ export class ProjectDO {
     }
     if (committed.ok !== true) {
       await releaseHold(this.env, hold);
-      const cleaned = await this.deletePdf();
-      if (!cleaned) await this.scheduleNextAlarm(project);
+      // Clear the hold BEFORE removing the bytes: a replay that lands
+      // between the two must not find a commitAttempted hold whose
+      // PDF is already gone. The save failing aborts before any
+      // deletion — the hold stays and the resolver replays the same
+      // definitive rejection.
       project = { ...project, deliveryHold: null };
       await this.save(project);
+      const cleaned = await this.deletePdf();
+      if (!cleaned) await this.scheduleNextAlarm(project);
       throw toBillingError(committed);
     }
 
@@ -1295,6 +1303,19 @@ export class ProjectDO {
       if (pdf) await this.state.storage.delete(KEY_PDF);
       return true;
     }
+    // Mark the record unstored BEFORE removing the object: a crash
+    // between the two must never leave stored:true pointing at bytes
+    // that no longer exist — a delivery replay would skip the rewrite
+    // and commit a charge for an artifact nobody can open. If the
+    // marker cannot be written, keep the object: deleting it anyway
+    // would create exactly that window.
+    if (pdf) {
+      try {
+        await this.state.storage.put(KEY_PDF, { ...pdf, stored: false });
+      } catch {
+        return false;
+      }
+    }
     try {
       await this.env.PDF_BUCKET.delete(key);
     } catch {
@@ -1531,6 +1552,14 @@ function summarise(project) {
     deliveredAt: project.deliveredAt,
     endedAt: project.endedAt,
   };
+}
+
+/* The renderedAt a hold recorded at authorization: absent stays
+ * undefined, an explicit 0 is preserved, anything non-numeric drops. */
+function heldRenderedAt(hold) {
+  if (!hold || hold.renderedAt == null) return undefined;
+  const n = Number(hold.renderedAt);
+  return Number.isFinite(n) ? n : undefined;
 }
 
 function base64ToBytes(b64) {

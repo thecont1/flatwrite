@@ -70,7 +70,19 @@ function fakeBucket() {
   return {
     objects,
     async put(key, value, options) { objects.set(key, { value, options }); },
-    async get(key) { return objects.get(key); },
+    // R2-shaped read: callers use .arrayBuffer(), while `objects`
+    // keeps the raw { value, options } entries for inspection.
+    async get(key) {
+      const entry = objects.get(key);
+      if (!entry) return null;
+      const value = entry.value;
+      const bytes = value instanceof Uint8Array ? value : new Uint8Array(value || []);
+      return {
+        key,
+        size: bytes.byteLength,
+        async arrayBuffer() { return bytes.slice().buffer; },
+      };
+    },
     async delete(key) { objects.delete(key); },
   };
 }
@@ -738,12 +750,21 @@ describe("crash-safe settlement", () => {
     });
     expect(swapped.status).toBe(409);
     expect((await swapped.json()).code).toBe("DELIVERY_IN_PROGRESS");
-    // The original bytes are still the stored artifact.
-    expect(env.PDF_BUCKET.objects.size).toBe(1);
-    // And the identical retry still works once the commit recovers.
+    // The stored artifact is still the FIRST upload's bytes — compare
+    // the payload, not just the object count.
+    const key = "projects/hold_bytes/document.pdf";
+    const storedEntry = env.PDF_BUCKET.objects.get(key);
+    const storedBytes = storedEntry.value instanceof Uint8Array
+      ? storedEntry.value
+      : new Uint8Array(storedEntry.value ?? storedEntry);
+    const firstBytes = Uint8Array.from(atob(PDF_B64), (c) => c.charCodeAt(0));
+    expect(Buffer.from(storedBytes).equals(Buffer.from(firstBytes))).toBe(true);
+    // And the identical retry still works once the commit recovers —
+    // replaying the commit must not rewrite the stored bytes.
     billing.commit = realCommit;
     const retry = await deliver(call, "hold_bytes");
     expect(retry.status).toBe(200);
+    expect(env.PDF_BUCKET.objects.get(key)).toBe(storedEntry);
   });
 
   test("expiry releases a hold whose commit was never submitted", async () => {
@@ -902,6 +923,10 @@ describe("auth hardening", () => {
     const viaWorker = await call(new URL(body.url).pathname + new URL(body.url).search);
     expect(viaWorker.status).toBe(200);
     expect(viaWorker.headers.get("content-type")).toBe("application/pdf");
+    // The body is the uploaded artifact byte-for-byte, not a stub.
+    const served = new Uint8Array(await viaWorker.arrayBuffer());
+    const uploaded = Uint8Array.from(atob(PDF_B64), (c) => c.charCodeAt(0));
+    expect(Buffer.from(served).equals(Buffer.from(uploaded))).toBe(true);
 
     const tampered = await call(
       new URL(body.url).pathname + new URL(body.url).search.replace(/token=[0-9a-f]+/, `token=${"0".repeat(64)}`),
