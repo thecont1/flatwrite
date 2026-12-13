@@ -31,7 +31,7 @@ import {
 import {
   presentedCredsKey,
   authorizeOp,
-  commitOp,
+  settleOp,
   releaseHold,
   toBillingError,
   BillingError,
@@ -356,8 +356,16 @@ async function handleAssist(req, env, opts = {}) {
     if (hold) {
       if (result.status >= 200 && result.status < 300) {
         const quantity = assistTokenQuantity(result.body);
-        const committed = await commitOp(env, hold, 'assist', quantity);
-        if (!committed || committed.ok !== true) {
+        // settleOp retries an UNKNOWN commit outcome on the same
+        // reservation (commits dedup on reservationId). Only a
+        // definitive rejection releases the hold: on null the
+        // reservation may have settled, and releasing could orphan a
+        // real charge — it expires on its own TTL instead.
+        const committed = await settleOp(env, hold, 'assist', quantity);
+        if (committed === null) {
+          return billingErrorResponse(toBillingError(committed), cors);
+        }
+        if (committed.ok !== true) {
           await releaseHold(env, hold);
           return billingErrorResponse(toBillingError(committed), cors);
         }

@@ -24,7 +24,7 @@ import {
 import {
   presentedCredsKey,
   authorizeOp,
-  commitOp,
+  settleOp,
   releaseHold,
   toBillingError,
   BillingError,
@@ -422,13 +422,17 @@ async function handleRender(req, env, opts = {}) {
   }
 
   // Settle the hold: commit on a successful render, release on any
-  // failure. A commit that did not land releases the reservation and
-  // fails the request — the rendered result is never delivered
-  // unbilled.
+  // failure. settleOp retries an UNKNOWN commit outcome on the same
+  // reservation (commits dedup on reservationId); only a definitive
+  // rejection releases the hold — a null outcome may have settled,
+  // and the rendered result is never delivered unbilled either way.
   if (hold) {
     if (upstream.ok) {
-      const committed = await commitOp(env, hold, 'render', 1);
-      if (!committed || committed.ok !== true) {
+      const committed = await settleOp(env, hold, 'render', 1);
+      if (committed === null) {
+        return billingErrorResponse(toBillingError(committed), cors);
+      }
+      if (committed.ok !== true) {
         await releaseHold(env, hold);
         return billingErrorResponse(toBillingError(committed), cors);
       }

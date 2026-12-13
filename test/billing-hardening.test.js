@@ -557,6 +557,129 @@ describe("crash-safe settlement", () => {
     expect(billing.calls.release[0].reservationId).toBe("res_stranded");
     expect(billing.calls.release[0].accountId).toBe("acct_wallet");
   });
+
+  test("an ambiguous commit keeps hold and bytes; the identical retry settles once", async () => {
+    let commitCalls = 0;
+    const billing = fakeBilling({
+      commit: async () => {
+        commitCalls += 1;
+        if (commitCalls === 1) throw new Error("rpc down");
+        // The retry reaches the wallet, which dedups on reservationId.
+        return { ok: true, chargedMicros: MICROS_PER_UNIT, availableMicros: 999_980_000, duplicate: true };
+      },
+    });
+    const { call, env } = await httpHarness({ BILLING: billing });
+    await openProject(call, "amb_1");
+
+    const first = await deliver(call, "amb_1");
+    expect(first.status).toBe(503);
+    expect((await first.json()).code).toBe("BILLING_UNAVAILABLE");
+    // Hold and stored bytes survive — nothing was released or deleted.
+    expect(env.PDF_BUCKET.objects.size).toBe(1);
+    expect(billing.calls.release).toHaveLength(0);
+    const held = await env.PROJECT_DO.instances.get("amb_1").load();
+    expect(held.deliveryHold).toBeTruthy();
+    expect(held.state).toBe("OPEN");
+
+    const second = await deliver(call, "amb_1");
+    expect(second.status).toBe(200);
+    const body = await second.json();
+    expect(body.receipt.micros).toBe(MICROS_PER_UNIT);
+    // No second authorization — the retry reused the recorded hold.
+    expect(billing.calls.authorize).toHaveLength(1);
+    expect(billing.calls.commit).toHaveLength(2);
+    expect(billing.calls.commit[1].reservationId).toBe(billing.calls.commit[0].reservationId);
+    expect(billing.calls.release).toHaveLength(0);
+    const status = await (await call("/v1/projects/amb_1", { headers: CREDS_HEADERS })).json();
+    expect(status.project.state).toBe("DELIVERED");
+  });
+
+  test("abandon during an unresolved commit refuses, then reports the settled delivery", async () => {
+    let failCommits = true;
+    const billing = fakeBilling({
+      commit: async () => {
+        if (failCommits) throw new Error("rpc down");
+        return { ok: true, chargedMicros: MICROS_PER_UNIT, availableMicros: 999_980_000, duplicate: false };
+      },
+    });
+    const { call, env } = await httpHarness({ BILLING: billing });
+    await openProject(call, "amb_2");
+    expect((await deliver(call, "amb_2")).status).toBe(503);
+
+    // The commit outcome is unknown: the abandon must not release the
+    // hold or delete the bytes — it answers retryable instead.
+    const pending = await call("/v1/projects/amb_2/abandon", {
+      method: "POST", headers: CREDS_HEADERS, body: {},
+    });
+    expect(pending.status).toBe(503);
+    expect((await pending.json()).code).toBe("BILLING_UNAVAILABLE");
+    expect(billing.calls.release).toHaveLength(0);
+    expect(env.PDF_BUCKET.objects.size).toBe(1);
+
+    // Once the commit resolves ok the charge has landed: the project
+    // is DELIVERED and can no longer be abandoned.
+    failCommits = false;
+    const settled = await call("/v1/projects/amb_2/abandon", {
+      method: "POST", headers: CREDS_HEADERS, body: {},
+    });
+    expect(settled.status).toBe(409);
+    expect((await settled.json()).code).toBe("ILLEGAL_TRANSITION");
+    expect(billing.calls.release).toHaveLength(0);
+    expect(env.PDF_BUCKET.objects.size).toBe(1);
+    const status = await (await call("/v1/projects/amb_2", { headers: CREDS_HEADERS })).json();
+    expect(status.project.state).toBe("DELIVERED");
+    expect(status.event.micros).toBe(MICROS_PER_UNIT);
+  });
+
+  test("the alarm resolves a pending commit into DELIVERED", async () => {
+    const billing = fakeBilling({
+      commit: async (reservationId) => (reservationId === "res_pending"
+        ? { ok: true, chargedMicros: MICROS_PER_UNIT, availableMicros: 999_980_000, duplicate: true }
+        : { ok: false, status: 404, code: "unknown_reservation" }),
+    });
+    const { env } = await httpHarness({ BILLING: billing });
+    const { ProjectDO } = await import("../workers/flatwrite-deliver/src/project-do.js");
+    const storage = fakeStorage();
+    const stub = new ProjectDO({ storage }, env);
+    const key = "projects/alarm_settle/document.pdf";
+    await storage.put("project", {
+      id: "alarm_settle",
+      state: projectCore.STATES.OPEN,
+      accountId: "acct_wallet",
+      rail: "creds",
+      markdown: "# Hi",
+      rate: { microsPerUnit: MICROS_PER_UNIT, currency: "USD" },
+      estimate: { units: 1, micros: MICROS_PER_UNIT, currency: "USD", formatted: "$0.02" },
+      budget: { micros: 2000000, units: 100, currency: "USD", formatted: "$2.00" },
+      baseUnits: 1,
+      units: 1,
+      counters: { stylePasses: 0, contentPasses: 0 },
+      passes: 0,
+      pendingLedger: [],
+      billableLedger: [],
+      style: {},
+      rendererVersion: "1",
+      deliveryHold: { reservationId: "res_pending", accountId: "acct_wallet", units: 1, at: 1 },
+      openedAt: 1,
+      expiresAt: Date.now() + 3_600_000,
+      deliveredAt: null,
+      renderedAt: null,
+      endedAt: null,
+    });
+    await storage.put("pdf", { key, stored: true, size: 4, sha256: "x", pageCount: 1 });
+    env.PDF_BUCKET.objects.set(key, { value: new Uint8Array([1, 2, 3, 4]) });
+
+    await stub.alarm();
+    const settled = await storage.get("project");
+    expect(settled.state).toBe("DELIVERED");
+    expect(settled.deliveryHold).toBe(null);
+    expect(settled.billableLedger[0].micros).toBe(MICROS_PER_UNIT);
+    // The artifact stays — it is the delivered PDF, not orphaned bytes.
+    expect(env.PDF_BUCKET.objects.has(key)).toBe(true);
+    expect(billing.calls.commit).toHaveLength(1);
+    expect(billing.calls.commit[0].reservationId).toBe("res_pending");
+    expect(billing.calls.release).toHaveLength(0);
+  });
 });
 
 describe("retention and cleanup", () => {

@@ -162,6 +162,30 @@ export async function commitOp(env, hold, op, quantity = 1, maxMicros) {
 }
 
 /**
+ * settleOp(env, hold, op, quantity, opts) — commit with bounded retries
+ * for STATELESS callers (render/assist/extract), which cannot persist
+ * a hold across requests the way the deliver DO can.
+ *
+ * commitOp returns null when the call itself failed in transport: the
+ * wallet may or may not have settled, and commits dedup on
+ * reservationId — so retrying the SAME reservation is safe and either
+ * recovers the committed result or lands it now. Returns the final
+ * commit result, or null when every attempt's outcome stayed unknown.
+ *
+ * On null the caller must NOT release the hold: the reservation may
+ * have settled, and releasing could orphan a real charge. It expires
+ * on its own TTL instead.
+ */
+export async function settleOp(env, hold, op, quantity = 1, { attempts = 3, maxMicros } = {}) {
+  let result = null;
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    result = await commitOp(env, hold, op, quantity, maxMicros);
+    if (result !== null) return result;
+  }
+  return null;
+}
+
+/**
  * release(hold) — drop a hold without charging. Idempotent on the
  * billing side; failures only log — an unreleased reservation expires
  * on its own TTL.

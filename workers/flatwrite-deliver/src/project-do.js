@@ -115,10 +115,12 @@ export class ProjectDO {
     const now = Date.now();
     if (project.state === STATES.OPEN) {
       candidates.push(Number(project.expiresAt));
-      // Bytes left behind by a failed or ambiguous delivery are
-      // orphaned the moment the project stays OPEN — retry their
-      // cleanup on the same cadence the terminal states use.
-      if (await this.state.storage.get(KEY_PDF)) {
+      // Bytes left behind by a failed or ambiguous delivery — or a
+      // hold whose commit outcome is still unknown — are retried on
+      // the same cadence the terminal states use.
+      const hold = project.deliveryHold;
+      if ((await this.state.storage.get(KEY_PDF))
+        || (hold && hold.reservationId && hold.accountId)) {
         candidates.push(now + 60000);
       }
     }
@@ -149,6 +151,124 @@ export class ProjectDO {
     const hold = project && project.deliveryHold;
     if (!hold || !hold.reservationId || !hold.accountId) return;
     await releaseHold(this.env, hold);
+  }
+
+  /**
+   * Resolve an outstanding delivery hold before any terminal
+   * transition or bytes purge. A recorded hold means an earlier
+   * commit's outcome is UNKNOWN; the only way to learn it is to retry
+   * the commit — creds commits dedup on reservationId, so the retry
+   * either recovers the original settlement or lands it now, never
+   * twice. The budget cap rides the retry as maxMicros.
+   *
+   * Outcomes:
+   *   settled — the wallet charged: the delivery transition is applied
+   *             (a paid delivery must not be voided by expiry or
+   *             abandonment) and the PDF bytes stay as the artifact.
+   *   cleared — definitive rejection: hold released, bytes deleted,
+   *             deliveryHold cleared — the caller's transition may
+   *             proceed on the returned project.
+   *   pending — still unknown: NOTHING is released or deleted; the
+   *             caller re-arms the alarm or answers retryable.
+   */
+  async resolveDeliveryHold(project) {
+    const hold = project && project.deliveryHold;
+    if (!hold || !hold.reservationId || !hold.accountId) {
+      return { outcome: 'none', project };
+    }
+    if (project.state !== STATES.OPEN) {
+      // A terminal project cannot take the delivery transition, so a
+      // stray hold here is residue: release it (a no-op if it secretly
+      // settled) and purge the bytes. Committing is never attempted —
+      // a terminal project must not settle a new charge.
+      await releaseHold(this.env, hold);
+      const cleaned = await this.deletePdf();
+      const next = { ...project, deliveryHold: null };
+      await this.save(next);
+      if (!cleaned) await this.scheduleNextAlarm(next).catch(() => {});
+      return { outcome: 'cleared', project: next };
+    }
+    // The artifact must actually be stored before a settlement can
+    // complete a delivery. KEY_PDF.stored flips true only after the
+    // bucket write resolves and BEFORE commitOp runs, so a hold whose
+    // record says otherwise means the commit was never reached — no
+    // charge can exist, and releasing is provably safe. Settling it
+    // would bill an artifact nobody can open.
+    const pdf = await this.state.storage.get(KEY_PDF);
+    if (!pdf || pdf.stored !== true) {
+      await releaseHold(this.env, hold);
+      const cleaned = await this.deletePdf();
+      const next = { ...project, deliveryHold: null };
+      await this.save(next);
+      if (!cleaned) await this.scheduleNextAlarm(next).catch(() => {});
+      return { outcome: 'cleared', project: next };
+    }
+    const committed = await commitOp(
+      this.env,
+      hold,
+      BILLING_OP,
+      Number.isFinite(Number(hold.units)) && Number(hold.units) > 0 ? Number(hold.units) : 1,
+      budgetCapMicros(project),
+    );
+    if (committed === null) return { outcome: 'pending', project };
+    if (committed.ok !== true) {
+      await releaseHold(this.env, hold);
+      const cleaned = await this.deletePdf();
+      const next = { ...project, deliveryHold: null };
+      await this.save(next);
+      if (!cleaned) await this.scheduleNextAlarm(next).catch(() => {});
+      return { outcome: 'cleared', project: next };
+    }
+    // The charge landed — complete the delivery. Any failure below
+    // leaves deliveryHold set and returns pending: the next resolution
+    // retries the commit, which dedups to this same result.
+    try {
+      // Price the transition at the rate that actually charged — the
+      // stored snapshot can be stale-high after a rate-card cut, which
+      // would trip deliverProject's budget guard on a charge that fit.
+      const currentMicrosPerUnit = await quoteOp(this.env, BILLING_OP, 1);
+      let effective = project;
+      if (Number.isFinite(currentMicrosPerUnit)
+        && currentMicrosPerUnit !== project.rate.microsPerUnit) {
+        effective = {
+          ...effective,
+          rate: { microsPerUnit: currentMicrosPerUnit, currency: project.rate.currency },
+        };
+      }
+      const now = Date.now();
+      // deliverProject refuses expired projects, but the commit was
+      // attempted while the project was live — extend the TTL to the
+      // resolution instant so the transition stamps the true
+      // settlement time instead of failing or backdating.
+      if (isExpired(effective, now)) {
+        effective = { ...effective, expiresAt: now + 1 };
+      }
+      const result = deliverProject(effective, {
+        now,
+        renderedAt: Number.isFinite(Number(hold.renderedAt))
+          ? Number(hold.renderedAt)
+          : undefined,
+      });
+      const chargedMicros = Number.isFinite(Number(committed.chargedMicros))
+        ? Number(committed.chargedMicros)
+        : (Number.isFinite(project.estimate && project.estimate.micros)
+          ? project.estimate.micros
+          : result.event.micros);
+      result.event.micros = chargedMicros;
+      const next = { ...result.project, deliveryHold: null };
+      await this.save(next);
+      try {
+        await this.scheduleNextAlarm(next);
+      } catch {
+        // Retention unarmed — the next alarm fire re-arms it; the
+        // settled delivery itself is already durable.
+        await this.state.storage.setAlarm(now + 60000).catch(() => {});
+      }
+      return { outcome: 'settled', project: next, event: result.event };
+    } catch (err) {
+      console.error('delivery hold resolution failed after commit:', err);
+      return { outcome: 'pending', project };
+    }
   }
 
   /**
@@ -662,47 +782,52 @@ export class ProjectDO {
       });
     }
 
-    // ── the budget cap, against the wallet's own price ───────────────
-    // The estimate is quoted fresh from the rate card: the cap must be
-    // checked against what the commit will actually charge, not the
-    // rate snapshot the project opened with (the card can be re-priced
-    // between open and deliver).
-    const authoritativeMicros = units > 0 ? await quoteOp(this.env, BILLING_OP, units) : 0;
-    if (authoritativeMicros > project.budget.micros) {
-      return jsonResponse(402, {
-        error: 'the metered total exceeds the budget',
-        code: 'BUDGET_EXCEEDED',
-        budget: project.budget,
-        micros: authoritativeMicros,
-        formatted: formatMicrosAmount(authoritativeMicros, project.rate.currency),
-      });
-    }
-    // Refresh the rate snapshot to the card's current rate so the
-    // billable transition below prices what the wallet will charge.
-    const currentMicrosPerUnit = await quoteOp(this.env, BILLING_OP, 1);
-    if (currentMicrosPerUnit !== project.rate.microsPerUnit) {
-      project = {
-        ...project,
-        rate: { microsPerUnit: currentMicrosPerUnit, currency: project.rate.currency },
-      };
-    }
-
-    // ── admit: reserve the estimate on the caller's wallet ───────────
-    // The worker injects the caller's creds_live_ key as billingKey.
-    // A hold surviving from a crashed earlier attempt is reused, so a
-    // retry commits the SAME reservation — creds commits are idempotent
-    // on reservationId, which is what makes a lost response safe. The
-    // hold lives on this project's own record, so it can only ever be
-    // this project's reservation.
-    const billingKey = typeof body.billingKey === 'string' ? body.billingKey : '';
-    if (!billingKey) {
-      return jsonResponse(400, {
-        error: 'deliver requires the caller billing key (billingKey)',
-        code: 'INVALID_INPUT',
-      });
-    }
+    // ── admit ────────────────────────────────────────────────────────
+    // An outstanding hold means an earlier commit's outcome is still
+    // unknown: its reservation was authorized for exactly these units,
+    // so the fresh quote/budget checks below apply ONLY when creating
+    // a new authorization. An identical retry resolves the existing
+    // reservation directly — the wallet dedups on reservationId and
+    // the budget cap still rides the commit as maxMicros.
     let hold = project.deliveryHold || null;
-    if (!hold || !hold.reservationId || !hold.accountId) {
+    const reusingHold = holdOutstanding && hold !== null;
+    let authoritativeMicros = Number.isFinite(project.estimate && project.estimate.micros)
+      ? project.estimate.micros
+      : 0;
+    if (!reusingHold) {
+      // ── the budget cap, against the wallet's own price ────────────
+      // The estimate is quoted fresh from the rate card: the cap must
+      // be checked against what the commit will actually charge, not
+      // the rate snapshot the project opened with (the card can be
+      // re-priced between open and deliver).
+      authoritativeMicros = units > 0 ? await quoteOp(this.env, BILLING_OP, units) : 0;
+      if (authoritativeMicros > project.budget.micros) {
+        return jsonResponse(402, {
+          error: 'the metered total exceeds the budget',
+          code: 'BUDGET_EXCEEDED',
+          budget: project.budget,
+          micros: authoritativeMicros,
+          formatted: formatMicrosAmount(authoritativeMicros, project.rate.currency),
+        });
+      }
+      // Refresh the rate snapshot to the card's current rate so the
+      // billable transition below prices what the wallet will charge.
+      const currentMicrosPerUnit = await quoteOp(this.env, BILLING_OP, 1);
+      if (currentMicrosPerUnit !== project.rate.microsPerUnit) {
+        project = {
+          ...project,
+          rate: { microsPerUnit: currentMicrosPerUnit, currency: project.rate.currency },
+        };
+      }
+
+      // The worker injects the caller's creds_live_ key as billingKey.
+      const billingKey = typeof body.billingKey === 'string' ? body.billingKey : '';
+      if (!billingKey) {
+        return jsonResponse(400, {
+          error: 'deliver requires the caller billing key (billingKey)',
+          code: 'INVALID_INPUT',
+        });
+      }
       hold = await authorizeOp(this.env, billingKey, BILLING_OP, units);
       project = {
         ...project,
@@ -711,9 +836,27 @@ export class ProjectDO {
           accountId: hold.accountId,
           units,
           at: now,
+          // Carried so a settlement resolved later (alarm/abandon)
+          // can stamp the same renderedAt the delivery attempted.
+          renderedAt: Number.isFinite(Number(body.renderedAt))
+            ? Number(body.renderedAt)
+            : null,
         },
       };
       await this.save(project);
+    } else {
+      // Hold reuse: no fresh quote or budget gate — the reservation
+      // already covers exactly these units. But the rate SNAPSHOT is
+      // still refreshed: deliverProject's budget guard prices from it,
+      // and a stale-high rate after a rate-card cut would reject a
+      // settlement the wallet would happily complete.
+      const currentMicrosPerUnit = await quoteOp(this.env, BILLING_OP, 1);
+      if (currentMicrosPerUnit !== project.rate.microsPerUnit) {
+        project = {
+          ...project,
+          rate: { microsPerUnit: currentMicrosPerUnit, currency: project.rate.currency },
+        };
+      }
     }
 
     // ── the bytes ────────────────────────────────────────────────────
@@ -767,6 +910,9 @@ export class ProjectDO {
     // definitive ok:false releases the hold and removes the bytes.
     const committed = await commitOp(this.env, hold, BILLING_OP, units, budgetCapMicros(project));
     if (committed === null) {
+      // Arm the resolution retry so the hold is settled even if the
+      // caller never retries the delivery.
+      await this.scheduleNextAlarm(project).catch(() => {});
       return jsonResponse(503, {
         error: 'creds.im billing commit outcome is unknown — retry the same delivery; it cannot be charged twice',
         code: 'BILLING_UNAVAILABLE',
@@ -826,12 +972,34 @@ export class ProjectDO {
 
   async handleAbandon(request) {
     const body = await readJson(request).catch(() => ({}));
-    const project = await this.load();
+    let project = await this.load();
     if (!project) {
       return jsonResponse(404, { error: 'no such project', code: 'NOT_FOUND' });
     }
     const ownership = mutationOwnershipResponse(project, request, body);
     if (ownership) return ownership;
+    // An outstanding delivery hold means a commit outcome is unknown:
+    // resolve it before the project may terminate. A landed charge
+    // completes the delivery (the customer paid — abandonment must
+    // not erase it), a definitive rejection clears the way, and a
+    // still-unknown outcome refuses the abandon rather than releasing
+    // a hold that may already have settled.
+    const resolution = await this.resolveDeliveryHold(project);
+    if (resolution.outcome === 'pending') {
+      await this.scheduleNextAlarm(project).catch(() => {});
+      return jsonResponse(503, {
+        error: 'delivery settlement is unresolved — retry the abandon; nothing was released or deleted',
+        code: 'BILLING_UNAVAILABLE',
+      });
+    }
+    project = resolution.project;
+    if (project.state === STATES.DELIVERED) {
+      return jsonResponse(409, {
+        error: 'the delivery settled — the project cannot be abandoned',
+        code: 'ILLEGAL_TRANSITION',
+        project: summarise(project),
+      });
+    }
     const now = Number.isFinite(Number(body.now)) ? Number(body.now) : Date.now();
     const result = abandonProject(project, { now });
     const next = { ...result.project, deliveryHold: null };
@@ -942,7 +1110,28 @@ export class ProjectDO {
       const now = Date.now();
 
       if (project.state === STATES.OPEN) {
+        // A delivery hold means a commit outcome is unknown: resolve
+        // it before expiry may void the project or cleanup may purge
+        // the bytes — a landed charge completes the delivery, a
+        // definitive rejection clears the way, and a still-unknown
+        // outcome keeps everything for the next alarm.
+        const resolveIfHeld = async () => {
+          if (!project.deliveryHold) return 'none';
+          const resolution = await this.resolveDeliveryHold(project);
+          if (resolution.outcome === 'pending') {
+            await this.state.storage.setAlarm(now + 60000);
+            return 'pending';
+          }
+          project = resolution.project;
+          if (project.state === STATES.DELIVERED) {
+            await this.scheduleNextAlarm(project);
+            return 'delivered';
+          }
+          return resolution.outcome;
+        };
         if (isExpired(project, now)) {
+          const gate = await resolveIfHeld();
+          if (gate === 'pending' || gate === 'delivered') return;
           const result = expireProject(project, { now });
           const next = { ...result.project, deliveryHold: null };
           await this.save(next);
@@ -955,8 +1144,11 @@ export class ProjectDO {
           await this.scheduleNextAlarm(next);
           return;
         }
-        // Fired early (a cleanup retry): purge orphaned delivery
-        // bytes if a failed commit left any, then re-arm expiry.
+        // Fired early (a cleanup/settlement retry): resolve any
+        // outstanding hold, then purge orphaned delivery bytes if a
+        // failed commit left any, then re-arm expiry.
+        const gate = await resolveIfHeld();
+        if (gate === 'pending' || gate === 'delivered') return;
         if (await this.state.storage.get(KEY_PDF)) {
           const cleaned = await this.deletePdf();
           if (!cleaned) {
@@ -985,9 +1177,13 @@ export class ProjectDO {
         return;
       }
 
-      // ABANDONED / EXPIRED: retry a failed bytes cleanup, if any, and
-      // make sure a crashed delivery's wallet hold was released.
-      await this.releaseDeliveryHold(project);
+      // ABANDONED / EXPIRED: a stray delivery hold is residue — resolve
+      // it (release + purge, never a commit on a terminal project) —
+      // then retry any failed bytes cleanup.
+      if (project.deliveryHold) {
+        const resolution = await this.resolveDeliveryHold(project);
+        project = resolution.project;
+      }
       if (await this.state.storage.get(KEY_PDF)) {
         const cleaned = await this.deletePdf();
         if (!cleaned) {

@@ -284,7 +284,7 @@ describe("render worker — creds.im metering", () => {
     expect(billing.calls.release).toHaveLength(1);
   });
 
-  test("thrown commit (null result) → release + billing error", async () => {
+  test("ambiguous commit outcome → retried on the same reservation, hold kept, billing error", async () => {
     const billing = fakeBilling({
       commit: async () => { throw new Error("rpc down"); },
     });
@@ -293,7 +293,14 @@ describe("render worker — creds.im metering", () => {
     expect(resp.status).toBe(503);
     const body = await resp.json();
     expect(body.code).toBe("BILLING_UNAVAILABLE");
-    expect(billing.calls.release).toHaveLength(1);
+    // settleOp retries the SAME reservation — commits dedup on
+    // reservationId — and a still-unknown outcome must NOT release:
+    // the reservation may have settled, and releasing could orphan a
+    // real charge. It expires on its own TTL instead.
+    expect(billing.calls.commit.length).toBe(3);
+    const reservationIds = new Set(billing.calls.commit.map((c) => c.reservationId));
+    expect(reservationIds.size).toBe(1);
+    expect(billing.calls.release).toHaveLength(0);
   });
 
   test("invalid JSON body → hold released, no upstream call", async () => {

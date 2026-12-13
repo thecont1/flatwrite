@@ -126,26 +126,28 @@ describe('createChatClient', () => {
     expect(client.model).toBe(DEFAULT_MODEL);
   });
 
-  test('honours ASSIST_MODEL and OPENROUTER_BASE_URL overrides', () => {
+  test('honours ASSIST_MODEL and OPENROUTER_BASE_URL overrides', async () => {
+    const fetchImpl = mockFetch(async (url, body) => {
+      expect(url).toBe('http://stub.local/v1/chat/completions');
+      expect(body.model).toBe('anthropic/claude-haiku-4.5');
+      return {
+        model: body.model,
+        choices: [{ message: { content: 'ok' } }],
+        usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+      };
+    });
     const client = createChatClient(
       {
         OPENROUTER_API_KEY: OPENROUTER,
         ASSIST_MODEL: 'anthropic/claude-haiku-4.5',
         OPENROUTER_BASE_URL: 'http://stub.local/v1/',
       },
-      {
-        fetch: mockFetch(async (url, body) => {
-          expect(url).toBe('http://stub.local/v1/chat/completions');
-          expect(body.model).toBe('anthropic/claude-haiku-4.5');
-          return {
-            model: body.model,
-            choices: [{ message: { content: 'ok' } }],
-            usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
-          };
-        }),
-      },
+      { fetch: fetchImpl },
     );
     expect(client.model).toBe('anthropic/claude-haiku-4.5');
+    await client.chat({ messages: [{ role: 'user', content: 'hi' }] });
+    // The assertions inside the mock only run if chat actually fetches.
+    expect(fetchImpl.mock.calls.length).toBe(1);
   });
 
   test('throws when OPENROUTER_API_KEY is missing', () => {

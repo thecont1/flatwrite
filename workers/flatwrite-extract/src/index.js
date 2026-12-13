@@ -24,7 +24,7 @@ import { enginesReady } from './engines.js';
 import {
   presentedCredsKey,
   authorizeOp,
-  commitOp,
+  settleOp,
   releaseHold,
   toBillingError,
   BillingError,
@@ -416,8 +416,16 @@ async function handleExtract(req, env, devOrigins, opts = {}) {
       allowTypes: ALLOW_TYPES,
     });
     if (hold) {
-      const committed = await commitOp(env, hold, 'extract', 1);
-      if (!committed || committed.ok !== true) {
+      // settleOp retries an UNKNOWN commit outcome on the same
+      // reservation (commits dedup on reservationId); only a
+      // definitive rejection releases the hold — a null outcome may
+      // have settled, so the converted document is never returned
+      // unbilled and the hold is never orphaned by a blind release.
+      const committed = await settleOp(env, hold, 'extract', 1);
+      if (committed === null) {
+        return billingErrorResponse(toBillingError(committed), cors);
+      }
+      if (committed.ok !== true) {
         await releaseHold(env, hold);
         return billingErrorResponse(toBillingError(committed), cors);
       }
