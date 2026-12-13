@@ -54,14 +54,33 @@ function pricePdfDelivery(units) {
 }
 
 /**
+ * BILLING_BALANCE_MICROS accepts any non-negative integer — including
+ * 0, which must mean "broke", not "unset". Only an absent value falls
+ * back to the default; anything else that is not a valid amount is a
+ * configuration error, not a silent reset.
+ */
+function configuredBalanceMicros(raw) {
+  if (raw === undefined || raw === null || raw === '') return DEFAULT_BALANCE_MICROS;
+  const n = Number(raw);
+  if (!Number.isSafeInteger(n) || n < 0) {
+    throw new Error(`BILLING_BALANCE_MICROS must be a non-negative integer, got ${JSON.stringify(raw)}`);
+  }
+  return n;
+}
+
+/**
  * An in-memory BillingRPC stand-in. Same method names and result
  * shapes as the creds-billing WorkerEntrypoint; state is per-service
  * instance so each test run starts funded and empty.
+ *
+ * availableMicros is spendable-now: balance minus open holds minus
+ * settled spends. A hold deducts at authorize, restores at release,
+ * and converts to the actual charge at commit — so two concurrent
+ * authorizes can never spend the same micros, and a commit settles
+ * exactly once.
  */
 function fakeBilling(env) {
-  const balanceMicros = Number(env.BILLING_BALANCE_MICROS) > 0
-    ? Number(env.BILLING_BALANCE_MICROS)
-    : DEFAULT_BALANCE_MICROS;
+  const balanceMicros = configuredBalanceMicros(env.BILLING_BALANCE_MICROS);
   let availableMicros = balanceMicros;
   const reservations = new Map(); // reservationId -> {accountId, estimateMicros, committed}
   let seq = 0;
@@ -103,6 +122,9 @@ function fakeBilling(env) {
         return fail(402, 'insufficient_credits', { availableMicros });
       }
       const reservationId = `res_local_${++seq}`;
+      // The hold deducts immediately: concurrent authorizes cannot
+      // both spend the same micros.
+      availableMicros -= estimateMicros;
       reservations.set(reservationId, {
         accountId: 'acct_local_dev',
         estimateMicros,
@@ -128,9 +150,22 @@ function fakeBilling(env) {
       if (service !== 'flatwrite' || op !== 'pdf_delivery') {
         return fail(400, 'unknown_op');
       }
+      // The caller's hard cap, enforced exactly like the real wallet:
+      // a rate move between quote and commit cannot debit past it.
+      if (request && request.maxMicros !== undefined && request.maxMicros !== null) {
+        const cap = Number(request.maxMicros);
+        if (!Number.isSafeInteger(cap) || cap < 0) return fail(400, 'invalid_request');
+        const priced = pricePdfDelivery(quantity);
+        if (priced !== null && priced > cap) {
+          return fail(402, 'budget_exceeded', { amountMicros: priced, maxMicros: cap });
+        }
+      }
       const chargedMicros = pricePdfDelivery(quantity);
       if (chargedMicros === null) return fail(400, 'invalid_quantity');
-      availableMicros = Math.max(0, availableMicros - chargedMicros);
+      // The hold converts to the actual charge: the estimate returns
+      // to available and the priced amount leaves. An overrun may take
+      // available negative — the next authorize is what fails.
+      availableMicros += hold.estimateMicros - chargedMicros;
       hold.committed = true;
       hold.chargedMicros = chargedMicros;
       return ok({ chargedMicros, availableMicros, duplicate: false });
@@ -139,6 +174,7 @@ function fakeBilling(env) {
     async release(reservationId, accountId) {
       const hold = reservations.get(reservationId);
       if (!hold || hold.accountId !== accountId) return ok({});
+      if (!hold.committed) availableMicros += hold.estimateMicros;
       reservations.delete(reservationId);
       return ok({});
     },

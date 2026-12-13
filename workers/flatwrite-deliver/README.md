@@ -106,6 +106,12 @@ The route `flatwrite.creds.im/v1/projects*` is declared in `wrangler.toml`;
 the `creds.im` zone must already route the hostname (it does — the other
 flatwrite workers share it).
 
+Before the first delivery, provision `DOWNLOAD_TOKEN_SECRET`
+(`wrangler secret put DOWNLOAD_TOKEN_SECRET`) if buyers should open
+delivered PDFs in a browser without a creds key: the delivery response's
+`url` then carries a 15-minute signed `token`/`expires` pair. Without it
+the artifact URL stays key-gated (the `API_KEY` secret signs instead).
+
 ## Tests
 
 `bun run test` at the repo root covers the project state machine, the DO

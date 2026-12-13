@@ -60,6 +60,9 @@ bucket_name = "flatwrite-pdfs"
 
 [vars]
 CURRENCY = "USD"
+# Public base the delivered-PDF artifact URLs are built on. Must be the
+# hostname this worker's /v1/projects* routes are actually served from.
+PUBLIC_BASE_URL = "https://flatwrite.creds.im"
 
 # Workers Logs (free tier).
 [observability]

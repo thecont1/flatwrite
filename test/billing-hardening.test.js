@@ -25,10 +25,25 @@
  */
 
 import { describe, test, expect } from "bun:test";
+import { PDFDocument } from "pdf-lib";
 import projectCore from "../core/project.js";
 
-const PDF_B64 = btoa("%PDF-1.4\n1 0 obj\n<< /Type /Page /Parent 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Count 1 /Kids [1 0 R] >>\nendobj\ntrailer\n<<>>\nstartxref\n0\n%%EOF");
-const PDF_B64_2 = btoa("%PDF-1.7\n1 0 obj\n<< /Type /Page /Parent 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Count 1 /Kids [1 0 R] >>\nendobj\n3 0 obj\n<< /Note (second revision) >>\nendobj\ntrailer\n<<>>\nstartxref\n0\n%%EOF");
+/* Deliveries must carry bytes a real PDF parser can measure — the
+ * worker rejects anything pdf-lib cannot load, so the fixtures are
+ * genuine generated documents, not %PDF-flavored text. */
+async function realPdfB64(pages) {
+  const doc = await PDFDocument.create();
+  for (let i = 0; i < pages; i++) doc.addPage([612, 792]);
+  const bytes = await doc.save();
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  }
+  return btoa(bin);
+}
+
+const PDF_B64 = await realPdfB64(1);
+const PDF_B64_2 = await realPdfB64(2);
 
 const MICROS_PER_UNIT = 20000; // flatwrite.pdf_delivery card rate
 const CREDS_HEADERS = { Authorization: "Bearer creds_live_testkey" };
@@ -119,8 +134,19 @@ function fakeBilling(overrides = {}) {
       if (hold.committed) {
         return ok({ chargedMicros: hold.chargedMicros, availableMicros: balanceMicros, duplicate: true });
       }
-      const chargedMicros = price((request || {}).quantity);
+      const req = request || {};
+      const chargedMicros = price(req.quantity);
       if (chargedMicros === null) return fail(400, "invalid_quantity");
+      // The caller's hard cap, enforced like the real wallet before
+      // any debit: a rate move between quote and commit cannot
+      // charge past it.
+      if (req.maxMicros !== undefined && req.maxMicros !== null) {
+        const cap = Number(req.maxMicros);
+        if (!Number.isSafeInteger(cap) || cap < 0) return fail(400, "invalid_request");
+        if (chargedMicros > cap) {
+          return fail(402, "budget_exceeded", { amountMicros: chargedMicros, maxMicros: cap });
+        }
+      }
       balanceMicros = Math.max(0, balanceMicros - chargedMicros);
       hold.committed = true;
       hold.chargedMicros = chargedMicros;
@@ -186,13 +212,8 @@ async function deliver(call, id, body = {}) {
   });
 }
 
-function multiPagePdfB64(pages) {
-  const objs = [];
-  for (let i = 1; i <= pages; i++) {
-    objs.push(`${i} 0 obj\n<< /Type /Page /Parent 99 0 R >>\nendobj`);
-  }
-  const text = `%PDF-1.4\n${objs.join("\n")}\n99 0 obj\n<< /Type /Pages /Count ${pages} >>\nendobj\ntrailer\n<<>>\nstartxref\n0\n%%EOF`;
-  return btoa(text);
+async function multiPagePdfB64(pages) {
+  return realPdfB64(pages);
 }
 
 async function sha256HexOf(bytes) {
@@ -210,8 +231,15 @@ describe("delivery ordering and validation", () => {
 
     const again = await deliver(call, "ord_1", { bytesBase64: PDF_B64_2 });
     expect(again.status).toBe(409);
+    // The stored object is still the FIRST upload's bytes — compare
+    // against the decoded payload, not just an EOF marker.
     const stored = env.PDF_BUCKET.objects.get("projects/ord_1/document.pdf");
-    expect(new TextDecoder().decode(stored.value ?? stored)).toContain("%%EOF");
+    const storedBytes = stored.value instanceof Uint8Array
+      ? stored.value
+      : new Uint8Array(stored.value ?? stored);
+    const firstBytes = Uint8Array.from(atob(PDF_B64), (c) => c.charCodeAt(0));
+    expect(storedBytes.length).toBe(firstBytes.length);
+    expect(Buffer.from(storedBytes).equals(Buffer.from(firstBytes))).toBe(true);
     const status = await (await call("/v1/projects/ord_1", { headers: CREDS_HEADERS })).json();
     expect(status.event.eventId).toBe(firstBody.event.eventId);
   });
@@ -257,7 +285,7 @@ describe("delivery ordering and validation", () => {
     const delivered = await deliver(call, "ord_4", {
       // A readable 40-page artifact: the measured count (not the
       // declared pages) prices the replacement.
-      bytesBase64: multiPagePdfB64(40), markdown: big, pages: 40,
+      bytesBase64: await multiPagePdfB64(40), markdown: big, pages: 40,
     });
     expect(delivered.status).toBe(200);
     const body = await delivered.json();
@@ -372,16 +400,20 @@ describe("iteration never touches the wallet", () => {
     const { call } = await httpHarness({ BILLING: billing });
     const balanceBefore = billing._balance();
 
-    await openProject(call, "free_1", { markdown: "# Iterate\n\ntext" });
-    await call("/v1/projects/free_1/passes", {
+    const opened = await openProject(call, "free_1", { markdown: "# Iterate\n\ntext" });
+    expect(opened.status).toBe(201);
+    const passed = await call("/v1/projects/free_1/passes", {
       method: "POST", headers: CREDS_HEADERS, body: { kind: "content", markdown: "# Iterate\n\nmore text" },
     });
-    await call("/v1/projects/free_1/budget", {
+    expect(passed.status).toBe(200);
+    const budgeted = await call("/v1/projects/free_1/budget", {
       method: "POST", headers: CREDS_HEADERS, body: { budgetAmount: 500 },
     });
-    await call("/v1/projects/free_1/estimate", {
+    expect(budgeted.status).toBe(200);
+    const estimated = await call("/v1/projects/free_1/estimate", {
       method: "POST", headers: CREDS_HEADERS, body: { markdown: "# Iterate" },
     });
+    expect(estimated.status).toBe(200);
 
     expect(billing.calls.authorize.length).toBe(0);
     expect(billing.calls.commit.length).toBe(0);
@@ -529,11 +561,25 @@ describe("crash-safe settlement", () => {
 
 describe("retention and cleanup", () => {
   test("delivered projects purge bytes and markdown at retention; the event stays", async () => {
-    const { call, env } = await httpHarness({ PDF_RETENTION_MS: "1000" });
+    const { call, env } = await httpHarness({
+      PDF_RETENTION_MS: "1000",
+      DOWNLOAD_TOKEN_SECRET: "retention-secret",
+      PUBLIC_BASE_URL: "https://flatwrite.creds.im",
+    });
     await openProject(call, "ret_1", { markdown: "# Secret draft" });
     const delivered = await deliver(call, "ret_1");
     expect(delivered.status).toBe(200);
     expect(env.PDF_BUCKET.objects.size).toBe(1);
+
+    // The signed artifact URL the delivery returned opens the PDF
+    // with no credentials — prove it works BEFORE retention so the
+    // post-purge 404 below is about the missing bytes, not a bad URL.
+    const deliveredBody = await delivered.json();
+    expect(deliveredBody.url).toContain("token=");
+    const artifactPath = new URL(deliveredBody.url).pathname + new URL(deliveredBody.url).search;
+    const before = await call(artifactPath);
+    expect(before.status).toBe(200);
+    expect(before.headers.get("content-type")).toContain("application/pdf");
 
     const instance = env.PROJECT_DO.instances.get("ret_1");
     const project = await instance.load();
@@ -546,6 +592,11 @@ describe("retention and cleanup", () => {
     expect(status.event).not.toBe(null);
     const doc = await call("/v1/projects/ret_1/document.pdf");
     expect(doc.status).toBe(401); // no token, no key
+    // The still-valid token now reaches a project whose bytes are
+    // gone: the missing-document response, not a auth failure.
+    const after = await call(artifactPath);
+    expect(after.status).toBe(404);
+    expect((await after.json()).code).toBe("NOT_FOUND");
   });
 
   test("a failed bucket delete keeps the cleanup record and retries", async () => {
@@ -631,7 +682,7 @@ describe("security audit: the bill is measured from the artifact", () => {
     const { call, env } = await httpHarness({ BILLING: billing });
     await openProject(call, "sec_meas", { pages: 1 });
 
-    const threePages = multiPagePdfB64(3);
+    const threePages = await multiPagePdfB64(3);
     const delivered = await deliver(call, "sec_meas", {
       bytesBase64: threePages, sha256: "aaaa", pageCount: 1,
     });
@@ -654,7 +705,7 @@ describe("security audit: the bill is measured from the artifact", () => {
     // 4 minor units = 40000 micros = a 2-unit budget at 20000/unit.
     await openProject(call, "sec_over", { pages: 1, budgetAmount: 4 });
 
-    const res = await deliver(call, "sec_over", { bytesBase64: multiPagePdfB64(3) });
+    const res = await deliver(call, "sec_over", { bytesBase64: await multiPagePdfB64(3) });
     expect(res.status).toBe(402);
     expect((await res.json()).code).toBe("BUDGET_EXCEEDED");
     expect(billing.calls.authorize.length).toBe(0);

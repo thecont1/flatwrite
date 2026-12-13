@@ -166,9 +166,17 @@ async function req(method, url, { key, body, raw, headers = {} } = {}) {
         h['content-type'] = 'application/json';
         payload = JSON.stringify(body);
     }
-    const resp = await fetch(url, { method, headers: h, body: payload });
+    // One deadline covers headers AND body: a hung resp.json() must
+    // fail the run, not stall it — and a timeout must propagate, not
+    // be swallowed by the JSON parse catch below.
+    const signal = AbortSignal.timeout(30000);
+    const resp = await fetch(url, { method, headers: h, body: payload, signal });
     let json = null;
-    try { json = await resp.json(); } catch { }
+    try {
+        json = await resp.json();
+    } catch (e) {
+        if (signal.aborted) throw e;
+    }
     return { status: resp.status, json, headers: resp.headers };
 }
 
@@ -387,9 +395,13 @@ async function main() {
             `available_micros=${brokeRender.json && brokeRender.json.available_micros}`);
 
         const brokeUsage = await req('GET', `${BASE_BILLING}/v1/usage`, { key: broke.plaintext });
-        const brokeSpends = ((brokeUsage.json && brokeUsage.json.spends) || []).filter((s) => s.service === 'flatwrite');
-        row('failed authorize charged nothing', brokeSpends.length === 0,
-            `spends=${JSON.stringify(brokeSpends).slice(0, 200)}`);
+        // Require a real usage payload: an error response must not
+        // pass the check through an empty-array fallback.
+        const brokeSpends = brokeUsage.status === 200 && brokeUsage.json && Array.isArray(brokeUsage.json.spends)
+            ? brokeUsage.json.spends.filter((s) => s.service === 'flatwrite')
+            : null;
+        row('failed authorize charged nothing', brokeSpends !== null && brokeSpends.length === 0,
+            `status=${brokeUsage.status} spends=${JSON.stringify(brokeSpends).slice(0, 200)}`);
 
         info('== 3. bogus creds_live_ key: POST /v1/render → 401 ==');
         const bogusRender = await req('POST', `${BASE_RENDER}/v1/render`, { key: credsKey(), body: renderBody });

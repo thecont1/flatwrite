@@ -220,6 +220,35 @@ export function registerPdfProjectTools(server: McpServer, config: ServiceConfig
     ? { Authorization: `Bearer ${config.credsKey}` }
     : {};
 
+  /**
+   * Prove the caller's creds key before spending a renderer pass on
+   * it. Deliver authenticates every request through the same
+   * identify() path, so a status read on a project that cannot exist
+   * answers 404 for a live key and 401/403 for a dead one — the same
+   * criteria open_project's later calls will be judged by, checked
+   * before pagination starts.
+   */
+  async function validateCredsKey(): Promise<{ ok: true } | { ok: false; result: any }> {
+    const probe = `p_keycheck_${crypto.randomUUID()}`;
+    const res = await callService(
+      deliverUrl,
+      `/v1/projects/${encodeURIComponent(probe)}`,
+      undefined,
+      deliverHeaders,
+      'GET',
+    );
+    if (res.status === 404) return { ok: true };
+    const payload = res.payload || {};
+    return {
+      ok: false,
+      result: deliverErrorResult({
+        ...payload,
+        code: payload.code || (res.status === 401 || res.status === 403 ? 'UNAUTHORIZED' : 'SERVICE_UNAVAILABLE'),
+        error: payload.error || 'the creds.im key could not be verified',
+      }),
+    };
+  }
+
   const register = (name: string, handler: (args: any) => Promise<any>) => {
     const spec = specs.get(name)!;
     server.registerTool(
@@ -274,6 +303,12 @@ export function registerPdfProjectTools(server: McpServer, config: ServiceConfig
     if (!markdown.trim()) {
       return errorResult('INVALID_INPUT', 'markdown is required');
     }
+
+    // The key must survive deliver's own auth before /layout burns a
+    // renderer pass — a dead key would otherwise paginate first and be
+    // rejected at open.
+    const keyCheck = await validateCredsKey();
+    if (!keyCheck.ok) return keyCheck.result;
 
     // Paginate first: the page count is the biggest term in the quote,
     // and it has to be the real one.

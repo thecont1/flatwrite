@@ -75,6 +75,10 @@ export function toBillingError(result) {
     case 401:
       return new BillingError(401, 'unauthorized', 'Unknown or invalid creds.im API key.');
     case 402:
+      if (result.code === 'budget_exceeded') {
+        return new BillingError(402, 'budget_exceeded',
+          'The charge exceeds the project budget — raise the budget or reduce the document.');
+      }
       return new BillingError(402, 'insufficient_credits', TOP_UP_DETAIL, {
         available_micros: result.availableMicros ?? null,
       });
@@ -137,15 +141,18 @@ export async function authorizeOp(env, presentedKey, op, quantity) {
 }
 
 /**
- * commit(hold, op, quantity) -> the commit result.
+ * commit(hold, op, quantity, maxMicros) -> the commit result.
  * Awaited by design — must land before any release attempt for the same
  * hold. A failed commit is returned, not thrown: the caller decides
  * whether the delivered work may go unbilled (it may not — see the
- * workers' finally-release pattern).
+ * workers' finally-release pattern). `maxMicros` is an optional hard
+ * cap the wallet enforces against the priced amount — a caller budget
+ * that survives a rate-card move between quote and commit.
  */
-export async function commitOp(env, hold, op, quantity = 1) {
+export async function commitOp(env, hold, op, quantity = 1, maxMicros) {
   if (!hold || !hold.reservationId || !hold.accountId) return null;
   const request = { service: BILLING_SERVICE, op, quantity };
+  if (Number.isFinite(maxMicros)) request.maxMicros = maxMicros;
   try {
     return await call(env, 'commit', [hold.reservationId, hold.accountId, request]);
   } catch (e) {

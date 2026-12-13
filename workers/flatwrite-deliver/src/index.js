@@ -178,12 +178,17 @@ function projectStub(env, projectId) {
 /**
  * Forward a request to the project's Durable Object and pass the
  * answer on. `auth` carries the identified account and the caller's
- * raw creds key: the account binds ownership, the key is what the
- * delivery settles against.
+ * raw creds key: the account binds ownership — forwarded BOTH in the
+ * body and as a query parameter, so it survives an unparseable body —
+ * and the key is what the delivery settles against.
  */
 async function forward(env, projectId, action, method, body, auth) {
   const stub = projectStub(env, projectId);
-  const request = new Request(`https://do.internal/${action}`, {
+  const sep = action.includes('?') ? '&' : '?';
+  const query = auth && auth.accountId
+    ? `${sep}accountId=${encodeURIComponent(auth.accountId)}`
+    : '';
+  const request = new Request(`https://do.internal/${action}${query}`, {
     method,
     headers: { 'Content-Type': 'application/json' },
     body: body === undefined ? undefined : JSON.stringify({
@@ -302,11 +307,12 @@ export default {
       if (action === '' && method === 'GET') {
         // `?include=markdown` returns the document itself, for the caller
         // that owns the project (the MCP tool needs it to render a
-        // delivery without the agent resending the whole thing).
+        // delivery without the agent resending the whole thing). The
+        // identified account rides along on every status read — the DO
+        // enforces ownership on both variants; include only selects
+        // the markdown field.
         const include = url.searchParams.get('include');
-        const target = include === 'markdown'
-          ? `status?include=markdown&accountId=${encodeURIComponent(auth.accountId)}`
-          : 'status';
+        const target = include === 'markdown' ? 'status?include=markdown' : 'status';
         const result = await forward(env, projectId, target, 'GET', undefined, auth);
         return jsonResponse(result.status, result.payload);
       }

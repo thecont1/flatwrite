@@ -30,6 +30,7 @@
 
 import { describe, test, expect } from "bun:test";
 import crypto from "node:crypto";
+import { PDFDocument } from "pdf-lib";
 
 import projectCore from "../core/project.js";
 import meter from "../core/meter.js";
@@ -444,7 +445,21 @@ describe("the full walk", () => {
 
 /* ── the delivery worker, against a fake BILLING binding ────────────── */
 
-const PDF_B64 = btoa("%PDF-1.4\n1 0 obj\n<< /Type /Page /Parent 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Count 1 /Kids [1 0 R] >>\nendobj\ntrailer\n<<>>\nstartxref\n0\n%%EOF");
+/* Deliveries must carry bytes a real PDF parser can measure — the
+ * worker rejects anything pdf-lib cannot load, so the fixture is a
+ * genuine generated document, not %PDF-flavored text. */
+async function realPdfB64(pages) {
+  const doc = await PDFDocument.create();
+  for (let i = 0; i < pages; i++) doc.addPage([612, 792]);
+  const bytes = await doc.save();
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  }
+  return btoa(bin);
+}
+
+const PDF_B64 = await realPdfB64(1);
 
 function fakeStorage() {
   const map = new Map();
@@ -483,10 +498,10 @@ function fakeBilling(overrides = {}) {
   const fail = (status, code, extra = {}) => ({ ok: false, status, code, ...extra });
   const ok = (extra = {}) => ({ ok: true, ...extra });
 
-  const price = (units) => {
+  const price = (units, microsPerUnit = MICROS_PER_UNIT) => {
     const qty = Number(units);
     if (!Number.isFinite(qty) || qty <= 0) return null;
-    return Math.floor(qty * MICROS_PER_UNIT + 0.5);
+    return Math.floor(qty * microsPerUnit + 0.5);
   };
 
   return {
@@ -528,8 +543,19 @@ function fakeBilling(overrides = {}) {
       if (hold.committed) {
         return ok({ chargedMicros: hold.chargedMicros, availableMicros: balanceMicros, duplicate: true });
       }
-      const chargedMicros = price((request || {}).quantity);
+      const req = request || {};
+      // commitMicrosPerUnit simulates a rate-card move between the
+      // quote and the commit; the maxMicros cap is enforced exactly
+      // like the real wallet, before any debit.
+      const chargedMicros = price(req.quantity, overrides.commitMicrosPerUnit ?? MICROS_PER_UNIT);
       if (chargedMicros === null) return fail(400, 'invalid_quantity');
+      if (req.maxMicros !== undefined && req.maxMicros !== null) {
+        const cap = Number(req.maxMicros);
+        if (!Number.isSafeInteger(cap) || cap < 0) return fail(400, 'invalid_request');
+        if (chargedMicros > cap) {
+          return fail(402, 'budget_exceeded', { amountMicros: chargedMicros, maxMicros: cap });
+        }
+      }
       balanceMicros = Math.max(0, balanceMicros - chargedMicros);
       hold.committed = true;
       hold.chargedMicros = chargedMicros;
@@ -677,6 +703,48 @@ describe('delivery worker — the shared wallet', () => {
     expect(env.BILLING._balance()).toBeLessThan(1_000_000_000);
   });
 
+  test('a rate change between quote and commit stays inside the budget', async () => {
+    // The card doubles after the quote: quote/authorize still price at
+    // MICROS_PER_UNIT, the commit prices at 2x. The project budget
+    // rides the commit as maxMicros, so the wallet itself refuses an
+    // over-budget debit instead of trusting the stale estimate.
+    const billing = fakeBilling({ commitMicrosPerUnit: MICROS_PER_UNIT * 2 });
+    const { call } = await httpHarness({ BILLING: billing });
+
+    // Fits: the doubled charge (40000 micros for 1 unit) is still
+    // under the $0.05 budget, so delivery succeeds at the wallet's
+    // own price — never above the cap sent with the commit.
+    await call('/v1/projects', {
+      method: 'POST', headers: CREDS_HEADERS,
+      body: { id: 'w_rate_ok', markdown: '# Hi\n\nsome text', budgetAmount: 5 },
+    });
+    const ok = await call('/v1/projects/w_rate_ok/deliver', {
+      method: 'POST', headers: CREDS_HEADERS, body: { bytesBase64: PDF_B64 },
+    });
+    expect(ok.status).toBe(200);
+    const okBody = await ok.json();
+    expect(okBody.receipt.micros).toBe(2 * MICROS_PER_UNIT);
+    expect(okBody.receipt.micros).toBeLessThanOrEqual(50000);
+    expect(billing.calls.commit.at(-1).request.maxMicros).toBe(50000);
+
+    // Does not fit: the same moved rate against a $0.03 budget is
+    // refused by the wallet — nothing is debited, the hold is
+    // released and the project stays OPEN for a retry or top-up.
+    await call('/v1/projects', {
+      method: 'POST', headers: CREDS_HEADERS,
+      body: { id: 'w_rate_no', markdown: '# Hi\n\nsome text', budgetAmount: 3 },
+    });
+    const no = await call('/v1/projects/w_rate_no/deliver', {
+      method: 'POST', headers: CREDS_HEADERS, body: { bytesBase64: PDF_B64 },
+    });
+    expect(no.status).toBe(402);
+    expect((await no.json()).code).toBe('BUDGET_EXCEEDED');
+    expect(billing._balance()).toBe(1_000_000_000 - 2 * MICROS_PER_UNIT);
+    expect(billing.calls.release.length).toBeGreaterThan(0);
+    const status = await (await call('/v1/projects/w_rate_no', { headers: CREDS_HEADERS })).json();
+    expect(status.project.state).toBe('OPEN');
+  });
+
   test('a second delivery is refused and cannot double-charge', async () => {
     const { call, env } = await httpHarness();
     await call('/v1/projects', { method: 'POST', headers: CREDS_HEADERS, body: { id: 'w_2', markdown: '# Hi' } });
@@ -754,7 +822,7 @@ describe('delivery worker — the shared wallet', () => {
     });
     // Fire the alarm directly — the fake storage's setAlarm just records it.
     await stub.alarm();
-    const status = await stub.fetch(new Request('https://do.internal/status'));
+    const status = await stub.fetch(new Request('https://do.internal/status?accountId=acct_wallet'));
     const body = await status.json();
     expect(body.project.state).toBe('EXPIRED');
     expect(body.event).toBe(null);

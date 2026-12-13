@@ -35,6 +35,7 @@
  * abandoned or expired project is charged nothing.
  */
 
+import { PDFDocument } from 'pdf-lib';
 import projectCore from '../../../core/project.js';
 import meter from '../../../core/meter.js';
 import {
@@ -42,6 +43,7 @@ import {
   authorizeOp,
   commitOp,
   releaseHold,
+  toBillingError,
   BillingError,
 } from '../../creds-billing.js';
 
@@ -113,6 +115,12 @@ export class ProjectDO {
     const now = Date.now();
     if (project.state === STATES.OPEN) {
       candidates.push(Number(project.expiresAt));
+      // Bytes left behind by a failed or ambiguous delivery are
+      // orphaned the moment the project stays OPEN — retry their
+      // cleanup on the same cadence the terminal states use.
+      if (await this.state.storage.get(KEY_PDF)) {
+        candidates.push(now + 60000);
+      }
     }
     if (project.state === STATES.DELIVERED && project.deliveredAt) {
       // Only arm retention while there is something to purge; after
@@ -164,11 +172,11 @@ export class ProjectDO {
 
   /**
    * Validate and decode the PDF bytes a delivery must carry. Returns
-   * the decoded bytes, or a ready-to-return error Response. A delivery
-   * must never commit a wallet charge for bytes nobody can open, and
-   * must never store bytes that are not a readable PDF.
+   * `{ bytes, pageCount }`, or a ready-to-return error Response. A
+   * delivery must never commit a wallet charge for bytes nobody can
+   * open, and must never store bytes that are not a readable PDF.
    */
-  decodePdfBody(body) {
+  async decodePdfBody(body) {
     if (!this.env.PDF_BUCKET) {
       return jsonResponse(503, {
         error: 'PDF_BUCKET is not configured',
@@ -210,19 +218,29 @@ export class ProjectDO {
         code: 'INVALID_INPUT',
       });
     }
-    // Structure, not just markers: a readable page tree must be
-    // present (/Type/Page dicts or a /Count). End markers alone
-    // qualify a file no reader can open, and an unmeasurable page
-    // count would force the bill back onto caller-declared pages.
-    // Supported PDFs are those exposing page structure uncompressed
-    // — every pipeline-rendered PDF does.
-    if (countPdfPages(bytes) === 0) {
+    // Structure, not just markers: the bytes must load in a real PDF
+    // parser and expose a page tree. Text-level /Type /Page matches
+    // can be forged inside content streams, and compressed object
+    // streams hide real pages from scans — only the parser's page
+    // count is a number the bill can stand on. Files the parser
+    // cannot measure are rejected, never billed.
+    let pageCount = 0;
+    try {
+      const doc = await PDFDocument.load(bytes);
+      pageCount = doc.getPageCount();
+    } catch {
       return jsonResponse(400, {
-        error: 'deliver requires a readable PDF (no readable page structure; page dicts must be present uncompressed)',
+        error: 'deliver requires a PDF the parser can read',
         code: 'INVALID_INPUT',
       });
     }
-    return bytes;
+    if (pageCount < 1) {
+      return jsonResponse(400, {
+        error: 'deliver requires a PDF with at least one page',
+        code: 'INVALID_INPUT',
+      });
+    }
+    return { bytes, pageCount };
   }
 
   /* ── storage helpers ─────────────────────────────────────────────── */
@@ -265,7 +283,7 @@ export class ProjectDO {
           case 'status':
             return await this.handleStatus(request);
           case 'document':
-            return await this.handleDocument();
+            return await this.handleDocument(request);
           default:
             return jsonResponse(404, { error: 'unknown action', code: 'NOT_FOUND' });
         }
@@ -427,7 +445,7 @@ export class ProjectDO {
     if (!project) {
       return jsonResponse(404, { error: 'no such project', code: 'NOT_FOUND' });
     }
-    const ownership = mutationOwnershipResponse(project, body);
+    const ownership = mutationOwnershipResponse(project, request, body);
     if (ownership) return ownership;
     const era = this.walletEraGuard(project);
     if (era) return era;
@@ -464,7 +482,7 @@ export class ProjectDO {
     if (!project) {
       return jsonResponse(404, { error: 'no such project', code: 'NOT_FOUND' });
     }
-    const ownership = mutationOwnershipResponse(project, body);
+    const ownership = mutationOwnershipResponse(project, request, body);
     if (ownership) return ownership;
     const era = this.walletEraGuard(project);
     if (era) return era;
@@ -494,7 +512,7 @@ export class ProjectDO {
         code: 'ILLEGAL_TRANSITION',
       });
     }
-    const ownership = mutationOwnershipResponse(project, body);
+    const ownership = mutationOwnershipResponse(project, request, body);
     if (ownership) return ownership;
     const era = this.walletEraGuard(project);
     if (era) return era;
@@ -512,7 +530,11 @@ export class ProjectDO {
       });
     }
 
-    const now = Number.isFinite(Number(body.now)) ? Number(body.now) : Date.now();
+    // The server clock, never the caller's: expiry, pass timestamps,
+    // the delivery instant and the hold record all trust this one
+    // value, so a forged `now` cannot make an expired project
+    // deliverable or backdate the bill.
+    const now = Date.now();
     if (isExpired(project, now)) {
       return jsonResponse(410, { error: 'project has expired', code: 'PROJECT_EXPIRED' });
     }
@@ -521,14 +543,36 @@ export class ProjectDO {
     // Decoding precedes every delivery-time revision save: a rejected
     // payload must not persist replacement markdown or a pass. The
     // measured page count (always readable — decodePdfBody rejects
-    // PDFs without readable page structure) is the page term for the
+    // PDFs the parser cannot measure) is the page term for the
     // passes below and for the final price; declared pages are never
     // the bill's basis.
-    const decoded = this.decodePdfBody(body);
+    const decoded = await this.decodePdfBody(body);
     if (decoded instanceof Response) return decoded;
-    const validatedBytes = decoded;
-    const measuredSha256 = await sha256Hex(decoded);
-    const measuredPages = countPdfPages(decoded);
+    const validatedBytes = decoded.bytes;
+    const measuredSha256 = await sha256Hex(validatedBytes);
+    const measuredPages = decoded.pageCount;
+
+    // A recorded delivery hold means an earlier attempt's commit
+    // outcome is UNKNOWN — holds are only cleared on definitive
+    // outcomes. While one stands, only the identical revision may
+    // retry: the reservation covers exactly the units it was
+    // authorized for, and different bytes must never store or settle
+    // against it. This check runs BEFORE any pass is recorded, so a
+    // rejected revision cannot mutate the project into a state no
+    // retry can satisfy.
+    const outstandingHold = project.deliveryHold;
+    const holdOutstanding = Boolean(
+      outstandingHold && outstandingHold.reservationId && outstandingHold.accountId,
+    );
+    if (holdOutstanding) {
+      const markdownUnchanged = typeof body.markdown !== 'string' || body.markdown === project.markdown;
+      if (!markdownUnchanged || styleDiffers(body.style, project.style)) {
+        return jsonResponse(409, {
+          error: 'a delivery is already in progress for a different revision — retry the same delivery or abandon the project',
+          code: 'DELIVERY_IN_PROGRESS',
+        });
+      }
+    }
 
     // Replacement markdown is metered HERE, at the billing boundary,
     // whatever the caller did: delivering different (e.g. larger)
@@ -556,14 +600,7 @@ export class ProjectDO {
       }
       project = { ...passed.project, markdown: body.markdown };
       await this.save(project);
-    } else if (
-      body.style
-      && typeof body.style === 'object'
-      && !Array.isArray(body.style)
-      && Object.entries(body.style).some(
-        ([key, value]) => value !== undefined && (!project.style || project.style[key] !== value),
-      )
-    ) {
+    } else if (styleDiffers(body.style, project.style)) {
       // A style override at delivery with unchanged content: record a
       // style pass re-priced from THIS layout (its authoritative page
       // count), so the billed style is the delivered style. Repeating
@@ -613,6 +650,17 @@ export class ProjectDO {
     }
 
     const units = project.units;
+
+    // The outstanding hold was authorized for exactly its recorded
+    // units. Same revision but a different measured page count is a
+    // different intent — reject before any bytes are stored, rather
+    // than settle a quantity the reservation never covered.
+    if (holdOutstanding && Number(outstandingHold.units) !== units) {
+      return jsonResponse(409, {
+        error: 'a delivery is already in progress for a different revision — retry the same delivery or abandon the project',
+        code: 'DELIVERY_IN_PROGRESS',
+      });
+    }
 
     // ── the budget cap, against the wallet's own price ───────────────
     // The estimate is quoted fresh from the rate card: the cap must be
@@ -709,25 +757,28 @@ export class ProjectDO {
     });
 
     // ── settle: commit the reservation at the actual units ───────────
-    // Awaited before any release for the same hold. A commit that did
-    // not land releases the reservation and fails the delivery: the
-    // project stays OPEN (its passes stay recorded) and the stored
-    // bytes are removed, so nothing was delivered and nothing was
-    // charged. A retry reuses the same reservationId and commits
-    // idempotently.
-    const committed = await commitOp(this.env, hold, BILLING_OP, units);
-    if (!committed || committed.ok !== true) {
-      await releaseHold(this.env, hold);
-      try {
-        if (this.env.PDF_BUCKET) await this.env.PDF_BUCKET.delete(key);
-      } catch { /* best-effort */ }
-      await this.state.storage.delete(KEY_PDF).catch(() => {});
-      project = { ...project, deliveryHold: null };
-      await this.save(project);
+    // Awaited before any release for the same hold. The wallet prices
+    // the commit itself, so the project budget rides along as a hard
+    // cap: a rate-card move between the quote above and this commit
+    // can never debit past it. A NULL result means the commit call
+    // failed in transport — the outcome is unknown and the wallet may
+    // have settled it, so the hold and the stored bytes stay: a retry
+    // reuses the same reservationId and commits dedup on it. Only a
+    // definitive ok:false releases the hold and removes the bytes.
+    const committed = await commitOp(this.env, hold, BILLING_OP, units, budgetCapMicros(project));
+    if (committed === null) {
       return jsonResponse(503, {
-        error: 'creds.im billing commit failed — the document was not delivered; retry',
+        error: 'creds.im billing commit outcome is unknown — retry the same delivery; it cannot be charged twice',
         code: 'BILLING_UNAVAILABLE',
       });
+    }
+    if (committed.ok !== true) {
+      await releaseHold(this.env, hold);
+      const cleaned = await this.deletePdf();
+      if (!cleaned) await this.scheduleNextAlarm(project);
+      project = { ...project, deliveryHold: null };
+      await this.save(project);
+      throw toBillingError(committed);
     }
 
     // The charge is the wallet's own number, not the local estimate:
@@ -741,10 +792,20 @@ export class ProjectDO {
     await this.save(next);
 
     // Arm the alarm for whatever is due next: delivered-PDF retention.
-    await this.scheduleNextAlarm(next);
+    // A failed alarm write must not hide a settled delivery behind a
+    // 500 — the charge already landed and the project is DELIVERED.
+    // The caller learns retention was not armed; without it the
+    // delivered bytes simply persist past the retention window.
+    let retentionArmed = true;
+    try {
+      await this.scheduleNextAlarm(next);
+    } catch {
+      retentionArmed = false;
+    }
 
     return jsonResponse(200, {
       project: summarise(next),
+      retentionArmed,
       event: result.event,
       receipt: {
         eventId: result.event.eventId,
@@ -769,7 +830,7 @@ export class ProjectDO {
     if (!project) {
       return jsonResponse(404, { error: 'no such project', code: 'NOT_FOUND' });
     }
-    const ownership = mutationOwnershipResponse(project, body);
+    const ownership = mutationOwnershipResponse(project, request, body);
     if (ownership) return ownership;
     const now = Number.isFinite(Number(body.now)) ? Number(body.now) : Date.now();
     const result = abandonProject(project, { now });
@@ -831,23 +892,25 @@ export class ProjectDO {
     if (!project) {
       return jsonResponse(404, { error: 'no such project', code: 'NOT_FOUND' });
     }
+    /* Ownership gates the whole status read, not just the markdown
+     * field: units, passes, budget and the billable event are the
+     * owner's account data. `include=markdown` stays a field selector
+     * on top of that — it never substitutes for ownership. The signed
+     * download-token path never reaches this handler. */
+    const owner = namedAccountId(project.accountId);
+    const caller = callerAccountId(request, null);
+    if (owner && caller !== owner) {
+      return jsonResponse(409, {
+        error: 'accountId does not own this project',
+        code: 'PROJECT_OWNERSHIP_CONFLICT',
+      });
+    }
     /* The document itself is not part of the public shape — but the caller
      * that owns the project may need it back to render a delivery, and the
      * same credential guards both. Ask for it explicitly. */
     const include = request
       ? new URL(request.url).searchParams.get('include')
       : null;
-    // The markdown is the sensitive read: a project bound to an
-    // account only hands it to a caller naming that account.
-    if (include === 'markdown' && namedAccountId(project.accountId)) {
-      const aid = request ? new URL(request.url).searchParams.get('accountId') : null;
-      if (namedAccountId(aid) !== namedAccountId(project.accountId)) {
-        return jsonResponse(409, {
-          error: 'accountId does not own this project',
-          code: 'PROJECT_OWNERSHIP_CONFLICT',
-        });
-      }
-    }
     const payload = {
       project: summarise(project),
       pending: pendingUsage(project),
@@ -892,7 +955,15 @@ export class ProjectDO {
           await this.scheduleNextAlarm(next);
           return;
         }
-        // Fired early (a cleanup retry): re-arm expiry.
+        // Fired early (a cleanup retry): purge orphaned delivery
+        // bytes if a failed commit left any, then re-arm expiry.
+        if (await this.state.storage.get(KEY_PDF)) {
+          const cleaned = await this.deletePdf();
+          if (!cleaned) {
+            await this.state.storage.setAlarm(now + 60000);
+            return;
+          }
+        }
         await this.scheduleNextAlarm(project);
         return;
       }
@@ -1022,6 +1093,17 @@ function namedAccountId(value) {
     : undefined;
 }
 
+/**
+ * The caller's account identity, from whichever channel carried it:
+ * the worker forwards it as an `accountId` query parameter (which
+ * survives an unparseable body) and also injects it into the JSON
+ * body. Direct DO calls may supply either.
+ */
+function callerAccountId(request, body) {
+  const fromQuery = request ? new URL(request.url).searchParams.get('accountId') : null;
+  return namedAccountId(fromQuery) || namedAccountId(body && body.accountId);
+}
+
 function ownershipConflict(ownerAccountId, callerAccountId) {
   const owner = namedAccountId(ownerAccountId);
   const caller = namedAccountId(callerAccountId);
@@ -1029,18 +1111,48 @@ function ownershipConflict(ownerAccountId, callerAccountId) {
 }
 
 /**
- * Mutation guard: the worker always injects the identified accountId,
+ * Mutation guard: the worker always forwards the identified account,
  * so a mutation against a project owned by a different account is a
- * conflict. (Direct DO calls in tests may omit it — those keep working
- * for the anonymous/unowned case.)
+ * conflict. A project bound to an account fails CLOSED when no caller
+ * identity arrives at all — an unparseable body must not downgrade an
+ * authenticated abandon/pass/deliver into an anonymous one. Direct DO
+ * calls in tests may omit the identity only for unowned projects.
  */
-function mutationOwnershipResponse(project, body) {
-  const caller = namedAccountId(body && body.accountId);
-  if (caller === undefined || caller === namedAccountId(project.accountId)) return null;
+function mutationOwnershipResponse(project, request, body) {
+  const caller = callerAccountId(request, body);
+  const owner = namedAccountId(project.accountId);
+  if (owner && caller === undefined) {
+    return jsonResponse(409, {
+      error: 'accountId does not own this project',
+      code: 'PROJECT_OWNERSHIP_CONFLICT',
+    });
+  }
+  if (caller === undefined || caller === owner) return null;
   return jsonResponse(409, {
     error: 'accountId does not own this project',
     code: 'PROJECT_OWNERSHIP_CONFLICT',
   });
+}
+
+/**
+ * Whether a delivery-time style patch differs from the project's
+ * recorded style. Undefined values never count as a difference.
+ */
+function styleDiffers(style, recorded) {
+  if (!style || typeof style !== 'object' || Array.isArray(style)) return false;
+  return Object.entries(style).some(
+    ([key, value]) => value !== undefined && (!recorded || recorded[key] !== value),
+  );
+}
+
+/**
+ * The project budget as a hard cap for the wallet commit, in micros.
+ * Undefined when the project predates wallet-era budgets — the
+ * walletEraGuard has already refused those mutations.
+ */
+function budgetCapMicros(project) {
+  const micros = project && project.budget && project.budget.micros;
+  return Number.isFinite(micros) ? micros : undefined;
 }
 
 /**
@@ -1054,40 +1166,13 @@ function billingWireCode(code) {
       return 'FORBIDDEN';
     case 'insufficient_credits':
       return 'INSUFFICIENT_CREDITS';
+    case 'budget_exceeded':
+      return 'BUDGET_EXCEEDED';
     case 'billing_unavailable':
       return 'BILLING_UNAVAILABLE';
     default:
       return 'BILLING_ERROR';
   }
-}
-
-/**
- * Page count measured from the delivered bytes themselves. Page
- * objects are counted first (a crafted /Count cannot lie below the
- * number of page dicts actually present); the root /Count is the
- * fallback. Returns 0 when neither signal is readable (e.g. page
- * dicts inside compressed object streams) — the caller then keeps
- * the declared count and says so.
- */
-function countPdfPages(bytes) {
-  let text;
-  try {
-    text = new TextDecoder('latin1').decode(bytes);
-  } catch {
-    text = '';
-    const CHUNK = 8192;
-    for (let i = 0; i < bytes.byteLength; i += CHUNK) {
-      text += String.fromCharCode(...bytes.subarray(i, i + CHUNK));
-    }
-  }
-  const pageObjects = (text.match(/\/Type\s*\/Page(?![A-Za-z])/g) || []).length;
-  if (pageObjects > 0) return pageObjects;
-  let max = 0;
-  for (const match of text.matchAll(/\/Count\s+(\d+)/g)) {
-    const n = Number(match[1]);
-    if (n > max) max = n;
-  }
-  return max;
 }
 
 /** SHA-256 hex over the delivered bytes — measured, never caller-supplied. */
