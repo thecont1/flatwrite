@@ -26,6 +26,7 @@ import {
   authorizeOp,
   commitOp,
   releaseHold,
+  toBillingError,
   BillingError,
 } from '../../creds-billing.js';
 
@@ -289,6 +290,23 @@ async function handleRender(req, env, opts = {}) {
     return jsonResponse(500, { error: 'Worker misconfigured', code: 'MISCONFIGURED' }, cors);
   }
 
+  // Metered path: a creds_live_ key reserves its estimate before any
+  // body work — including the YAML path's upstream markdown fetch —
+  // and every failure exit below releases the hold. Token and operator
+  // callers never touch BILLING.
+  let hold = null;
+  if (auth.kind === 'creds') {
+    try {
+      hold = await authorizeOp(env, auth.key, 'render', 1);
+    } catch (e) {
+      return billingErrorResponse(e, cors);
+    }
+  }
+  const fail = async (status, payload, extraHeaders) => {
+    if (hold) await releaseHold(env, hold);
+    return jsonResponse(status, payload, cors, extraHeaders);
+  };
+
   const contentType = req.headers.get('Content-Type') || '';
 
   // Build the JSON body we will forward to /api/render
@@ -299,11 +317,11 @@ async function handleRender(req, env, opts = {}) {
       try {
         parsed = await req.json();
       } catch (e) {
-        return jsonResponse(400, {
+        return fail(400, {
           error: 'Invalid JSON',
           code: 'INVALID_JSON',
           detail: e.message,
-        }, cors);
+        });
       }
 
       if (
@@ -311,10 +329,10 @@ async function handleRender(req, env, opts = {}) {
         typeof parsed !== 'object' ||
         (parsed.markdown == null && parsed.markdownUrl == null)
       ) {
-        return jsonResponse(400, {
+        return fail(400, {
           error: 'Either markdown or markdownUrl is required',
           code: 'MISSING_CONTENT',
-        }, cors);
+        });
       }
 
       forwardBody = parsed;
@@ -323,26 +341,26 @@ async function handleRender(req, env, opts = {}) {
       try {
         doc = yaml.load(await req.text());
       } catch (e) {
-        return jsonResponse(400, {
+        return fail(400, {
           error: 'Invalid YAML',
           code: 'INVALID_YAML',
           detail: e.message,
-        }, cors);
+        });
       }
 
       if (!doc || typeof doc !== 'object') {
-        return jsonResponse(400, {
+        return fail(400, {
           error: 'YAML must be an object with a `url` field',
           code: 'INVALID_YAML',
-        }, cors);
+        });
       }
 
       const { url: markdownUrl, ...designParams } = doc;
       if (!markdownUrl || typeof markdownUrl !== 'string') {
-        return jsonResponse(400, {
+        return fail(400, {
           error: 'YAML must include a `url` field',
           code: 'MISSING_CONTENT',
-        }, cors);
+        });
       }
 
       // Fetch markdown ourselves so the YAML path remains useful on its own
@@ -352,38 +370,26 @@ async function handleRender(req, env, opts = {}) {
         if (!mdResp.ok) throw new Error(`HTTP ${mdResp.status}`);
         markdown = await mdResp.text();
       } catch (e) {
-        return jsonResponse(502, {
+        return fail(502, {
           error: 'Failed to fetch markdown source',
           code: 'UPSTREAM_FETCH_FAILED',
           detail: e.message,
-        }, cors);
+        });
       }
 
       forwardBody = { markdown, markdownUrl, ...designParams };
     } else {
-      return jsonResponse(415, {
+      return fail(415, {
         error: 'Content-Type must be application/json or text/yaml',
         code: 'UNSUPPORTED_MEDIA_TYPE',
-      }, cors);
+      });
     }
   } catch (e) {
-    return jsonResponse(400, {
+    return fail(400, {
       error: 'Failed to read request body',
       code: 'BAD_REQUEST',
       detail: e.message,
-    }, cors);
-  }
-
-  // Metered path: a creds_live_ key reserves its estimate before the
-  // work and settles it after. Token and operator callers never touch
-  // BILLING.
-  let hold = null;
-  if (auth.kind === 'creds') {
-    try {
-      hold = await authorizeOp(env, auth.key, 'render', 1);
-    } catch (e) {
-      return billingErrorResponse(e, cors);
-    }
+    });
   }
 
   // Sign request with HMAC and delegate to /api/render. The Worker is
@@ -416,13 +422,16 @@ async function handleRender(req, env, opts = {}) {
   }
 
   // Settle the hold: commit on a successful render, release on any
-  // failure. The commit is awaited before any release for the same
-  // hold; a commit that did not land releases the reservation so the
-  // estimate is not held for its TTL.
+  // failure. A commit that did not land releases the reservation and
+  // fails the request — the rendered result is never delivered
+  // unbilled.
   if (hold) {
     if (upstream.ok) {
       const committed = await commitOp(env, hold, 'render', 1);
-      if (!committed || committed.ok !== true) await releaseHold(env, hold);
+      if (!committed || committed.ok !== true) {
+        await releaseHold(env, hold);
+        return billingErrorResponse(toBillingError(committed), cors);
+      }
     } else {
       await releaseHold(env, hold);
     }

@@ -26,6 +26,7 @@ import {
   authorizeOp,
   commitOp,
   releaseHold,
+  toBillingError,
   BillingError,
 } from '../../creds-billing.js';
 
@@ -416,7 +417,10 @@ async function handleExtract(req, env, devOrigins, opts = {}) {
     });
     if (hold) {
       const committed = await commitOp(env, hold, 'extract', 1);
-      if (!committed || committed.ok !== true) await releaseHold(env, hold);
+      if (!committed || committed.ok !== true) {
+        await releaseHold(env, hold);
+        return billingErrorResponse(toBillingError(committed), cors);
+      }
     }
     return jsonResponse(200, {
       markdown: result.markdown,
