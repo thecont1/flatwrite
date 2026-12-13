@@ -31,9 +31,9 @@ import projectCore from "../core/project.js";
 /* Deliveries must carry bytes a real PDF parser can measure — the
  * worker rejects anything pdf-lib cannot load, so the fixtures are
  * genuine generated documents, not %PDF-flavored text. */
-async function realPdfB64(pages) {
+async function realPdfB64(pages, pageWidth = 612) {
   const doc = await PDFDocument.create();
-  for (let i = 0; i < pages; i++) doc.addPage([612, 792]);
+  for (let i = 0; i < pages; i++) doc.addPage([pageWidth, 792]);
   const bytes = await doc.save();
   let bin = "";
   for (let i = 0; i < bytes.length; i += 0x8000) {
@@ -44,6 +44,9 @@ async function realPdfB64(pages) {
 
 const PDF_B64 = await realPdfB64(1);
 const PDF_B64_2 = await realPdfB64(2);
+// Same page count (same units) but different bytes — isolates the
+// artifact-digest binding from the units binding.
+const PDF_B64_ALT = await realPdfB64(1, 613);
 
 const MICROS_PER_UNIT = 20000; // flatwrite.pdf_delivery card rate
 const CREDS_HEADERS = { Authorization: "Bearer creds_live_testkey" };
@@ -559,49 +562,61 @@ describe("crash-safe settlement", () => {
   });
 
   test("an ambiguous commit keeps hold and bytes; the identical retry settles once", async () => {
-    let commitCalls = 0;
-    const billing = fakeBilling({
-      commit: async () => {
-        commitCalls += 1;
-        if (commitCalls === 1) throw new Error("rpc down");
-        // The retry reaches the wallet, which dedups on reservationId.
-        return { ok: true, chargedMicros: MICROS_PER_UNIT, availableMicros: 999_980_000, duplicate: true };
-      },
-    });
+    const billing = fakeBilling();
+    // Route the FIRST commit through the stateful wallet — the debit
+    // lands, then the transport fails, which is the true ambiguous
+    // case: the wallet settled but the caller never learned it. The
+    // retry must hit the fake's own dedup, not a stubbed success.
+    const realCommit = billing.commit.bind(billing);
+    let failOnce = true;
+    billing.commit = async (reservationId, accountId, request) => {
+      const result = await realCommit(reservationId, accountId, request);
+      if (failOnce) { failOnce = false; throw new Error("rpc down"); }
+      return result;
+    };
     const { call, env } = await httpHarness({ BILLING: billing });
     await openProject(call, "amb_1");
 
+    const balanceBefore = billing._balance();
     const first = await deliver(call, "amb_1");
     expect(first.status).toBe(503);
     expect((await first.json()).code).toBe("BILLING_UNAVAILABLE");
+    // The wallet DID debit — the response was what got lost.
+    expect(billing._balance()).toBe(balanceBefore - MICROS_PER_UNIT);
     // Hold and stored bytes survive — nothing was released or deleted.
     expect(env.PDF_BUCKET.objects.size).toBe(1);
     expect(billing.calls.release).toHaveLength(0);
     const held = await env.PROJECT_DO.instances.get("amb_1").load();
     expect(held.deliveryHold).toBeTruthy();
+    expect(held.deliveryHold.commitAttempted).toBe(true);
     expect(held.state).toBe("OPEN");
 
     const second = await deliver(call, "amb_1");
     expect(second.status).toBe(200);
     const body = await second.json();
     expect(body.receipt.micros).toBe(MICROS_PER_UNIT);
-    // No second authorization — the retry reused the recorded hold.
+    expect(body.receipt.duplicate).toBe(true);
+    // No second authorization and NO second debit — the retry deduped.
     expect(billing.calls.authorize).toHaveLength(1);
     expect(billing.calls.commit).toHaveLength(2);
     expect(billing.calls.commit[1].reservationId).toBe(billing.calls.commit[0].reservationId);
+    expect(billing._balance()).toBe(balanceBefore - MICROS_PER_UNIT);
     expect(billing.calls.release).toHaveLength(0);
     const status = await (await call("/v1/projects/amb_1", { headers: CREDS_HEADERS })).json();
     expect(status.project.state).toBe("DELIVERED");
   });
 
   test("abandon during an unresolved commit refuses, then reports the settled delivery", async () => {
+    const billing = fakeBilling();
+    // Every commit while the "outage" lasts debits wallet-side and then
+    // loses the response — the reservation really did settle.
+    const realCommit = billing.commit.bind(billing);
     let failCommits = true;
-    const billing = fakeBilling({
-      commit: async () => {
-        if (failCommits) throw new Error("rpc down");
-        return { ok: true, chargedMicros: MICROS_PER_UNIT, availableMicros: 999_980_000, duplicate: false };
-      },
-    });
+    billing.commit = async (reservationId, accountId, request) => {
+      const result = await realCommit(reservationId, accountId, request);
+      if (failCommits) throw new Error("rpc down");
+      return result;
+    };
     const { call, env } = await httpHarness({ BILLING: billing });
     await openProject(call, "amb_2");
     expect((await deliver(call, "amb_2")).status).toBe(503);
@@ -659,7 +674,10 @@ describe("crash-safe settlement", () => {
       billableLedger: [],
       style: {},
       rendererVersion: "1",
-      deliveryHold: { reservationId: "res_pending", accountId: "acct_wallet", units: 1, at: 1 },
+      deliveryHold: {
+        reservationId: "res_pending", accountId: "acct_wallet", units: 1, at: 1,
+        commitAttempted: true,
+      },
       openedAt: 1,
       expiresAt: Date.now() + 3_600_000,
       deliveredAt: null,
@@ -679,6 +697,99 @@ describe("crash-safe settlement", () => {
     expect(billing.calls.commit).toHaveLength(1);
     expect(billing.calls.commit[0].reservationId).toBe("res_pending");
     expect(billing.calls.release).toHaveLength(0);
+  });
+
+  test("a pass cannot mutate units under an outstanding delivery hold", async () => {
+    const billing = fakeBilling();
+    const realCommit = billing.commit.bind(billing);
+    billing.commit = async (...args) => {
+      await realCommit(...args);
+      throw new Error("rpc down");
+    };
+    const { call } = await httpHarness({ BILLING: billing });
+    await openProject(call, "hold_pass");
+    expect((await deliver(call, "hold_pass")).status).toBe(503);
+
+    const pass = await call("/v1/projects/hold_pass/passes", {
+      method: "POST", headers: CREDS_HEADERS,
+      body: { kind: "content", markdown: "# Much longer replacement document\n\nwith more words to reprice" },
+    });
+    expect(pass.status).toBe(409);
+    expect((await pass.json()).code).toBe("DELIVERY_IN_PROGRESS");
+    // The project is untouched — units still match the hold.
+    const status = await (await call("/v1/projects/hold_pass", { headers: CREDS_HEADERS })).json();
+    expect(status.project.units).toBe(1);
+  });
+
+  test("a retry carrying different PDF bytes is refused while the hold stands", async () => {
+    const billing = fakeBilling();
+    const realCommit = billing.commit.bind(billing);
+    billing.commit = async (...args) => {
+      await realCommit(...args);
+      throw new Error("rpc down");
+    };
+    const { call, env } = await httpHarness({ BILLING: billing });
+    await openProject(call, "hold_bytes");
+    expect((await deliver(call, "hold_bytes")).status).toBe(503);
+
+    // Same revision, same page count — different artifact bytes.
+    const swapped = await call("/v1/projects/hold_bytes/deliver", {
+      method: "POST", headers: CREDS_HEADERS, body: { bytesBase64: PDF_B64_ALT },
+    });
+    expect(swapped.status).toBe(409);
+    expect((await swapped.json()).code).toBe("DELIVERY_IN_PROGRESS");
+    // The original bytes are still the stored artifact.
+    expect(env.PDF_BUCKET.objects.size).toBe(1);
+    // And the identical retry still works once the commit recovers.
+    billing.commit = realCommit;
+    const retry = await deliver(call, "hold_bytes");
+    expect(retry.status).toBe(200);
+  });
+
+  test("expiry releases a hold whose commit was never submitted", async () => {
+    const billing = fakeBilling();
+    const { env } = await httpHarness({ BILLING: billing });
+    const { ProjectDO } = await import("../workers/flatwrite-deliver/src/project-do.js");
+    const storage = fakeStorage();
+    const stub = new ProjectDO({ storage }, env);
+    const key = "projects/alarm_unsubmitted/document.pdf";
+    await storage.put("project", {
+      id: "alarm_unsubmitted",
+      state: projectCore.STATES.OPEN,
+      accountId: "acct_wallet",
+      rail: "creds",
+      markdown: "# Hi",
+      rate: { microsPerUnit: MICROS_PER_UNIT, currency: "USD" },
+      estimate: { units: 1, micros: MICROS_PER_UNIT, currency: "USD", formatted: "$0.02" },
+      budget: { micros: 2000000, units: 100, currency: "USD", formatted: "$2.00" },
+      baseUnits: 1,
+      units: 1,
+      counters: { stylePasses: 0, contentPasses: 0 },
+      passes: 0,
+      pendingLedger: [],
+      billableLedger: [],
+      style: {},
+      rendererVersion: "1",
+      // Bytes stored but NO commitAttempted — the isolate died between
+      // the bucket write and the commit RPC. No charge can exist.
+      deliveryHold: { reservationId: "res_unsubmitted", accountId: "acct_wallet", units: 1, at: 1 },
+      openedAt: 1,
+      expiresAt: Date.now() - 1000,
+      deliveredAt: null,
+      renderedAt: null,
+      endedAt: null,
+    });
+    await storage.put("pdf", { key, stored: true, size: 4, sha256: "x", pageCount: 1 });
+    env.PDF_BUCKET.objects.set(key, { value: new Uint8Array([1, 2, 3, 4]) });
+
+    await stub.alarm();
+    const expired = await storage.get("project");
+    expect(expired.state).toBe("EXPIRED");
+    expect(expired.deliveryHold).toBe(null);
+    expect(billing.calls.commit).toHaveLength(0);
+    expect(billing.calls.release).toHaveLength(1);
+    expect(billing.calls.release[0].reservationId).toBe("res_unsubmitted");
+    expect(env.PDF_BUCKET.objects.has(key)).toBe(false);
   });
 });
 

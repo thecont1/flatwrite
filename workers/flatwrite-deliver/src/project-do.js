@@ -105,12 +105,11 @@ export class ProjectDO {
   }
 
   /**
-   * Arm the single DO alarm at the earliest moment anything is due:
-   * project expiry (OPEN), delivered-PDF retention (DELIVERED), or a
-   * failed PDF cleanup on a terminal project. One alarm slot, several
-   * deadlines — always the minimum.
+   * The earliest deadline anything is due at, or null when nothing is
+   * pending: project expiry (OPEN), delivered-PDF retention (DELIVERED),
+   * a failed PDF cleanup, or a hold whose commit outcome is unknown.
    */
-  async scheduleNextAlarm(project) {
+  async nextAlarmAt(project) {
     const candidates = [];
     const now = Date.now();
     if (project.state === STATES.OPEN) {
@@ -137,8 +136,17 @@ export class ProjectDO {
     ) {
       candidates.push(now + 60000);
     }
-    if (candidates.length) {
-      await this.state.storage.setAlarm(Math.min(...candidates));
+    return candidates.length ? Math.min(...candidates) : null;
+  }
+
+  /**
+   * Arm the single DO alarm at the earliest moment anything is due.
+   * One alarm slot, several deadlines — always the minimum.
+   */
+  async scheduleNextAlarm(project) {
+    const at = await this.nextAlarmAt(project);
+    if (at !== null) {
+      await this.state.storage.setAlarm(at);
     }
   }
 
@@ -188,18 +196,15 @@ export class ProjectDO {
       if (!cleaned) await this.scheduleNextAlarm(next).catch(() => {});
       return { outcome: 'cleared', project: next };
     }
-    // The artifact must actually be stored before a settlement can
-    // complete a delivery. KEY_PDF.stored flips true only after the
-    // bucket write resolves and BEFORE commitOp runs, so a hold whose
-    // record says otherwise means the commit was never reached — no
-    // charge can exist, and releasing is provably safe. Settling it
-    // would bill an artifact nobody can open.
-    const pdf = await this.state.storage.get(KEY_PDF);
-    if (!pdf || pdf.stored !== true) {
+    // Only a reservation whose commit was SUBMITTED may be resolved
+    // by replaying it: the marker is persisted before the RPC leaves,
+    // so its absence proves the commit was never sent — no charge can
+    // exist, and releasing is safe even though bytes may be stored.
+    if (hold.commitAttempted !== true) {
       await releaseHold(this.env, hold);
-      const cleaned = await this.deletePdf();
       const next = { ...project, deliveryHold: null };
       await this.save(next);
+      const cleaned = await this.deletePdf();
       if (!cleaned) await this.scheduleNextAlarm(next).catch(() => {});
       return { outcome: 'cleared', project: next };
     }
@@ -213,47 +218,53 @@ export class ProjectDO {
     if (committed === null) return { outcome: 'pending', project };
     if (committed.ok !== true) {
       await releaseHold(this.env, hold);
-      const cleaned = await this.deletePdf();
       const next = { ...project, deliveryHold: null };
       await this.save(next);
+      const cleaned = await this.deletePdf();
       if (!cleaned) await this.scheduleNextAlarm(next).catch(() => {});
       return { outcome: 'cleared', project: next };
     }
-    // The charge landed — complete the delivery. Any failure below
-    // leaves deliveryHold set and returns pending: the next resolution
-    // retries the commit, which dedups to this same result.
+    // The charge landed — complete the delivery from the wallet's
+    // confirmed amount. No fresh quote: a quote outage must not stall
+    // a settlement replay, and a quote obtained after settlement
+    // validates nothing — chargedMicros IS the charge. Any failure
+    // below leaves deliveryHold set and returns pending: the next
+    // resolution retries the commit, which dedups to this same result.
     try {
-      // Price the transition at the rate that actually charged — the
-      // stored snapshot can be stale-high after a rate-card cut, which
-      // would trip deliverProject's budget guard on a charge that fit.
-      const currentMicrosPerUnit = await quoteOp(this.env, BILLING_OP, 1);
-      let effective = project;
-      if (Number.isFinite(currentMicrosPerUnit)
-        && currentMicrosPerUnit !== project.rate.microsPerUnit) {
-        effective = {
-          ...effective,
-          rate: { microsPerUnit: currentMicrosPerUnit, currency: project.rate.currency },
-        };
-      }
-      const now = Date.now();
-      // deliverProject refuses expired projects, but the commit was
-      // attempted while the project was live — extend the TTL to the
-      // resolution instant so the transition stamps the true
-      // settlement time instead of failing or backdating.
-      if (isExpired(effective, now)) {
-        effective = { ...effective, expiresAt: now + 1 };
-      }
-      const result = deliverProject(effective, {
-        now,
-        renderedAt: Number.isFinite(Number(hold.renderedAt))
-          ? Number(hold.renderedAt)
-          : undefined,
-      });
       const chargedMicros = Number.isFinite(Number(committed.chargedMicros))
         ? Number(committed.chargedMicros)
         : (Number.isFinite(project.estimate && project.estimate.micros)
           ? project.estimate.micros
-          : result.event.micros);
+          : null);
+      if (chargedMicros === null) {
+        throw new Error('commit result carried no chargedMicros');
+      }
+      // Price the transition at the rate that actually charged: the
+      // stored snapshot can be stale after a rate-card move, and a
+      // stale-high rate would trip deliverProject's budget guard on a
+      // charge the wallet already capped at maxMicros.
+      const billableUnits = Number.isFinite(project.units) && project.units > 0
+        ? project.units
+        : 1;
+      const now = Date.now();
+      const effective = {
+        ...project,
+        rate: {
+          microsPerUnit: billableUnits > 0 ? chargedMicros / billableUnits : project.rate.microsPerUnit,
+          currency: project.rate.currency,
+        },
+        // deliverProject refuses expired projects, but the commit was
+        // attempted while the project was live — extend the TTL to the
+        // resolution instant so the transition stamps the true
+        // settlement time instead of failing or backdating.
+        expiresAt: isExpired(project, now) ? now + 1 : project.expiresAt,
+      };
+      const result = deliverProject(effective, {
+        now,
+        renderedAt: hold.renderedAt == null
+          ? undefined
+          : (Number.isFinite(Number(hold.renderedAt)) ? Number(hold.renderedAt) : undefined),
+      });
       result.event.micros = chargedMicros;
       const next = { ...result.project, deliveryHold: null };
       await this.save(next);
@@ -468,11 +479,17 @@ export class ProjectDO {
       }
       if (existing.state === STATES.OPEN) {
         // Idempotent open: the same project id returns the same quote.
-        // Repair a missing expiry alarm first: if the original alarm
-        // write failed after the save, this retry is the only chance
-        // to re-arm it before the project outlives its TTL forever.
+        // Repair a missing or stale expiry alarm first: if the original
+        // alarm write failed after the save, this retry is the only
+        // chance to re-arm it before the project outlives its TTL
+        // forever. An earlier deadline already armed — a settlement
+        // retry or a cleanup — is preserved, never pushed out.
         try {
-          await this.state.storage.setAlarm(existing.expiresAt);
+          const desired = await this.nextAlarmAt(existing);
+          const armed = await this.state.storage.getAlarm();
+          if (desired !== null && (armed === null || desired < armed)) {
+            await this.state.storage.setAlarm(desired);
+          }
         } catch {
           // Best-effort repair: the project is still readable, and the
           // next idempotent open tries again.
@@ -569,6 +586,18 @@ export class ProjectDO {
     if (ownership) return ownership;
     const era = this.walletEraGuard(project);
     if (era) return era;
+
+    // A pass changes the units a pending deliveryHold was authorized
+    // for — the reservation covers exactly its recorded units, so the
+    // pass must wait for the hold to resolve (deliver retry, alarm,
+    // or abandon) rather than mutate the project underneath it.
+    const pendingHold = project.deliveryHold;
+    if (pendingHold && pendingHold.reservationId && pendingHold.accountId) {
+      return jsonResponse(409, {
+        error: 'a delivery settlement is unresolved — retry the delivery or abandon the project before iterating',
+        code: 'DELIVERY_IN_PROGRESS',
+      });
+    }
 
     const now = Number.isFinite(Number(body.now)) ? Number(body.now) : Date.now();
     const markdown = typeof body.markdown === 'string' ? body.markdown : project.markdown;
@@ -689,6 +718,22 @@ export class ProjectDO {
       if (!markdownUnchanged || styleDiffers(body.style, project.style)) {
         return jsonResponse(409, {
           error: 'a delivery is already in progress for a different revision — retry the same delivery or abandon the project',
+          code: 'DELIVERY_IN_PROGRESS',
+        });
+      }
+      // The reservation also binds the artifact itself: the digest was
+      // persisted before the first bucket write, so a retry carrying
+      // different bytes is a different delivery — reject it rather
+      // than store or settle bytes the hold never covered. A record
+      // without a digest (crash before the first write) binds nothing.
+      const recordedPdf = await this.state.storage.get(KEY_PDF);
+      if (
+        recordedPdf
+        && typeof recordedPdf.sha256 === 'string'
+        && recordedPdf.sha256 !== measuredSha256
+      ) {
+        return jsonResponse(409, {
+          error: 'a delivery is already in progress for different PDF bytes — retry the same delivery or abandon the project',
           code: 'DELIVERY_IN_PROGRESS',
         });
       }
@@ -846,49 +891,65 @@ export class ProjectDO {
       await this.save(project);
     } else {
       // Hold reuse: no fresh quote or budget gate — the reservation
-      // already covers exactly these units. But the rate SNAPSHOT is
-      // still refreshed: deliverProject's budget guard prices from it,
-      // and a stale-high rate after a rate-card cut would reject a
-      // settlement the wallet would happily complete.
-      const currentMicrosPerUnit = await quoteOp(this.env, BILLING_OP, 1);
-      if (currentMicrosPerUnit !== project.rate.microsPerUnit) {
-        project = {
-          ...project,
-          rate: { microsPerUnit: currentMicrosPerUnit, currency: project.rate.currency },
-        };
+      // already covers exactly these units, and a quote outage must
+      // not block the settlement replay. The rate SNAPSHOT refresh is
+      // best-effort only: deliverProject's budget guard prices from
+      // it, and a stale-high rate after a rate-card cut would reject
+      // a settlement the wallet would happily complete.
+      try {
+        const currentMicrosPerUnit = await quoteOp(this.env, BILLING_OP, 1);
+        if (currentMicrosPerUnit !== project.rate.microsPerUnit) {
+          project = {
+            ...project,
+            rate: { microsPerUnit: currentMicrosPerUnit, currency: project.rate.currency },
+          };
+        }
+      } catch {
+        // Quote unavailable — the stored snapshot stands; the commit's
+        // maxMicros cap is the real budget enforcement either way.
       }
     }
 
     // ── the bytes ────────────────────────────────────────────────────
     const key = this.r2Key(project.id);
     const bytes = validatedBytes;
-    const pdfMeta = {
-      key,
-      stored: false,
-      size: bytes.byteLength,
-      // Measured server-side over the stored bytes. A caller-supplied
-      // sha256/pageCount is never recorded: assertions are not
-      // measurements, and the receipt's determinism claim rests on
-      // this being computed here.
-      sha256: measuredSha256,
-      pageCount: measuredPages > 0
-        ? measuredPages
-        : (Number.isFinite(Number(body.pageCount)) ? Number(body.pageCount) : null),
-    };
-    // Cleanup intent BEFORE the bucket write: if this isolate dies
-    // between the two writes, the deterministic key is already
-    // recorded, so terminal cleanup can always find the object.
-    await this.state.storage.put(KEY_PDF, pdfMeta);
-    await this.env.PDF_BUCKET.put(key, bytes, {
-      httpMetadata: { contentType: 'application/pdf' },
-      customMetadata: {
-        projectId: project.id,
-        eventId: billableEventId(project.id, project.rendererVersion),
-        units: String(project.units),
-      },
-    });
-    pdfMeta.stored = true;
-    await this.state.storage.put(KEY_PDF, pdfMeta);
+    // A retry whose artifact is already durable must not rewrite it:
+    // rewriting would clobber the stored marker back to false and
+    // re-put identical bytes for nothing. The digest guard above
+    // already proved this is the same artifact the hold covers.
+    const existingPdf = await this.state.storage.get(KEY_PDF);
+    let pdfMeta;
+    if (existingPdf && existingPdf.stored === true && existingPdf.sha256 === measuredSha256) {
+      pdfMeta = existingPdf;
+    } else {
+      pdfMeta = {
+        key,
+        stored: false,
+        size: bytes.byteLength,
+        // Measured server-side over the stored bytes. A caller-supplied
+        // sha256/pageCount is never recorded: assertions are not
+        // measurements, and the receipt's determinism claim rests on
+        // this being computed here.
+        sha256: measuredSha256,
+        pageCount: measuredPages > 0
+          ? measuredPages
+          : (Number.isFinite(Number(body.pageCount)) ? Number(body.pageCount) : null),
+      };
+      // Cleanup intent BEFORE the bucket write: if this isolate dies
+      // between the two writes, the deterministic key is already
+      // recorded, so terminal cleanup can always find the object.
+      await this.state.storage.put(KEY_PDF, pdfMeta);
+      await this.env.PDF_BUCKET.put(key, bytes, {
+        httpMetadata: { contentType: 'application/pdf' },
+        customMetadata: {
+          projectId: project.id,
+          eventId: billableEventId(project.id, project.rendererVersion),
+          units: String(project.units),
+        },
+      });
+      pdfMeta.stored = true;
+      await this.state.storage.put(KEY_PDF, pdfMeta);
+    }
 
     // ── the billable transition ──────────────────────────────────────
     // Computed (pure) but NOT yet persisted: the wallet commit must
@@ -900,6 +961,27 @@ export class ProjectDO {
     });
 
     // ── settle: commit the reservation at the actual units ───────────
+    // Mark the commit as SUBMITTED before the RPC leaves: the marker
+    // is the durable evidence that separates a reservation whose
+    // outcome is unknown (resolve by replaying the commit) from one
+    // that was never sent (release it). It is written while the hold
+    // is still recorded, so a failed save aborts BEFORE the commit —
+    // exactly the unsubmitted case.
+    if (project.deliveryHold && project.deliveryHold.commitAttempted !== true) {
+      project = {
+        ...project,
+        deliveryHold: { ...project.deliveryHold, commitAttempted: true },
+      };
+      await this.save(project);
+    }
+    // Arm recovery while the outcome is still unknown — BEFORE the
+    // commit is sent, so an isolate death mid-RPC or a failed project
+    // save afterwards still leaves a scheduled replay of this same
+    // reservation. scheduleNextAlarm keeps any earlier deadline
+    // (expiry, cleanup); the post-settle arm below switches to
+    // retention.
+    await this.scheduleNextAlarm(project).catch(() => {});
+
     // Awaited before any release for the same hold. The wallet prices
     // the commit itself, so the project budget rides along as a hard
     // cap: a rate-card move between the quote above and this commit
@@ -910,9 +992,6 @@ export class ProjectDO {
     // definitive ok:false releases the hold and removes the bytes.
     const committed = await commitOp(this.env, hold, BILLING_OP, units, budgetCapMicros(project));
     if (committed === null) {
-      // Arm the resolution retry so the hold is settled even if the
-      // caller never retries the delivery.
-      await this.scheduleNextAlarm(project).catch(() => {});
       return jsonResponse(503, {
         error: 'creds.im billing commit outcome is unknown — retry the same delivery; it cannot be charged twice',
         code: 'BILLING_UNAVAILABLE',
