@@ -4,12 +4,12 @@
 //
 //   creds-billing      wrangler dev --local   (wallet + BillingRPC + D1)
 //   flatwrite-render   wrangler dev --local   (BILLING binding → creds-billing)
-//   flatwrite-assist   wrangler dev --local   (Morph stubbed via MORPH_BASE_URL)
+//   flatwrite-assist   wrangler dev --local   (OpenRouter stubbed via OPENROUTER_BASE_URL)
 //   flatwrite-deliver  wrangler dev --local   (DO + R2 local emulation)
 //
 // plus two loopback stubs: the canonical /api/render upstream the render
-// worker HMAC-signs to (UPSTREAM_RENDER_URL) and the Morph API
-// (MORPH_BASE_URL). The service bindings resolve through wrangler's local
+// worker HMAC-signs to (UPSTREAM_RENDER_URL) and the OpenRouter API
+// (OPENROUTER_BASE_URL). The service bindings resolve through wrangler's local
 // dev registry by worker name — no shared config needed.
 //
 // Accounts are seeded straight into creds-billing's local D1 and funded
@@ -45,19 +45,19 @@ const PORT_RENDER = 8932;
 const PORT_ASSIST = 8933;
 const PORT_DELIVER = 8934;
 const PORT_RENDER_STUB = 8935;
-const PORT_MORPH_STUB = 8936;
+const PORT_LLM_STUB = 8936;
 
 const BASE_BILLING = `http://localhost:${PORT_BILLING}`;
 const BASE_RENDER = `http://localhost:${PORT_RENDER}`;
 const BASE_ASSIST = `http://localhost:${PORT_ASSIST}`;
 const BASE_DELIVER = `http://localhost:${PORT_DELIVER}`;
 const BASE_RENDER_STUB = `http://localhost:${PORT_RENDER_STUB}`;
-const BASE_MORPH_STUB = `http://localhost:${PORT_MORPH_STUB}`;
+const BASE_LLM_STUB = `http://localhost:${PORT_LLM_STUB}`;
 
 const FREE_MONTHLY_MICROS = 100; // < 500 so unfunded accounts 402 immediately
 const API_KEY = 'it-flatwrite-api-key';
 const INTERNAL_RENDER_KEY = 'it-internal-render-key';
-const MORPH_API_KEY = 'it-morph-api-key';
+const OPENROUTER_API_KEY = 'it-openrouter-api-key';
 const DOWNLOAD_TOKEN_SECRET = 'it-download-secret';
 
 let failures = 0;
@@ -122,12 +122,12 @@ async function portFree(port) {
     } catch { return true; }
 }
 
-function startWrangler(cwd, configPath, port, vars) {
+function startWrangler(cwd, configPath, port, vars, wrangler = WRANGLER) {
     // --inspector-port 0: each dev server gets a random inspector port —
     // the default 9229 collides when several wrangler dev run at once.
     const args = ['dev', '--local', '--config', configPath, '--port', String(port), '--inspector-port', '0'];
     for (const [k, v] of Object.entries(vars)) args.push('--var', `${k}:${v}`);
-    const child = spawn(WRANGLER, args, { cwd, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(wrangler, args, { cwd, stdio: ['ignore', 'pipe', 'pipe'] });
     child.log = '';
     child.stdout.on('data', (d) => { child.log += d; });
     child.stderr.on('data', (d) => { child.log += d; });
@@ -201,9 +201,9 @@ function startRenderStub() {
     return new Promise((resolve) => server.listen(PORT_RENDER_STUB, '127.0.0.1', () => resolve(server)));
 }
 
-// The Morph API stub: reflex + router + chat, shaped exactly as
-// workers/flatwrite-assist/src/morph.js consumes them.
-function startMorphStub() {
+// The OpenRouter API stub: a single /chat/completions endpoint,
+// shaped exactly as workers/flatwrite-assist/src/llm.js consumes it.
+function startLlmStub() {
     const server = createServer((req, res) => {
         const chunks = [];
         req.on('data', (c) => chunks.push(c));
@@ -213,32 +213,18 @@ function startMorphStub() {
                 res.writeHead(200, { 'content-type': 'application/json' });
                 res.end(JSON.stringify(obj));
             };
-            if (path.endsWith('/reflex/predict')) {
-                return send({ classes: [{ label: 'benign', score: 0.9, selected: true }] });
-            }
-            if (path.endsWith('/router/classify')) {
-                return send({
-                    classifications: {
-                        difficulty: { label: 'easy', confidence: 0.9 },
-                        domain: { label: 'general', confidence: 0.8 },
-                    },
-                });
-            }
             if (path.endsWith('/chat/completions')) {
                 return send({
-                    model: 'morph-stub',
+                    model: 'llm-stub',
                     choices: [{ message: { content: 'integration rewritten markdown' } }],
                     usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
                 });
-            }
-            if (path.endsWith('/compact')) {
-                return send({ output: '' });
             }
             res.writeHead(404, { 'content-type': 'application/json' });
             res.end(JSON.stringify({ error: `stub: unexpected ${path}` }));
         });
     });
-    return new Promise((resolve) => server.listen(PORT_MORPH_STUB, '127.0.0.1', () => resolve(server)));
+    return new Promise((resolve) => server.listen(PORT_LLM_STUB, '127.0.0.1', () => resolve(server)));
 }
 
 // ------------------------------------------------------------- seeding ----
@@ -267,13 +253,13 @@ async function main() {
         throw new Error('STRIPE_WEBHOOK_SECRET missing from creds-billing/.dev.vars — cannot sign the funding webhook');
     }
 
-    for (const port of [PORT_BILLING, PORT_RENDER, PORT_ASSIST, PORT_DELIVER, PORT_RENDER_STUB, PORT_MORPH_STUB]) {
+    for (const port of [PORT_BILLING, PORT_RENDER, PORT_ASSIST, PORT_DELIVER, PORT_RENDER_STUB, PORT_LLM_STUB]) {
         if (!(await portFree(port))) throw new Error(`port ${port} already in use`);
     }
 
     const renderStub = await startRenderStub();
-    const morphStub = await startMorphStub();
-    info('stubs up: /api/render upstream + Morph API (loopback only)');
+    const llmStub = await startLlmStub();
+    info('stubs up: /api/render upstream + OpenRouter API (loopback only)');
 
     info('== creds-billing local D1: migrate + seed ==');
     billingD1(['--file', 'migrations/0001_init.sql']);
@@ -286,7 +272,7 @@ async function main() {
     try {
         info('== boot creds-billing wrangler dev --local ==');
         const childBilling = startWrangler(BILLING_DIR, 'wrangler.jsonc', PORT_BILLING,
-            { FREE_MONTHLY_MICROS: String(FREE_MONTHLY_MICROS) });
+            { FREE_MONTHLY_MICROS: String(FREE_MONTHLY_MICROS) }, BILLING_WRANGLER);
         children.push(['creds-billing', childBilling]);
         await waitReady(childBilling, async () => {
             const r = await fetch(`${BASE_BILLING}/health`, { signal: AbortSignal.timeout(1000) });
@@ -339,8 +325,8 @@ async function main() {
         children.push(['flatwrite-render', childRender]);
         const childAssist = startWrangler(join(ROOT, 'workers/flatwrite-assist'), 'wrangler.toml', PORT_ASSIST, {
             API_KEY,
-            MORPH_API_KEY,
-            MORPH_BASE_URL: `${BASE_MORPH_STUB}/v1`,
+            OPENROUTER_API_KEY,
+            OPENROUTER_BASE_URL: `${BASE_LLM_STUB}/v1`,
         });
         children.push(['flatwrite-assist', childAssist]);
         const childDeliver = startWrangler(join(ROOT, 'workers/flatwrite-deliver'), 'wrangler.toml', PORT_DELIVER, {
@@ -469,7 +455,7 @@ async function main() {
             }
         }
         await new Promise((res) => renderStub.close(res));
-        await new Promise((res) => morphStub.close(res));
+        await new Promise((res) => llmStub.close(res));
     }
 
     mkdirSync(LOG_DIR, { recursive: true });

@@ -6,7 +6,7 @@
  *
  * This file is part of flatwrite.md under the GNU AGPL v3.0.
  *
- * MCP tool: assist_document — Morph-powered rewrite/shorten/fix/custom.
+ * MCP tool: assist_document — AI rewrite/shorten/fix/custom.
  */
 
 import { z } from 'zod';
@@ -32,7 +32,7 @@ export function registerAssistDocumentTool(
 ): void {
   server.tool(
     'assist_document',
-    'Rewrite, shorten, fix grammar, or apply a custom instruction to markdown via FlatWrite Assist (Morph: Reflex + Router + Compact + Fast Models). Returns full markdown plus the edited piece. Does not modify the editor — apply with update_document_content if desired.',
+    'Rewrite, shorten, fix grammar, or apply a custom instruction to markdown via FlatWrite Assist. Returns full markdown plus the edited piece. Does not modify the editor — apply with update_document_content if desired.',
     {
       markdown: z.string().describe('Full markdown document to edit.'),
       mode: AssistModeSchema

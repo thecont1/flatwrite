@@ -17,6 +17,6 @@ tests {
     const body = res.getBody();
     expect(body.ok).to.equal(true);
     expect(body.service).to.equal('flatwrite-assist');
-    expect(body.morphConfigured).to.be.a('boolean');
+    expect(body.llmConfigured).to.be.a('boolean');
   });
 }

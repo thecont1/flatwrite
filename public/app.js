@@ -6175,7 +6175,7 @@
     },
 
     /**
-     * Morph AI assist — returns { markdown, piece, scope, ... } without applying.
+     * AI assist — returns { markdown, piece, scope, ... } without applying.
      * Callers (UI / WebMCP) should confirm before writing via updateDocumentContent.
      */
     assistDocument: async function (opts) {
@@ -6184,7 +6184,7 @@
   };
 
   /* ==========================================================================
-     Morph AI Assist
+     AI Assist
      ========================================================================== */
 
   var ASSIST_URL = "https://flatwrite.creds.im/v1/assist";
@@ -6264,7 +6264,6 @@
     assistPending = result;
     var bits = [];
     if (result.model) bits.push(result.model);
-    if (result.routing && result.routing.tier) bits.push("tier:" + result.routing.tier);
     if (result.explanation) bits.push(result.explanation);
     meta.textContent = bits.join(" · ");
     pre.textContent = result.piece || result.markdown || "";

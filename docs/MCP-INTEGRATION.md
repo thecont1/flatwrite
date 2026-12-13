@@ -18,7 +18,7 @@ This document describes the Model Context Protocol (MCP) server integrations ava
 **Available Tools**:
 - `render_markdown` - Render markdown to FlatWrite-styled HTML
 - `render_markdown_from_url` - Fetch markdown from a URL and render it
-- `assist_document` - Morph-powered rewrite/shorten/fix/custom edit
+- `assist_document` - AI rewrite/shorten/fix/custom edit
 - `open_project`, `check_pdf_layout`, `render_pdf`, `abandon_project` - metered PDF delivery on the caller's creds.im wallet
 
 **Setup**:

@@ -1,6 +1,7 @@
 # flatwrite-assist Worker
 
-Morph-powered document assist for FlatWrite.
+AI document assist for FlatWrite — a single chat completion per request
+through [OpenRouter](https://openrouter.ai) (`/chat/completions`).
 
 Serves `https://flatwrite.creds.im/v1/assist` (+ `/v1/assist/token`,
 `/v1/assist/health`) on the creds.im surface — `creds_live_…` keys are
@@ -8,12 +9,12 @@ metered per token through the `BILLING` service binding — and the legacy
 `https://assist.flatwrite.md/assist` surface for cutover. Browser clients
 use the free `X-Mcp-Token` path on both.
 
-See [docs/MORPH-ASSIST.md](../../docs/MORPH-ASSIST.md) for API, auth, deploy, and UI details.
+See [docs/ASSIST.md](../../docs/ASSIST.md) for API, auth, deploy, and UI details.
 
 ```bash
 # secrets
 bunx wrangler secret put API_KEY
-bunx wrangler secret put MORPH_API_KEY
+bunx wrangler secret put OPENROUTER_API_KEY
 
 # deploy
 bunx wrangler deploy

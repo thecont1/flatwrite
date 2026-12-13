@@ -4,5 +4,5 @@
   "license": "AGPL-3.0",
   "private": true,
   "type": "module",
-  "description": "Morph-powered document assist API for FlatWrite"
+  "description": "Document assist API for FlatWrite (OpenRouter)"
 }

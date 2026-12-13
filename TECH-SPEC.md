@@ -35,7 +35,7 @@ flatwrite.md                    Cloudflare-proxied Vercel: static public/ app + 
 *.thecontrarian.workers.dev     Cloudflare mirror of the static app and /api routing shim
 render.flatwrite.md             render API + /mcp-token          (legacy surface)
 extract.flatwrite.md            extract API + /mcp-token         (legacy surface)
-assist.flatwrite.md             Morph AI-assist API + /mcp-token (legacy surface)
+assist.flatwrite.md             AI-assist API + /mcp-token (legacy surface)
 mcp.flatwrite.md                MCP Streamable HTTP transport    (legacy surface)
 flatwrite.creds.im              unified creds.im surface:
   /v1/render*                   render API + /v1/render/token    (creds_live_ metered)
@@ -60,7 +60,7 @@ Operational facts:
 | `flatwrite` mirror | `INTERNAL_RENDER_KEY`, `DUSTEBIN_BASE_URL` | Render forwarding and share paste access |
 | `flatwrite-render` | `API_KEY`, `INTERNAL_RENDER_KEY` | Public auth and HMAC-signed forwarding to `/api/render` |
 | `flatwrite-extract` | `API_KEY` | API-key verification and HMAC token minting |
-| `flatwrite-assist` | `API_KEY`, Morph credentials | Public auth and Morph access |
+| `flatwrite-assist` | `API_KEY`, OpenRouter credentials | Public auth and model access |
 | `flatwrite-deliver` | `API_KEY`, `DOWNLOAD_TOKEN_SECRET` (optional) | Public auth and delivered-PDF download-token signing |
 | `flatwrite-mcp` | `API_KEY` | Public auth; forwards the caller's `creds_live_` key upstream |
 
@@ -134,7 +134,7 @@ After fetching, the browser constructs a `File` and runs the same local conversi
 
 - **Render:** `flatwrite.creds.im/v1/render` (legacy `render.flatwrite.md/render`) is a JSON-first facade over the canonical `/api/render` handler. `core/render.js` backs the HTTP API and MCP surfaces. The browser preview uses a parallel marked pipeline with matching task-list, math, sanitization, and document-CSS behavior; parity is pinned by tests rather than shared imports. Legacy YAML input is preserved.
 - **Share:** `/api/share` posts markdown plus style frontmatter to Dustebin with `language: "markdown"`; `/api/s` resolves the paste id. The client enforces a 400,000-character share limit. The server currently requests `expiration: "30d"`, while the client toast says links are available for up to 7 days — a known copy/contract inconsistency that should be reconciled before documenting a precise lifetime.
-- **Assist:** `flatwrite.creds.im/v1/assist` (legacy `assist.flatwrite.md/assist`) implements the Morph pipeline documented in `docs/MORPH-ASSIST.md` (Reflex → Router → Compact → Fast model). The API and WebMCP bridge exist, but the visible editor toolbar is still deliberately gated behind the “coming soon” toast.
+- **Assist:** `flatwrite.creds.im/v1/assist` (legacy `assist.flatwrite.md/assist`) implements the single-call model pipeline documented in `docs/ASSIST.md`. The API and WebMCP bridge exist, but the visible editor toolbar is still deliberately gated behind the “coming soon” toast.
 - **MCP:** the same tool implementations back the stdio server, Streamable HTTP Worker (`flatwrite.creds.im/mcp`, legacy `mcp.flatwrite.md/mcp`), in-browser WebMCP tools, and HTTP API. See `mcp/MCP.md`.
 - **PDF delivery:** `flatwrite.creds.im/v1/projects*` (`flatwrite-deliver`) owns the metered project ledger — open/passes/budget/estimate/status are free; `deliver` is the single billable event, settled authorize→commit against the caller's creds.im wallet. See `AGENT-PDF-CONTRACT.md`.
 

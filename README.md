@@ -57,7 +57,7 @@ FlatWrite also exposes renderer, conversion, sharing, assist, and MCP interfaces
 - [openapi.yaml](./openapi.yaml) — HTTP API specification
 - [mcp/MCP.md](./mcp/MCP.md) — MCP tools and authentication
 - [AGENT-PDF-CONTRACT.md](./AGENT-PDF-CONTRACT.md) — the metered PDF service: tools, meter, and billing
-- [docs/MORPH-ASSIST.md](./docs/MORPH-ASSIST.md) — AI-assist service
+- [docs/ASSIST.md](./docs/ASSIST.md) — AI-assist service
 
 ```bash
 curl -X POST https://flatwrite.creds.im/v1/render \

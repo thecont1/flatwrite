@@ -19,9 +19,9 @@ service = "creds-billing"
 entrypoint = "BillingRPC"
 
 # Secrets (set via `wrangler secret put`):
-#   API_KEY         — public-facing FlatWrite key (X-Api-Key / token mint)
-#   MORPH_API_KEY   — Morph API key (never exposed to browsers)
+#   API_KEY              — public-facing FlatWrite key (X-Api-Key / token mint)
+#   OPENROUTER_API_KEY   — OpenRouter API key (never exposed to browsers)
 #
 # Optional vars (wrangler.toml [vars] or dashboard):
-#   MORPH_MODEL_EASY / MORPH_MODEL_MEDIUM / MORPH_MODEL_HARD
-#   MORPH_BASE_URL (default https://api.morphllm.com/v1)
+#   ASSIST_MODEL       (default openai/gpt-4.1-mini)
+#   OPENROUTER_BASE_URL (default https://openrouter.ai/api/v1)

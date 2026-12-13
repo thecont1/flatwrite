@@ -959,7 +959,7 @@
       },
       {
         "name": "assist_document",
-        "description": "Rewrite, shorten, fix grammar, or apply a custom instruction to markdown via FlatWrite Assist (Morph: Reflex + Router + Compact + Fast Models). Returns full markdown plus the edited piece. Does not modify the editor — apply with update_document_content if desired. When selectionStart and selectionEnd are provided, only that span is rewritten.",
+        "description": "Rewrite, shorten, fix grammar, or apply a custom instruction to markdown via FlatWrite Assist. Returns full markdown plus the edited piece. Does not modify the editor — apply with update_document_content if desired. When selectionStart and selectionEnd are provided, only that span is rewritten.",
         "category": "assist",
         "inputSchema": {
           "type": "object",
@@ -1004,7 +1004,7 @@
         "outputSchema": {
           "type": "object",
           "title": "AssistDocumentOutput",
-          "description": "Result of Morph-powered document assist. Returns full markdown with the edit applied, plus the edited piece for selection-scoped edits. Does not modify the editor automatically.",
+          "description": "Result of AI document assist. Returns full markdown with the edit applied, plus the edited piece for selection-scoped edits. Does not modify the editor automatically.",
           "required": [
             "ok",
             "markdown",
@@ -1039,37 +1039,7 @@
             },
             "model": {
               "type": "string",
-              "description": "Morph Fast Model id that produced the edit."
-            },
-            "routing": {
-              "type": "object",
-              "description": "Model Router outcome.",
-              "additionalProperties": false,
-              "properties": {
-                "tier": {
-                  "type": "string",
-                  "description": "easy | medium | hard"
-                },
-                "difficulty": {
-                  "type": "string"
-                },
-                "confidence": {
-                  "type": [
-                    "number",
-                    "null"
-                  ]
-                },
-                "domain": {
-                  "type": [
-                    "string",
-                    "null"
-                  ]
-                }
-              }
-            },
-            "compacted": {
-              "type": "boolean",
-              "description": "Whether Compact ran on the input before generation."
+              "description": "Model id that produced the edit."
             },
             "usage": {
               "type": [
@@ -1077,11 +1047,6 @@
                 "null"
               ],
               "description": "Token usage from the model call, when available.",
-              "additionalProperties": true
-            },
-            "reflex": {
-              "type": "object",
-              "description": "Reflex classifier labels for user and assistant turns.",
               "additionalProperties": true
             },
             "selection": {

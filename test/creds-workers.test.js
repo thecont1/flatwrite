@@ -34,7 +34,7 @@ import { readFile } from "node:fs/promises";
 import { mintToken } from "../public/webmcp-shared.js";
 
 const KEY = "test-api-key";
-const MORPH = "test-morph-key";
+const OPENROUTER = "test-openrouter-key";
 const CREDS_KEY = "creds_live_testkey";
 const CREDS_HEADERS = { Authorization: `Bearer ${CREDS_KEY}` };
 const CREDS_HOST = "https://flatwrite.creds.im";
@@ -171,29 +171,13 @@ afterEach(() => {
   globalThis.fetch = originalFetch;
 });
 
-function morphOkHandler(usage) {
+function chatOkHandler(usage) {
   return async (url) => {
     const u = String(url);
-    if (u.includes("/reflex/predict")) {
-      return new Response(
-        JSON.stringify({ classes: [{ label: "benign", score: 0.9, selected: true }] }),
-        { status: 200 },
-      );
-    }
-    if (u.includes("/router/classify")) {
-      return new Response(
-        JSON.stringify({
-          classifications: {
-            difficulty: { label: "easy", confidence: 0.9 },
-            domain: { label: "general", confidence: 0.8 },
-          },
-        }),
-        { status: 200 },
-      );
-    }
     if (u.includes("/chat/completions")) {
       return new Response(
         JSON.stringify({
+          model: "test-model",
           choices: [{ message: { content: "rewritten markdown" } }],
           usage: usage === undefined
             ? { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 }
@@ -201,9 +185,6 @@ function morphOkHandler(usage) {
         }),
         { status: 200 },
       );
-    }
-    if (u.includes("/compact")) {
-      return new Response(JSON.stringify({ output: "" }), { status: 200 });
     }
     return new Response(JSON.stringify({ error: "unexpected " + u }), { status: 404 });
   };
@@ -288,6 +269,49 @@ describe("render worker — creds.im metering", () => {
     expect(resp.status).toBe(502);
     expect(billing.calls.commit).toHaveLength(0);
     expect(billing.calls.release).toHaveLength(1);
+  });
+
+  test("failed commit → release + billing error, rendered result not delivered", async () => {
+    const billing = fakeBilling({
+      commit: async () => ({ ok: false, status: 500, code: "commit_failed" }),
+    });
+    const worker = await loadWorker();
+    const resp = await worker.fetch(renderReq(CREDS_HEADERS), env(billing));
+    expect(resp.status).toBe(503);
+    const body = await resp.json();
+    expect(body.code).toBe("BILLING_UNAVAILABLE");
+    expect(billing.calls.commit).toHaveLength(1);
+    expect(billing.calls.release).toHaveLength(1);
+  });
+
+  test("thrown commit (null result) → release + billing error", async () => {
+    const billing = fakeBilling({
+      commit: async () => { throw new Error("rpc down"); },
+    });
+    const worker = await loadWorker();
+    const resp = await worker.fetch(renderReq(CREDS_HEADERS), env(billing));
+    expect(resp.status).toBe(503);
+    const body = await resp.json();
+    expect(body.code).toBe("BILLING_UNAVAILABLE");
+    expect(billing.calls.release).toHaveLength(1);
+  });
+
+  test("invalid JSON body → hold released, no upstream call", async () => {
+    const billing = fakeBilling();
+    const worker = await loadWorker();
+    const resp = await worker.fetch(
+      new Request(`${CREDS_HOST}/v1/render`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...CREDS_HEADERS },
+        body: "{not json",
+      }),
+      env(billing),
+    );
+    expect(resp.status).toBe(400);
+    expect(billing.calls.authorize).toHaveLength(1);
+    expect(billing.calls.commit).toHaveLength(0);
+    expect(billing.calls.release).toHaveLength(1);
+    expect(fetchCalls.filter((c) => c.url === "https://flatwrite.md/api/render")).toHaveLength(0);
   });
 
   test("402 insufficient_credits maps through with available_micros", async () => {
@@ -405,11 +429,11 @@ describe("assist worker — creds.im metering", () => {
   }
 
   function env(billing, extra = {}) {
-    return { API_KEY: KEY, MORPH_API_KEY: MORPH, BILLING: billing, ...extra };
+    return { API_KEY: KEY, OPENROUTER_API_KEY: OPENROUTER, BILLING: billing, ...extra };
   }
 
   test("creds key → authorize (flat estimate) then commit actual tokens", async () => {
-    fetchHandler = morphOkHandler({ prompt_tokens: 100, completion_tokens: 50, total_tokens: 150 });
+    fetchHandler = chatOkHandler({ prompt_tokens: 100, completion_tokens: 50, total_tokens: 150 });
     const billing = fakeBilling();
     const worker = await loadWorker();
     const resp = await worker.fetch(assistReq(CREDS_HEADERS), env(billing));
@@ -427,7 +451,7 @@ describe("assist worker — creds.im metering", () => {
   });
 
   test("commit quantity falls back to 500 when usage is absent", async () => {
-    fetchHandler = morphOkHandler({}); // no usage at all
+    fetchHandler = chatOkHandler({}); // no usage at all
     const billing = fakeBilling();
     const worker = await loadWorker();
     const resp = await worker.fetch(assistReq(CREDS_HEADERS), env(billing));
@@ -437,7 +461,7 @@ describe("assist worker — creds.im metering", () => {
   });
 
   test("commit quantity sums input+output when total_tokens is absent", async () => {
-    fetchHandler = morphOkHandler({ prompt_tokens: 40, completion_tokens: 10 });
+    fetchHandler = chatOkHandler({ prompt_tokens: 40, completion_tokens: 10 });
     const billing = fakeBilling();
     const worker = await loadWorker();
     const resp = await worker.fetch(assistReq(CREDS_HEADERS), env(billing));
@@ -446,33 +470,43 @@ describe("assist worker — creds.im metering", () => {
   });
 
   test("pipeline failure → release, no commit", async () => {
-    fetchHandler = async (url) => {
-      const u = String(url);
-      if (u.includes("/reflex/predict")) {
-        return new Response(
-          JSON.stringify({ classes: [{ label: "jailbreak", score: 0.99, selected: true }] }),
-          { status: 200 },
-        );
-      }
-      return new Response("{}", { status: 200 });
+    fetchHandler = async () => {
+      return new Response(
+        JSON.stringify({ error: { message: "content filter" } }),
+        { status: 400 },
+      );
     };
     const billing = fakeBilling();
     const worker = await loadWorker();
     const resp = await worker.fetch(assistReq(CREDS_HEADERS), env(billing));
-    // Reflex jailbreak block is a 4xx pipeline result — hold released.
+    // Upstream 4xx surfaces as a pipeline error — hold released.
     expect(resp.status).toBeGreaterThanOrEqual(400);
     expect(billing.calls.authorize).toHaveLength(1);
     expect(billing.calls.commit).toHaveLength(0);
     expect(billing.calls.release).toHaveLength(1);
   });
 
-  test("Morph upstream throws → release, no commit, 502", async () => {
-    fetchHandler = async () => { throw new Error("morph down"); };
+  test("LLM upstream throws → release, no commit, 502", async () => {
+    fetchHandler = async () => { throw new Error("llm down"); };
     const billing = fakeBilling();
     const worker = await loadWorker();
     const resp = await worker.fetch(assistReq(CREDS_HEADERS), env(billing));
     expect(resp.status).toBe(502);
     expect(billing.calls.commit).toHaveLength(0);
+    expect(billing.calls.release).toHaveLength(1);
+  });
+
+  test("failed commit → release + billing error, assist result not delivered", async () => {
+    fetchHandler = chatOkHandler();
+    const billing = fakeBilling({
+      commit: async () => ({ ok: false, status: 500, code: "commit_failed" }),
+    });
+    const worker = await loadWorker();
+    const resp = await worker.fetch(assistReq(CREDS_HEADERS), env(billing));
+    expect(resp.status).toBe(503);
+    const body = await resp.json();
+    expect(body.error.code).toBe("BILLING_UNAVAILABLE");
+    expect(billing.calls.commit).toHaveLength(1);
     expect(billing.calls.release).toHaveLength(1);
   });
 
@@ -504,7 +538,7 @@ describe("assist worker — creds.im metering", () => {
     const worker = await loadWorker();
     const resp = await worker.fetch(
       assistReq(CREDS_HEADERS),
-      { API_KEY: KEY, MORPH_API_KEY: MORPH }, // no BILLING
+      { API_KEY: KEY, OPENROUTER_API_KEY: OPENROUTER }, // no BILLING
     );
     expect(resp.status).toBe(503);
     const body = await resp.json();
@@ -512,7 +546,7 @@ describe("assist worker — creds.im metering", () => {
   });
 
   test("X-Mcp-Token path never calls BILLING", async () => {
-    fetchHandler = morphOkHandler();
+    fetchHandler = chatOkHandler();
     const billing = fakeBilling();
     const worker = await loadWorker();
     const { token } = await mintToken(KEY, 60, "assist");
@@ -527,7 +561,7 @@ describe("assist worker — creds.im metering", () => {
   });
 
   test("operator X-Api-Key path never calls BILLING", async () => {
-    fetchHandler = morphOkHandler();
+    fetchHandler = chatOkHandler();
     const billing = fakeBilling();
     const worker = await loadWorker();
     const resp = await worker.fetch(
@@ -590,6 +624,22 @@ describe("extract worker — creds.im metering", () => {
     expect(resp.status).toBe(500);
     expect(billing.calls.authorize).toHaveLength(1);
     expect(billing.calls.commit).toHaveLength(0);
+    expect(billing.calls.release).toHaveLength(1);
+  }, 30000);
+
+  test("failed commit → release + billing error, document not delivered", async () => {
+    const billing = fakeBilling({
+      commit: async () => ({ ok: false, status: 500, code: "commit_failed" }),
+    });
+    const { default: worker } = await loadWorker();
+    const resp = await worker.fetch(
+      await fileReq("sample.pptx", await corpusBytes("sample.pptx"), CREDS_HEADERS),
+      env(billing),
+    );
+    expect(resp.status).toBe(503);
+    const body = await resp.json();
+    expect(body.code).toBe("BILLING_UNAVAILABLE");
+    expect(billing.calls.commit).toHaveLength(1);
     expect(billing.calls.release).toHaveLength(1);
   }, 30000);
 

@@ -544,7 +544,7 @@ export const LIST_RECENT_OUTPUT_SCHEMA = {
 export const ASSIST_DOCUMENT_OUTPUT_SCHEMA = {
     type: 'object',
     title: 'AssistDocumentOutput',
-    description: 'Result of Morph-powered document assist. Returns full markdown with the edit applied, ' +
+    description: 'Result of AI document assist. Returns full markdown with the edit applied, ' +
         'plus the edited piece for selection-scoped edits. Does not modify the editor automatically.',
     required: ['ok', 'markdown', 'piece', 'scope'],
     additionalProperties: false,
@@ -564,30 +564,10 @@ export const ASSIST_DOCUMENT_OUTPUT_SCHEMA = {
             description: 'Whether the edit targeted a selection or the whole document.',
         },
         explanation: { type: 'string', description: 'Short human-readable summary of what changed.' },
-        model: { type: 'string', description: 'Morph Fast Model id that produced the edit.' },
-        routing: {
-            type: 'object',
-            description: 'Model Router outcome.',
-            additionalProperties: false,
-            properties: {
-                tier: { type: 'string', description: 'easy | medium | hard' },
-                difficulty: { type: 'string' },
-                confidence: { type: ['number', 'null'] },
-                domain: { type: ['string', 'null'] },
-            },
-        },
-        compacted: {
-            type: 'boolean',
-            description: 'Whether Compact ran on the input before generation.',
-        },
+        model: { type: 'string', description: 'Model id that produced the edit.' },
         usage: {
             type: ['object', 'null'],
             description: 'Token usage from the model call, when available.',
-            additionalProperties: true,
-        },
-        reflex: {
-            type: 'object',
-            description: 'Reflex classifier labels for user and assistant turns.',
             additionalProperties: true,
         },
         selection: {
@@ -799,8 +779,8 @@ export const RENDER_TOOLS_DOCS = [
     },
     {
         name: 'assist_document',
-        description: 'Rewrite, shorten, fix grammar, or apply a custom instruction to markdown via FlatWrite Assist ' +
-            '(Morph: Reflex + Router + Compact + Fast Models). Returns full markdown plus the edited piece. ' +
+        description: 'Rewrite, shorten, fix grammar, or apply a custom instruction to markdown via FlatWrite Assist. ' +
+            'Returns full markdown plus the edited piece. ' +
             'Does not modify the editor — apply with update_document_content if desired. When selectionStart ' +
             'and selectionEnd are provided, only that span is rewritten.',
         surfaceMode: 'doc',

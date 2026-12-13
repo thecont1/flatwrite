@@ -1,13 +1,9 @@
-# FlatWrite Assist (Morph)
+# FlatWrite Assist
 
-In-product AI document assist powered by Morph:
-
-| Step | Product | Role |
-| --- | --- | --- |
-| 1 | **Reflex** | Block jailbreak / NSFW; flag incomplete custom instructions |
-| 2 | **Model Router** | Classify difficulty → pick Fast Model tier |
-| 3 | **Compact** | Shrink long docs before generation (never the active selection) |
-| 4 | **Fast Models** | Generate rewrite / shorten / fix / custom edit |
+In-product AI document assist. Each request is a single chat completion
+through [OpenRouter](https://openrouter.ai) — the model rewrites,
+shortens, fixes grammar, or applies a custom instruction to the target
+markdown (whole document or selection).
 
 ## Deploy
 
@@ -15,8 +11,8 @@ Worker source: `workers/flatwrite-assist/`
 
 ```bash
 cd workers/flatwrite-assist
-bunx wrangler secret put API_KEY        # operator key (server-to-server)
-bunx wrangler secret put MORPH_API_KEY  # from https://morphllm.com/dashboard/api-keys
+bunx wrangler secret put API_KEY             # operator key (server-to-server)
+bunx wrangler secret put OPENROUTER_API_KEY  # from https://openrouter.ai/keys
 bunx wrangler deploy
 ```
 
@@ -25,17 +21,9 @@ surface) and `assist.flatwrite.md/*` (legacy, kept for cutover).
 
 Optional vars:
 
-- `MORPH_BASE_URL` (default `https://api.morphllm.com/v1`; local
+- `OPENROUTER_BASE_URL` (default `https://openrouter.ai/api/v1`; local
   integration stubs it to a loopback server)
-- `MORPH_MODEL_EASY` / `MORPH_MODEL_MEDIUM` / `MORPH_MODEL_HARD`
-
-Default tiers:
-
-| Tier | Model ID |
-| --- | --- |
-| easy | `morph-qwen36-27b` |
-| medium | `morph-minimax27-230b` |
-| hard | `morph-glm52-744b` |
+- `ASSIST_MODEL` (default `openai/gpt-4.1-mini`; any OpenRouter model id)
 
 ## Auth
 
@@ -59,7 +47,7 @@ Trusted origins: `https://flatwrite.md`, `https://www.flatwrite.md`, `*.flatwrit
 ### `GET /v1/assist/health` (or `/health` on the legacy host)
 
 ```json
-{ "ok": true, "service": "flatwrite-assist", "morphConfigured": true }
+{ "ok": true, "service": "flatwrite-assist", "llmConfigured": true }
 ```
 
 ### `POST /v1/assist` (or `/assist` on the legacy host)
@@ -82,7 +70,7 @@ Optional `selection: { start, end, text? }` — operate on a span; response incl
 - `piece` — edited span (or full doc when no selection)
 - `markdown` — full document with splice applied
 - `scope` — `selection` | `document`
-- `model`, `routing`, `compacted`, `usage`, `reflex`
+- `model`, `usage`, `explanation`, `selection`
 
 Errors use `{ ok: false, error: { code, message, retryable } }` — billing
 failures add `available_micros` on 402s and map to `UNAUTHORIZED` /
@@ -107,14 +95,13 @@ Bridge: `window.__flatwrite.assistDocument({ mode, instruction, markdown?, selec
 bun test ./test/assist.test.js
 ```
 
-Mocks Morph HTTP; no live key required. For the metered path,
+Mocks the OpenRouter HTTP API; no live key required. For the metered path,
 `creds-billing` must run locally too — the `BILLING` service binding
 resolves through wrangler's dev registry (see
 `scripts/creds-integration.mjs`).
 
 ## Security notes
 
-- `MORPH_API_KEY` never leaves the Worker
-- Reflex pre-filter on every call
+- `OPENROUTER_API_KEY` never leaves the Worker
 - Markdown size caps enforced in `schema.js`
 - Do not log full document bodies in production logs

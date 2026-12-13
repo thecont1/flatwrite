@@ -8,7 +8,7 @@
  *
  * Cloudflare Worker: assist.flatwrite.md / flatwrite.creds.im/v1/assist
  *
- * Morph-powered document assist:
+ * AI document assist (single OpenRouter chat completion):
  *   POST /assist            — JSON assist pipeline (legacy host)
  *   POST /v1/assist         — same, creds.im host (creds_live_ metered)
  *   POST /mcp-token         — short-lived browser token (scope: assist)
@@ -33,10 +33,11 @@ import {
   authorizeOp,
   commitOp,
   releaseHold,
+  toBillingError,
   BillingError,
 } from '../../creds-billing.js';
 import { parseAssistRequest } from './schema.js';
-import { createMorphClient } from './morph.js';
+import { createChatClient } from './llm.js';
 import { runAssistPipeline } from './pipeline.js';
 
 const TOKEN_TTL_SECONDS = 60;
@@ -278,14 +279,14 @@ async function handleAssist(req, env, opts = {}) {
   const auth = await authenticateRequest(req, env, opts);
   if (!auth.ok) return jsonResponse(auth.status, auth.body, cors);
 
-  if (!env.MORPH_API_KEY) {
+  if (!env.OPENROUTER_API_KEY) {
     return jsonResponse(
       500,
       {
         ok: false,
         error: {
           code: 'MISCONFIGURED',
-          message: 'MORPH_API_KEY is not configured',
+          message: 'OPENROUTER_API_KEY is not configured',
           retryable: false,
         },
       },
@@ -323,9 +324,9 @@ async function handleAssist(req, env, opts = {}) {
   const parsed = parseAssistRequest(raw);
   if (!parsed.ok) return jsonResponse(parsed.status, parsed.body, cors);
 
-  let morph;
+  let client;
   try {
-    morph = createMorphClient(env);
+    client = createChatClient(env);
   } catch (e) {
     return jsonResponse(
       500,
@@ -350,13 +351,16 @@ async function handleAssist(req, env, opts = {}) {
   }
 
   try {
-    const result = await runAssistPipeline(parsed.value, morph);
+    const result = await runAssistPipeline(parsed.value, client);
     // Success is a 2xx body; anything else releases the hold.
     if (hold) {
       if (result.status >= 200 && result.status < 300) {
         const quantity = assistTokenQuantity(result.body);
         const committed = await commitOp(env, hold, 'assist', quantity);
-        if (!committed || committed.ok !== true) await releaseHold(env, hold);
+        if (!committed || committed.ok !== true) {
+          await releaseHold(env, hold);
+          return billingErrorResponse(toBillingError(committed), cors);
+        }
       } else {
         await releaseHold(env, hold);
       }
@@ -421,7 +425,7 @@ export default {
       jsonResponse(200, {
         ok: true,
         service: 'flatwrite-assist',
-        morphConfigured: Boolean(env.MORPH_API_KEY),
+        llmConfigured: Boolean(env.OPENROUTER_API_KEY),
       });
 
     if (surface === 'creds') {

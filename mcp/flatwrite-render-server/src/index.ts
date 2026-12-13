@@ -79,7 +79,7 @@ function main(): void {
         'Use render_markdown for raw markdown and render_markdown_from_url ' +
         'when the markdown is hosted at a URL on an allowlisted host ' +
         '(raw.githubusercontent.com, raw.gitlab.com, bitbucket.org). ' +
-        'Use assist_document to rewrite/shorten/fix markdown via Morph-powered Assist. ' +
+        'Use assist_document to rewrite/shorten/fix markdown via FlatWrite Assist. ' +
         'To produce a finished PDF, use open_project to get the rate, a non-binding ' +
         'estimate, and a budget (the work limit), then check_pdf_layout to see what ' +
         'is wrong with the pagination. Checks are not billed per call, but completed ' +

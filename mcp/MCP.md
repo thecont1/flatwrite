@@ -317,7 +317,7 @@ Create a shareable URL for the active document and copy it to the clipboard.
 
 #### `assist_document`
 
-Rewrite, shorten, fix grammar, or apply a custom instruction via Morph (Reflex → Router → Compact → Fast Models). Returns edited markdown without modifying the editor.
+Rewrite, shorten, fix grammar, or apply a custom instruction via FlatWrite Assist. Returns edited markdown without modifying the editor.
 
 - **Category**: `assist`
 - **Read-only**: yes (side-effect free; caller applies with `update_document_content`)
@@ -326,8 +326,8 @@ Rewrite, shorten, fix grammar, or apply a custom instruction via Morph (Reflex �
   - `mode`: `rewrite` | `shorten` | `fix_grammar` | `custom`
   - `instruction` (required when mode is `custom`)
   - `selectionStart` / `selectionEnd` / `selectionText` (optional span)
-- **Output**: `{ ok: true, markdown, piece, scope, explanation?, model?, routing?, compacted?, usage?, reflex?, nextSuggestedTool: "update_document_content" }`
-- **When to use**: AI-assisted editing. Apply the returned `markdown` with `update_document_content` if you want it in the editor. HTTP equivalent: `POST https://flatwrite.creds.im/v1/assist` (see `docs/MORPH-ASSIST.md`).
+- **Output**: `{ ok: true, markdown, piece, scope, explanation?, model?, usage?, selection?, nextSuggestedTool: "update_document_content" }`
+- **When to use**: AI-assisted editing. Apply the returned `markdown` with `update_document_content` if you want it in the editor. HTTP equivalent: `POST https://flatwrite.creds.im/v1/assist` (see `docs/ASSIST.md`).
 
 ---
 
