@@ -50,8 +50,8 @@ entrypoint = "BillingRPC"
 # https://*.flatwrite.md) is the only thing that matters. Local dev and
 # CI can opt in to e.g. "http://127.0.0.1:8080,http://localhost:3000" so
 # the worker accepts requests from a local editor without a real DNS
-# hostname. Treat this like a secret — anyone in the list can call
-# /mcp-token and /extract.
+# hostname. Treat this like a secret — anyone in the list gets CORS
+# headers for /extract (auth is still required).
 ALLOWED_DEV_ORIGINS = ""
 
 # Workers Logs (free tier).

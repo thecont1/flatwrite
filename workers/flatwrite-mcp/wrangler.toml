@@ -7,9 +7,8 @@ routes = [
 ]
 
 # Secrets (set via `wrangler secret put`):
-#   API_KEY              — operator key clients send in X-Api-Key, and the
-#                          HMAC secret X-Mcp-Token signatures verify
-#                          against. Same value as the render Worker's.
+#   API_KEY              — operator key clients send in X-Api-Key.
+#                          Same value as the render Worker's.
 #                          NEVER commit the actual value here.
 #
 # Metered PDF tools (src/pdfProject.js) read these at request time;

@@ -117,7 +117,7 @@ Each manifest contains:
 
 The browser-side tools have two flavours:
 
-- **Server-backed tools** (`render_markdown`, `list_render_options`, `assist_document`): Call the render/assist Workers at `flatwrite.creds.im/v1/render` and `/v1/assist` using a short-lived token. The output is byte-identical to what an external MCP client gets.
+- **Server-backed tools** (`render_markdown`, `list_render_options`, `assist_document`): Call the site's same-origin `/api/agent-render` and `/api/agent-assist` proxies, which hold the site's funded `creds_live_…` key server-side and forward to `flatwrite.creds.im/v1/*`. The output is byte-identical to what an external MCP client gets.
 - **Bridge-backed render** (`render_markdown_preview`): Calls `window.__flatwrite.renderPreview()` to switch the editor into preview mode. The output envelope (`{ ok, kind: "preview", documentId, warnings }`) is constructed client-side; no network roundtrip is required.
 - **Editor-bridge tools** (`get_document_state`, `create_document`, `export_document_html`, `export_document_pdf`, `create_share_link`, etc.): Interact with the live editor via `window.__flatwrite`, a bridge object that `app.js` exposes. These tools can read the editor's content, change modes, trigger exports, and create share links — all without DOM scraping.
 
@@ -154,7 +154,7 @@ Returns:
 
 ## 5. Authentication model
 
-FlatWrite uses a **three-tier auth model** designed to keep credentials out of browser-shipped JavaScript and to meter paid work to a real wallet:
+FlatWrite uses a **two-tier auth model** designed to keep credentials out of browser-shipped JavaScript and to meter every paid call to a real wallet:
 
 ### creds_live_… (creds.im account key — metered)
 
@@ -172,20 +172,11 @@ A long-lived operator secret set as a Cloudflare Worker secret (`wrangler secret
 
 **Never embedded in client-side JavaScript.** The Worker rejects any request that sends `X-Api-Key` with a browser `Origin` header. The metered PDF tools refuse it too (`ACCOUNT_REQUIRED`) — they need the caller's own creds.im key.
 
-### X-Mcp-Token (browser-safe)
+### Site proxies (the human free path)
 
-A short-lived HMAC-signed token (60-second TTL) minted by the Workers at `POST /v1/render/token`, `/v1/assist/token`, `/v1/extract/token` on the creds.im host (or `/mcp-token` on the legacy `*.flatwrite.md` hosts). Used by:
-- `public/webmcp.js` (the browser-side WebMCP script)
-- Browser-based MCP Streamable HTTP clients
+flatwrite.md's own pages cannot hold a `creds_live_…` key, so the site exposes two same-origin proxies — `POST /api/agent-render` and `POST /api/agent-assist` — that attach the site's funded key server-side (`FLATWRITE_CREDS_KEY` env) and forward to the metered workers. Every call is still metered, just to FlatWrite's own wallet, with a per-IP rate limit at the proxy. `public/webmcp.js` and the assist panel call these proxies; there is no anonymous token.
 
-The flow:
-1. Browser script POSTs to `https://flatwrite.creds.im/v1/render/token` (no auth required — the Worker validates the `Origin` header against a trusted-origin allowlist).
-2. Worker returns `{ token: "...", expiresAt: ... }`.
-3. Browser script caches the token in memory and sends it as `X-Mcp-Token` on render requests.
-4. Worker validates the token's HMAC signature and expiry, then serves the request without touching the wallet.
-5. The script refreshes the token ~10 seconds before expiry.
-
-**Why three tiers?** Paid work must settle against a real prepaid balance, so metered surfaces need the caller's own `creds_live_…` key — a shared operator key would make every call free to whoever holds it. The operator key remains for the owner's own testing and unmetered server-to-server use. The short-lived token is safe to expose in shipped JavaScript: even if intercepted, it expires in 60 seconds, is scope-bound (`mcp` for render/extract, `assist` for assist), and never spends wallet credit.
+**Why this model?** Paid work must settle against a real prepaid balance, so metered surfaces need a `creds_live_…` key — a shared operator key would make every call free to whoever holds it, and the old short-lived `X-Mcp-Token` was forgeable (its mint endpoints trusted only the client-supplied `Origin` header, which any HTTP client can set). The operator key remains for the owner's own testing and unmetered server-to-server use. The site proxies keep human usage on flatwrite.md free *and* metered, without shipping any credential to the browser.
 
 ---
 
@@ -527,15 +518,9 @@ mcpServers:
     url: https://flatwrite.creds.im/mcp
 ```
 
-### Auth for browser callers
+### Browser callers
 
-Browser-based callers cannot use `X-Api-Key` (the Worker rejects it when an `Origin` header is present). Instead:
-
-1. POST to `https://flatwrite.creds.im/v1/render/token` from the browser.
-2. Receive `{ token, expiresAt }`.
-3. Send the token as `X-Mcp-Token` on subsequent MCP requests.
-
-The `webmcp.js` script handles this automatically — you don't need to mint tokens manually when using the browser tools.
+Browser-based callers cannot use `X-Api-Key` (the Worker rejects it when an `Origin` header is present), and there is no anonymous token. flatwrite.md's own pages use the same-origin `/api/agent-render` and `/api/agent-assist` proxies, which attach the site's funded `creds_live_…` key server-side — `webmcp.js` and the assist panel handle this automatically. External browser MCP clients need their own creds.im key and must not send an `Origin` header the Worker trusts for auth (Origin is only used for CORS).
 
 ---
 
@@ -550,7 +535,7 @@ When you visit flatwrite.md in Chrome 146+ (with the WebMCP flag enabled), `webm
 3. It imports helpers from `webmcp-shared.js` (compiled from `mcpShared.ts` — validation functions, allowlists, body builders).
 4. It probes `document.modelContext` (Chrome 150+) and falls back to `navigator.modelContext` (Chrome 149 DevTrial).
 5. For each tool in `DOC_TOOLS`, it calls `mc.registerTool({ ...tool, execute: EXECUTORS[tool.name] })`.
-6. It pre-warms a token from `/v1/render/token` so the first `render_markdown` call is fast.
+6. `render_markdown` calls the same-origin `/api/agent-render` proxy, which forwards to the metered render Worker with the site's server-held key.
 
 ### The editor bridge
 
@@ -644,7 +629,7 @@ flatwrite/
 │
 ├── workers/
 │   ├── flatwrite-render/            ← Cloudflare Worker: flatwrite.creds.im/v1/render*
-│   │   └── src/index.js             ← creds-metered JSON render API + token minting
+│   │   └── src/index.js             ← creds-metered JSON render API
 │   ├── flatwrite-mcp/               ← Cloudflare Worker: flatwrite.creds.im/mcp
 │   │   └── src/index.js             ← MCP Streamable HTTP transport (edge)
 │   └── flatwrite-deliver/           ← Cloudflare Worker: flatwrite.creds.im/v1/projects*
@@ -692,7 +677,7 @@ Adding a font means dropping a woff2 in `public/fonts/`, adding an entry to `cor
 - Handler configurations (URLs, transports, auth notes)
 - Validation functions (`validateMarkdownUrl`, `validateFontFamily`)
 - Style translation (`toCanonicalStyle`)
-- Token utilities (`mintToken`, `verifyToken`)
+- `constantTimeEqual` (constant-time string comparison for credential checks)
 
 The `SENTINEL_BY_TOOL_NAME` map in `mcpShared.ts` is the single source of truth that ties a tool's name to its BuildTimeSentinel. `build-manifest.mjs` mirrors this with a `SCHEMAS_BY_TOOL_NAME` record of Zod schemas, and asserts both records agree so a missing entry fails the build with a clear message rather than silently producing a malformed manifest.
 
@@ -815,7 +800,7 @@ The `renderOutputSchema.test.ts` suite covers the envelope-construction helpers 
 
 ### Handler tests
 - `render_markdown` validates inputs and returns typed errors
-- Token minting uses `X-Mcp-Token` (never `X-Api-Key`)
+- `X-Api-Key` auth is rejected for browser (Origin-bearing) callers; there is no token path
 - Friendly aliases (`fontFamily` → `font`) translate to canonical names
 - URL validation rejects disallowed hosts, non-http schemes, and malformed URLs
 - `list_render_options` returns the full allowlist with defaults
@@ -854,7 +839,7 @@ The `manifest snapshot baseline` block in `test/webmcp.test.js` is a regression 
 | **Surface** | A grouping of tools by context — FlatWrite has "doc" (12 tools) and "app" (2 tools) |
 | **Discriminated envelope** | A response shape where `ok: true/false` tells you which fields to read |
 | **X-Api-Key** | Long-lived server-to-server API key (never in browser JS) |
-| **X-Mcp-Token** | Short-lived (60s) HMAC-signed browser-safe token |
+| **Site proxy** | Same-origin `/api/agent-*` endpoints holding the site's funded `creds_live_` key server-side — the human free path on flatwrite.md |
 | **Bridge** | `window.__flatwrite` — the object `app.js` exposes for WebMCP tools to interact with the editor |
 | **Canonical style** | The compact field names the renderer reads (`font`, `size`, `weight`, `line`) |
 | **Friendly alias** | The human-readable names (`fontFamily`, `fontSize`, `fontWeight`, `lineHeight`) |
@@ -862,4 +847,4 @@ The `manifest snapshot baseline` block in `test/webmcp.test.js` is a regression 
 | `mcpShared.ts` | The single source of truth for all tool definitions, schemas, allowlists, and `BuildTimeSentinel` markers |
 | `*OutputSchema.ts` | The 6 Zod schema files in `src/shared/` that back the BuildTimeSentinels; each exports a `*OutputSchema`, an inferred type, and a `build*Output()` helper that round-trips through `.parse()` |
 | `webmcp-tools.js` | Generated JS module with tool definitions (consumed by `webmcp.js`) |
-| `webmcp-shared.js` | Compiled `mcpShared.ts` — allowlists, validators, token utilities (consumed by browser + Workers) |
+| `webmcp-shared.js` | Compiled `mcpShared.ts` — allowlists, validators (consumed by browser + Workers) |

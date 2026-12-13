@@ -2,11 +2,12 @@
 /**
  * Capture the production extract service's responses for the regression corpus.
  *
- * This script is intentionally self-contained (no dependencies): it mints a
- * short-lived browser token (reused while valid, because /mcp-token is rate
- * limited to 10/minute), posts each file as multipart form-data, and writes
- * the verbatim response body plus status to test/fixtures/extract-golden.
- * It is a migration fixture generator, not part of the app runtime.
+ * This script is intentionally self-contained (no dependencies): it posts
+ * each file as multipart form-data with server-to-server X-Api-Key auth
+ * (EXTRACT_API_KEY env or --api-key), and writes the verbatim response body
+ * plus status to test/fixtures/extract-golden. It is a migration fixture
+ * generator, not part of the app runtime. The anonymous X-Mcp-Token path
+ * was removed — there is no free browser credential anymore.
  */
 import { access, readdir, mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -15,8 +16,7 @@ import { fileURLToPath } from 'node:url';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CORPUS_DIR = path.join(ROOT, 'test', 'fixtures', 'extract-corpus');
 const GOLDEN_DIR = path.join(ROOT, 'test', 'fixtures', 'extract-golden');
-const BASE = 'https://extract.flatwrite.md';
-const ORIGIN = 'https://flatwrite.md';
+const BASE = process.env.EXTRACT_BASE_URL || 'https://flatwrite.creds.im';
 const TIMEOUT_MS = 30_000;
 const RETRIES_AFTER_FIRST = 2;
 
@@ -51,58 +51,22 @@ async function fetchWithRetries(label, url, options) {
   throw lastError;
 }
 
-let cachedToken = null;
-
-async function mintToken() {
-  // The endpoint allows 10 token mints per IP per minute. Capture runs can
-  // cross that boundary when retried, so treat 429 as a paced retry rather
-  // than a fatal capture error.
-  for (let rateLimitRetries = 0; rateLimitRetries < 4; rateLimitRetries += 1) {
-    const response = await fetchWithRetries('mcp-token', `${BASE}/mcp-token`, {
-      method: 'POST',
-      headers: {
-        Origin: ORIGIN,
-        'Content-Type': 'application/json',
-      },
-      body: '{}',
-    });
-    const text = await response.text();
-    if (response.status === 429) {
-      console.warn('mcp-token rate limited; waiting 62s for the sliding window');
-      await sleep(62_000);
-      continue;
-    }
-    let body = null;
-    try { body = JSON.parse(text); } catch { /* handled below */ }
-    if (!response.ok || !body || typeof body.token !== 'string') {
-      throw new Error(`mcp-token failed: HTTP ${response.status} ${text.slice(0, 200)}`);
-    }
-    return body;
-  }
-  throw new Error('mcp-token failed: still rate limited after retries');
-}
-
-async function getToken() {
-  const nowPlusSkew = Math.floor(Date.now() / 1000) + 10;
-  if (cachedToken && cachedToken.expiresAt > nowPlusSkew) return cachedToken.token;
-  cachedToken = await mintToken();
-  return cachedToken.token;
-}
+const API_KEY = process.argv.includes('--api-key')
+  ? process.argv[process.argv.indexOf('--api-key') + 1]
+  : process.env.EXTRACT_API_KEY || '';
 
 async function extractFile(filename, bytes) {
-  // /extract has its own per-IP budget (30/min) beside the token limiter.
-  // A 429 here is infrastructure backpressure, not a conversion outcome —
-  // it must never be saved as a golden fixture. Wait out the sliding
-  // window and retry the same file.
+  // /v1/extract has its own per-IP budget. A 429 here is infrastructure
+  // backpressure, not a conversion outcome — it must never be saved as a
+  // golden fixture. Wait out the sliding window and retry the same file.
   for (let rateLimitRetries = 0; rateLimitRetries < 6; rateLimitRetries += 1) {
-    const token = await getToken();
     const form = new FormData();
     form.append('file', new Blob([bytes]), filename);
-    const response = await fetchWithRetries(filename, `${BASE}/extract`, {
+    const response = await fetchWithRetries(filename, `${BASE}/v1/extract`, {
       method: 'POST',
       headers: {
-        Origin: ORIGIN,
-        'X-Mcp-Token': token,
+        // No Origin header: X-Api-Key is server-to-server only by design.
+        'X-Api-Key': API_KEY,
       },
       body: form,
     });
@@ -124,6 +88,9 @@ async function extractFile(filename, bytes) {
 }
 
 async function main() {
+  if (!API_KEY) {
+    throw new Error('EXTRACT_API_KEY env var (or --api-key) is required — the anonymous token path was removed');
+  }
   await mkdir(GOLDEN_DIR, { recursive: true });
   const files = (await readdir(CORPUS_DIR))
     .filter((name) => !name.startsWith('.'))

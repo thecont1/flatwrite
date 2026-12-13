@@ -311,28 +311,18 @@ describe("extract Worker — in-process conversion", () => {
     expect(j.detail).toEqual({ error: "Conversion failed", code: "CONVERT_FAILED" });
   });
 
-  test("browser path: X-Mcp-Token converts end-to-end", async () => {
+  test("forged X-Mcp-Token is rejected — the free mint path was removed", async () => {
     const { default: worker } = await loadWorker();
-    const mint = await worker.fetch(
-      req({ url: `${BASE}/mcp-token`, headers: { "Origin": "https://flatwrite.md" } }),
-      env(),
-    );
-    expect(mint.status).toBe(200);
-    const { token } = await mint.json();
     const form = new FormData();
     form.append("file", new File([await corpusBytes("sample.pptx")], "sample.pptx"));
     const r = await worker.fetch(
       req({
-        headers: { "X-Mcp-Token": token, "Origin": "https://flatwrite.md" },
+        headers: { "X-Mcp-Token": "forged.token.value", "Origin": "https://flatwrite.md" },
         body: form,
       }),
       env(),
     );
-    expect(r.status).toBe(200);
-    const j = await r.json();
-    expect(j.markdown).toContain("## Welcome");
-    // Trusted browser origin gets CORS headers on the response.
-    expect(r.headers.get("Access-Control-Allow-Origin")).toBe("https://flatwrite.md");
+    expect(r.status).toBe(401);
     expect(fetchCalls).toHaveLength(0);
   });
 });
@@ -348,7 +338,7 @@ describe("extract Worker — CORS", () => {
         headers: {
           "Origin": "https://flatwrite.md",
           "Access-Control-Request-Method": "POST",
-          "Access-Control-Request-Headers": "Content-Type, X-Mcp-Token",
+          "Access-Control-Request-Headers": "Content-Type",
         },
       }),
       env(),
@@ -358,9 +348,9 @@ describe("extract Worker — CORS", () => {
     expect(r.headers.get("Access-Control-Allow-Methods")).toContain("POST");
     const allowHeaders = r.headers.get("Access-Control-Allow-Headers");
     expect(allowHeaders).toContain("Content-Type");
-    expect(allowHeaders).toContain("X-Mcp-Token");
-    // X-Api-Key is intentionally NOT in the allow list.
+    // X-Api-Key and X-Mcp-Token are intentionally NOT in the allow list.
     expect(allowHeaders).not.toContain("X-Api-Key");
+    expect(allowHeaders).not.toContain("X-Mcp-Token");
   });
 
   test("untrusted browser preflight gets no CORS headers", async () => {
@@ -413,84 +403,55 @@ describe("extract Worker — CORS", () => {
     expect(r.headers.get("Access-Control-Allow-Origin")).toBeNull();
   });
 
-  test("ALLOWED_DEV_ORIGINS enables mcp-token mint from localhost", async () => {
-    const { default: worker } = await loadWorker();
-    const r = await worker.fetch(
-      req({
-        url: `${BASE}/mcp-token`,
-        headers: {
-          "Origin": "http://127.0.0.1:8080",
-          "CF-Connecting-IP": "127.0.0.1",
-        },
-      }),
-      { ...env(), ALLOWED_DEV_ORIGINS: "http://127.0.0.1:8080" },
-    );
-    expect(r.status).toBe(200);
-    const j = await r.json();
-    expect(typeof j.token).toBe("string");
-  });
 });
 
-// ── /mcp-token minting ──────────────────────────────────────────────────
+// ── removed token path ──────────────────────────────────────────────────
 
-describe("extract Worker — /mcp-token", () => {
-  test("rejects mint from non-browser (no Origin)", async () => {
+describe("extract Worker — removed /mcp-token", () => {
+  test("/mcp-token is gone — the forgeable mint path was removed", async () => {
     const { default: worker } = await loadWorker();
-    const r = await worker.fetch(req({ url: `${BASE}/mcp-token` }), env());
-    expect(r.status).toBe(403);
-  });
-
-  test("rejects mint from untrusted origin", async () => {
-    const { default: worker } = await loadWorker();
-    const r = await worker.fetch(
-      req({ url: `${BASE}/mcp-token`, headers: { "Origin": "https://evil.example" } }),
-      env(),
-    );
-    expect(r.status).toBe(403);
-  });
-
-  test("mints a token from trusted origin", async () => {
-    const { default: worker } = await loadWorker();
-    const r = await worker.fetch(
-      req({ url: `${BASE}/mcp-token`, headers: { "Origin": "https://flatwrite.md" } }),
-      env(),
-    );
-    expect(r.status).toBe(200);
-    const j = await r.json();
-    expect(typeof j.token).toBe("string");
-    expect(j.token.split(".")).toHaveLength(2);
-    expect(j.expiresAt).toBeGreaterThan(Math.floor(Date.now() / 1000));
+    for (const headers of [
+      { "Origin": "https://flatwrite.md" },
+      { "Origin": "https://evil.example" },
+      {},
+    ]) {
+      const r = await worker.fetch(
+        req({ url: `${BASE}/mcp-token`, headers }),
+        env(),
+      );
+      expect(r.status).toBe(404);
+    }
   });
 });
 
 // ── Rate-limit Map bound ─────────────────────────────────────────────────
 
-describe("extract Worker — token rate-limit Map bound", () => {
+describe("extract Worker — rate-limit Map bound", () => {
   test("stays bounded at MAX_TRACKED_IPS under an IP-rotation attack", async () => {
     const { __testing } = await loadWorker();
-    const { tokenRequestLog, MAX_TRACKED_IPS, isTokenRateLimited } = __testing;
-    tokenRequestLog.clear();
+    const { extractRequestLog, MAX_TRACKED_IPS, isExtractRateLimited } = __testing;
+    extractRequestLog.clear();
 
     const extra = 50;
     for (let i = 0; i < MAX_TRACKED_IPS + extra; i++) {
-      isTokenRateLimited(`10.0.${Math.floor(i / 256)}.${i % 256}`);
+      isExtractRateLimited(`10.0.${Math.floor(i / 256)}.${i % 256}`);
     }
 
-    expect(tokenRequestLog.size).toBeLessThanOrEqual(MAX_TRACKED_IPS);
-    tokenRequestLog.clear();
+    expect(extractRequestLog.size).toBeLessThanOrEqual(MAX_TRACKED_IPS);
+    extractRequestLog.clear();
   });
 
   test("still rate-limits a single IP after other IPs are evicted", async () => {
     const { __testing } = await loadWorker();
-    const { tokenRequestLog, isTokenRateLimited } = __testing;
-    tokenRequestLog.clear();
+    const { extractRequestLog, isExtractRateLimited } = __testing;
+    extractRequestLog.clear();
 
     const targetIp = "203.0.113.42";
-    for (let i = 0; i < 10; i++) {
-      expect(isTokenRateLimited(targetIp)).toBe(false);
+    for (let i = 0; i < 30; i++) {
+      expect(isExtractRateLimited(targetIp)).toBe(false);
     }
-    // The 11th request within the window must be rejected.
-    expect(isTokenRateLimited(targetIp)).toBe(true);
-    tokenRequestLog.clear();
+    // The 31st request within the window must be rejected.
+    expect(isExtractRateLimited(targetIp)).toBe(true);
+    extractRequestLog.clear();
   });
 });

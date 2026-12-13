@@ -1,0 +1,90 @@
+// api/agent-assist.js — same-origin proxy for the metered assist API.
+//
+// flatwrite.md humans get assist for free, but the agent-facing API
+// (flatwrite.creds.im/v1/*) is metered-only: there is no anonymous
+// token path. This function holds the site's own funded creds_live_
+// key server-side and forwards calls upstream, so the spend is
+// metered to FlatWrite's wallet — visible, budgeted, revocable.
+// Agents calling the worker directly still need their own key.
+//
+// Env: FLATWRITE_CREDS_KEY (required), FLATWRITE_API_BASE (optional
+// override, default https://flatwrite.creds.im), TRUST_PROXY (optional).
+'use strict';
+
+const { readBody } = require('../core/io');
+const { createRateLimiter } = require('../core/rate-limit');
+
+const MAX_BYTES = 2 * 1024 * 1024;
+const UPSTREAM_TIMEOUT_MS = 100_000;
+
+// 30 assist calls per minute per caller IP — LLM calls are slow, so
+// this is generous for interactive use while bounding scripted burn
+// of the site's wallet.
+const limiter = createRateLimiter({ windowMs: 60_000, max: 30 });
+
+const TRUST_PROXY = process.env.TRUST_PROXY === '1' || process.env.TRUST_PROXY === 'true';
+
+function getClientIp(req) {
+  if (TRUST_PROXY) {
+    const fwd = req.headers['x-forwarded-for'];
+    if (fwd) return String(fwd).split(',')[0].trim();
+  }
+  return req.socket && req.socket.remoteAddress || 'unknown';
+}
+
+function json(res, status, obj) {
+  res.statusCode = status;
+  res.setHeader('Content-Type', 'application/json');
+  res.end(JSON.stringify(obj));
+}
+
+module.exports = async function handleAgentAssist(req, res) {
+  if (req.method !== 'POST') {
+    return json(res, 405, { ok: false, error: { code: 'METHOD_NOT_ALLOWED', message: 'POST only' } });
+  }
+
+  const credsKey = process.env.FLATWRITE_CREDS_KEY;
+  if (!credsKey) return json(res, 500, { ok: false, error: { code: 'MISCONFIGURED', message: 'Server misconfigured' } });
+
+  const ip = getClientIp(req);
+  const { allowed, remaining, resetMs } = limiter.check(ip);
+  if (!allowed) {
+    const retryAfter = Math.ceil(resetMs / 1000);
+    res.setHeader('Retry-After', String(retryAfter));
+    res.setHeader('X-RateLimit-Limit', '30');
+    res.setHeader('X-RateLimit-Remaining', '0');
+    return json(res, 429, { ok: false, error: { code: 'RATE_LIMIT', message: 'Rate limit exceeded', retryable: true } });
+  }
+  res.setHeader('X-RateLimit-Limit', '30');
+  res.setHeader('X-RateLimit-Remaining', String(remaining));
+
+  let body;
+  try {
+    body = await readBody(req, MAX_BYTES);
+  } catch (e) {
+    const status = e.message === 'Payload too large' ? 413 : 400;
+    return json(res, status, { ok: false, error: { code: status === 413 ? 'PAYLOAD_TOO_LARGE' : 'BAD_REQUEST', message: e.message } });
+  }
+
+  const base = (process.env.FLATWRITE_API_BASE || 'https://flatwrite.creds.im').replace(/\/+$/, '');
+  let upstream;
+  try {
+    upstream = await fetch(`${base}/v1/assist`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${credsKey}`,
+      },
+      body,
+      signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+    });
+  } catch (e) {
+    return json(res, 502, { ok: false, error: { code: 'UPSTREAM_UNREACHABLE', message: 'Assist service unreachable', retryable: true } });
+  }
+
+  const text = await upstream.text();
+  res.statusCode = upstream.status;
+  res.setHeader('Content-Type', 'application/json');
+  res.setHeader('Cache-Control', 'private, no-store');
+  res.end(text);
+};

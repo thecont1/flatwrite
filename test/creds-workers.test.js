@@ -19,8 +19,9 @@
  *
  * Each metered worker binds creds-billing as BILLING and follows the
  * same lifecycle: authorize before the work, commit on success, release
- * on failure. The X-Mcp-Token (browser) and operator-key paths must
- * never touch the wallet. These tests drive the real worker fetch()
+ * on failure. The operator-key path must never touch the wallet, and a
+ * forged X-Mcp-Token must not authenticate at all — the anonymous token
+ * path was removed. These tests drive the real worker fetch()
  * handlers against an in-memory BillingRPC stand-in that mirrors the
  * creds-billing rate card.
  *
@@ -31,7 +32,6 @@
 
 import { describe, test, expect, beforeEach, afterEach, mock } from "bun:test";
 import { readFile } from "node:fs/promises";
-import { mintToken } from "../public/webmcp-shared.js";
 
 const KEY = "test-api-key";
 const OPENROUTER = "test-openrouter-key";
@@ -357,15 +357,14 @@ describe("render worker — creds.im metering", () => {
     expect(body.code).toBe("BILLING_UNAVAILABLE");
   });
 
-  test("X-Mcp-Token path never calls BILLING", async () => {
+  test("forged X-Mcp-Token is rejected and never calls BILLING", async () => {
     const billing = fakeBilling();
     const worker = await loadWorker();
-    const { token } = await mintToken(KEY, 60, "mcp");
     const resp = await worker.fetch(
-      renderReq({ "X-Mcp-Token": token, Origin: "https://flatwrite.md" }),
+      renderReq({ "X-Mcp-Token": "forged.token", Origin: "https://flatwrite.md" }),
       env(billing),
     );
-    expect(resp.status).toBe(200);
+    expect(resp.status).toBe(401);
     expect(billing.calls.authorize).toHaveLength(0);
     expect(billing.calls.commit).toHaveLength(0);
     expect(billing.calls.release).toHaveLength(0);
@@ -400,7 +399,7 @@ describe("render worker — creds.im metering", () => {
     expect(billing.calls.authorize).toHaveLength(0);
   });
 
-  test("/v1/render/token mints a browser token on the creds host", async () => {
+  test("/v1/render/token is gone — the forgeable mint path was removed", async () => {
     const billing = fakeBilling();
     const worker = await loadWorker();
     const resp = await worker.fetch(
@@ -410,10 +409,7 @@ describe("render worker — creds.im metering", () => {
       }),
       env(billing),
     );
-    expect(resp.status).toBe(200);
-    const body = await resp.json();
-    expect(body.token).toBeTruthy();
-    expect(body.scope).toBe("mcp");
+    expect(resp.status).toBe(404);
     expect(billing.calls.authorize).toHaveLength(0);
   });
 });
@@ -552,16 +548,15 @@ describe("assist worker — creds.im metering", () => {
     expect(body.error.code).toBe("BILLING_UNAVAILABLE");
   });
 
-  test("X-Mcp-Token path never calls BILLING", async () => {
+  test("forged X-Mcp-Token is rejected and never calls BILLING", async () => {
     fetchHandler = chatOkHandler();
     const billing = fakeBilling();
     const worker = await loadWorker();
-    const { token } = await mintToken(KEY, 60, "assist");
     const resp = await worker.fetch(
-      assistReq({ "X-Mcp-Token": token, Origin: "https://flatwrite.md" }),
+      assistReq({ "X-Mcp-Token": "forged.token", Origin: "https://flatwrite.md" }),
       env(billing),
     );
-    expect(resp.status).toBe(200);
+    expect(resp.status).toBe(401);
     expect(billing.calls.authorize).toHaveLength(0);
     expect(billing.calls.commit).toHaveLength(0);
     expect(billing.calls.release).toHaveLength(0);
@@ -707,26 +702,17 @@ describe("extract worker — creds.im metering", () => {
     expect(body.code).toBe("BILLING_UNAVAILABLE");
   }, 30000);
 
-  test("X-Mcp-Token path never calls BILLING", async () => {
+  test("forged X-Mcp-Token is rejected and never calls BILLING", async () => {
     const billing = fakeBilling();
     const { default: worker } = await loadWorker();
-    const mint = await worker.fetch(
-      new Request(`${CREDS_HOST}/v1/extract/token`, {
-        method: "POST",
-        headers: { Origin: "https://flatwrite.md" },
-      }),
-      env(billing),
-    );
-    expect(mint.status).toBe(200);
-    const { token } = await mint.json();
     const resp = await worker.fetch(
       await fileReq("sample.pptx", await corpusBytes("sample.pptx"), {
-        "X-Mcp-Token": token,
+        "X-Mcp-Token": "forged.token",
         Origin: "https://flatwrite.md",
       }),
       env(billing),
     );
-    expect(resp.status).toBe(200);
+    expect(resp.status).toBe(401);
     expect(billing.calls.authorize).toHaveLength(0);
     expect(billing.calls.commit).toHaveLength(0);
     expect(billing.calls.release).toHaveLength(0);

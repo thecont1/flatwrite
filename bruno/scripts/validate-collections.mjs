@@ -125,10 +125,11 @@ for (const { file, data, source } of unsupported) {
 const apiCollection = fs.readFileSync(path.join(apiRoot, 'collection.bru'), 'utf8');
 const webCollection = fs.readFileSync(path.join(webRoot, 'collection.bru'), 'utf8');
 for (const [name, source] of [['flatwrite-api', apiCollection], ['flatwrite-webmcp', webCollection]]) {
-  expect(source.includes("Math.floor(Date.now() / 1000)"), `${name}: token expiry must compare Unix seconds`);
-  expect(source.includes("prefix = isAssist ? 'assist' : isExtract ? 'extract' : 'render'"), `${name}: tokens must be minted per host/scope`);
-  expect(source.includes("Origin: bru.getEnvVar('browserOrigin')"), `${name}: token mint must send an allowed Origin`);
-  expect(source.includes("typeof body.token !== 'string'"), `${name}: token issuer response must be validated before caching`);
+  // The forgeable X-Mcp-Token mint path was removed: collections must not
+  // reintroduce token minting. Every metered call now needs a creds_live_
+  // key, or goes through the site's same-origin /api/agent-* proxies.
+  expect(!source.includes('X-Mcp-Token'), `${name}: X-Mcp-Token must not appear — the anonymous token path was removed`);
+  expect(!source.includes('/token'), `${name}: token mint endpoints were removed`);
   expect(source.includes("bru.sleep(remainingMs)"), `${name}: rate-limit backoff guard is missing`);
   expect(!source.includes('setCollectionVar'), `${name}: transient credentials/state must not be persisted to collection.bru`);
   expect(!/mock-(?:assist|mcp)-token/.test(source), `${name}: mock token leaked into collection variables`);

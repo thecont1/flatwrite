@@ -14,7 +14,7 @@
           "Content-Type": "application/json",
           "Accept": "application/json, text/event-stream"
         },
-        "authNote": "MCP Streamable HTTP transport. Server-to-server callers (no Origin header) authenticate with `Authorization: Bearer creds_live_…` from https://billing.creds.im. Browser callers MUST mint a short-lived X-Mcp-Token from https://flatwrite.creds.im/v1/render/token first."
+        "authNote": "MCP Streamable HTTP transport. Authenticate with `Authorization: Bearer creds_live_…` from https://billing.creds.im. There is no anonymous token path; every call is metered to the caller's wallet."
       },
       {
         "url": "https://flatwrite.creds.im/v1/render",
@@ -22,9 +22,9 @@
         "method": "POST",
         "headers": {
           "Content-Type": "application/json",
-          "X-Api-Key": "<server-to-server key — clients mint X-Mcp-Token instead>"
+          "Authorization": "Bearer <creds_live_… key>"
         },
-        "authNote": "Browser clients mint a short-lived X-Mcp-Token from https://flatwrite.creds.im/v1/render/token first. Server-to-server clients use `Authorization: Bearer creds_live_…` — get a key at https://billing.creds.im."
+        "authNote": "Authenticate with `Authorization: Bearer creds_live_…` — get a key at https://billing.creds.im. There is no anonymous token path; every call is metered to the caller's wallet."
       }
     ],
     "tools": [
@@ -1092,9 +1092,10 @@
         "transport": "http",
         "method": "POST",
         "headers": {
-          "Content-Type": "application/json"
+          "Content-Type": "application/json",
+          "Authorization": "Bearer <creds_live_… key>"
         },
-        "authNote": "Browser clients mint a short-lived X-Mcp-Token from https://flatwrite.creds.im/v1/render/token first. Server-to-server clients use `Authorization: Bearer creds_live_…` from https://billing.creds.im."
+        "authNote": "Authenticate with `Authorization: Bearer creds_live_…` from https://billing.creds.im. There is no anonymous token path; every call is metered to the caller's wallet."
       }
     ],
     "tools": [

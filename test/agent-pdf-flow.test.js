@@ -236,27 +236,28 @@ describe("the metered PDF tools", () => {
     expect(result.structuredContent.error.code).toBe("PROJECT_NOT_FOUND");
   });
 
-  test("the browser token cannot reach the metered tools", async () => {
-    // The 60-second, origin-minted token is the free tier, which is for
-    // humans. It must not become a free agent tier.
-    const tokenServer = fakeServer();
-    registerWorkerTools(tokenServer, () => ({ authKind: "token" }));
+  test("non-creds auth cannot reach the metered tools", async () => {
+    // Only a caller-held creds_live_ key may touch the metered tools.
+    // The operator key and any future non-wallet kind must not become
+    // a free agent tier — the anonymous X-Mcp-Token path was removed.
+    const keyServer = fakeServer();
+    registerWorkerTools(keyServer, () => ({ authKind: "key" }));
 
     for (const name of ["open_project", "check_pdf_layout", "render_pdf", "abandon_project"]) {
-      const result = await tokenServer.tools.get(name).handler({ projectId: "x", markdown: "# hi" });
+      const result = await keyServer.tools.get(name).handler({ projectId: "x", markdown: "# hi" });
       expect(result.structuredContent.ok).toBe(false);
       expect(result.structuredContent.error.code).toBe("ACCOUNT_REQUIRED");
     }
 
     // An account key reaches them.
-    const keyServer = fakeServer();
-    registerWorkerTools(keyServer, () => ({
+    const credsServer = fakeServer();
+    registerWorkerTools(credsServer, () => ({
       authKind: "creds",
       credsKey: CREDS_KEY,
       RENDER_PDF_URL: renderUrl,
       DELIVER_URL: billingUrl,
     }));
-    const allowed = await keyServer.tools.get("open_project").handler({ markdown: "# hi" });
+    const allowed = await credsServer.tools.get("open_project").handler({ markdown: "# hi" });
     expect(allowed.structuredContent.ok).toBe(true);
     expect(allowed.structuredContent.projectId).toBeTruthy();
   }, 30000);

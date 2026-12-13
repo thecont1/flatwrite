@@ -27,20 +27,25 @@ Optional vars:
 
 ## Auth
 
-Three paths, dispatched by surface:
+Two paths, dispatched by surface:
 
 - **`creds_live_…` key** (`Authorization: Bearer` or `X-Api-Key`) on the
   `/v1/*` surface — metered through the `BILLING` service binding
   (creds-billing `BillingRPC`): authorize with the flat estimate → run →
   commit the actual token count (500-token fallback when usage is
   absent), release on failure. No CORS headers for it.
-- **Browser:** `POST /v1/assist/token` (creds host) or `/mcp-token`
-  (legacy) with a trusted Origin → short-lived `X-Mcp-Token`
-  (scope `assist`), free.
 - **Server / MCP:** operator `X-Api-Key` (rejected if `Origin` is present),
   unmetered.
 
-Trusted origins: `https://flatwrite.md`, `https://www.flatwrite.md`, `*.flatwrite.md`, localhost.
+There is no anonymous browser-token path — every agent call is metered.
+flatwrite.md's own pages reach the API through the same-origin
+`/api/agent-assist` proxy, which holds the site's funded `creds_live_`
+key server-side (`FLATWRITE_CREDS_KEY` env on the site deployment).
+
+Trusted origins (CORS only — auth is still required):
+`https://flatwrite.md`, `https://www.flatwrite.md`, `*.flatwrite.md`.
+Dev origins are accepted only when listed in `ALLOWED_DEV_ORIGINS`
+(`http://localhost:*` is not trusted by default).
 
 ## API
 
@@ -76,7 +81,8 @@ Errors use `{ ok: false, error: { code, message, retryable } }` — billing
 failures add `available_micros` on 402s and map to `UNAUTHORIZED` /
 `FORBIDDEN` / `INSUFFICIENT_CREDITS` / `BILLING_UNAVAILABLE`.
 
-Rate limit: 10 req/min/IP (token mint and assist separately).
+Rate limit: 10 req/min/IP on the assist endpoint (the former token-mint
+limiter went away with the token endpoints).
 
 ## Editor UI
 

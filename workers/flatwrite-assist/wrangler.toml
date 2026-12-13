@@ -19,7 +19,7 @@ service = "creds-billing"
 entrypoint = "BillingRPC"
 
 # Secrets (set via `wrangler secret put`):
-#   API_KEY              — public-facing FlatWrite key (X-Api-Key / token mint)
+#   API_KEY              — public-facing FlatWrite key (X-Api-Key)
 #   OPENROUTER_API_KEY   — OpenRouter API key (never exposed to browsers)
 #
 # Optional vars (wrangler.toml [vars] or dashboard):

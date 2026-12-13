@@ -55,7 +55,7 @@ npm run bruno:import
 
 Bruno v4's actual syntax is `bru import openapi --source ... --collection-format bru`. The script writes raw importer output to `bruno/.openapi-import/` so it cannot overwrite the repaired collection. Compare and port intentional spec changes manually.
 
-The v4 importer preserves all seven operations but needs repairs for host-specific URLs, API-key versus browser-token auth, multipart files, tests, and response scripts.
+The v4 importer preserves all operations but needs repairs for host-specific URLs, API-key auth, multipart files, tests, and response scripts.
 
 ## Validate
 
@@ -63,7 +63,7 @@ The v4 importer preserves all seven operations but needs repairs for host-specif
 npm run bruno:lint
 ```
 
-Bruno CLI 4.0.0 has no `bru lint` command. This script runs `bruno/scripts/validate-collections.mjs`, which uses Bruno's parser and checks operation counts, auth headers, multipart shape, environments, token logic, test blocks, and stub metadata.
+Bruno CLI 4.0.0 has no `bru lint` command. This script runs `bruno/scripts/validate-collections.mjs`, which uses Bruno's parser and checks operation counts, auth headers, multipart shape, environments, the absence of the removed token-mint path, test blocks, and stub metadata.
 
 Bruno CLI 4.0.0 also has no `--dry-run` option. To inspect the request inventory without network traffic:
 
@@ -107,18 +107,8 @@ The scripts `cd` to each collection root because Bruno CLI v4 refuses a collecti
 ## Auth
 
 - `X-Api-Key`: long-lived server-to-server credential, sourced from `FW_API_KEY`.
-- `X-Mcp-Token`: short-lived browser credential. Requests opt in by declaring the header; the collection-level script mints and caches the correct host-specific token.
-
-Token details from the Worker implementations:
-
-- Assist signs scope `assist`.
-- Render and Extract sign scope `mcp`.
-- Each host exposes its own `/mcp-token` issuer.
-- Minting requires an allowed `Origin` header.
-- Tokens last 60 seconds, not five minutes.
-- `expiresAt` is Unix epoch seconds. Collection scripts refresh ten seconds early.
-- Token and rate-limit caches use runtime variables (`bru.setVar`), not persisted
-  collection variables, so running Bruno cannot write credentials into a tracked file.
+- `Authorization: Bearer creds_live_…`: the metered caller key (same wallet billing).
+- There is no anonymous browser token: the forgeable `X-Mcp-Token` mint path was removed. flatwrite.md's own pages reach the API through same-origin `/api/agent-*` proxies that hold the site's funded key server-side — the WebMCP collection exercises that path via `{{shareBaseUrl}}/api/agent-assist`.
 
 ## Multipart extraction
 
@@ -132,7 +122,7 @@ Verified HTTP adapters:
 |---|---|---|
 | `render_markdown` | `POST https://render.flatwrite.md/render` | HTTP returns `{ head, body }`; the WebMCP bridge wraps it as artifacts. |
 | `assist_document` | `POST https://assist.flatwrite.md/assist` | Tested with `X-Api-Key`. |
-| `assist_document` browser mode | same endpoint | Mints an Assist-scoped token first. |
+| `assist_document` site-proxy mode | `POST {{shareBaseUrl}}/api/agent-assist` | The human free path — the site's proxy holds the funded key server-side. |
 | `create_share_link` | `POST https://flatwrite.md/api/share` | HTTP returns `{ key }`; the browser bridge builds `shareUrl`. |
 
 `list_render_options` has no HTTP endpoint. `renderClient.ts`, the Render Worker, and the Vercel render handler contain no options route or `optionsOnly` branch. Its `.bru` file documents the schema and skips execution instead of making a knowingly invalid request.

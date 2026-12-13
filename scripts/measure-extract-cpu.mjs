@@ -21,8 +21,8 @@
  *                      EXTRACT_STAGING_URL env var. Required.
  *   --api-key <key>    API key for X-Api-Key auth. Falls back to the
  *                      EXTRACT_API_KEY env var. Required. Server-to-server
- *                      auth is used (no Origin header) because /mcp-token
- *                      only mints for trusted flatwrite.md origins.
+ *                      auth is used (no Origin header); X-Api-Key is
+ *                      rejected for browser callers.
  *   --runs <n>         Repetitions per file (default 5).
  *   --out <file>       Results JSON path (default: extract-cpu-results-<timestamp>.json
  *                      in the repo root).

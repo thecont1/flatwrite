@@ -12,9 +12,11 @@ Two surfaces, dispatched by hostname:
 - `https://render.flatwrite.md/render` — the legacy flatwrite.md surface,
 unmetered, kept for cutover.
 
-Both surfaces also accept the free browser path: `X-Mcp-Token`, a
-60-second HMAC token minted by `POST /v1/render/token` (creds host) or
-`POST /mcp-token` (legacy host) for trusted origins.
+Every call is metered or operator-held: a `creds_live_…` key bills the
+caller's wallet, and the operator `X-Api-Key` is unmetered. There is no
+anonymous browser-token path — flatwrite.md's own pages reach the API
+through the same-origin `/api/agent-render` proxy, which holds the
+site's funded key server-side.
 
 ## Endpoints
 
@@ -22,14 +24,12 @@ Both surfaces also accept the free browser path: `X-Mcp-Token`, a
   `{ markdown?, markdownUrl?, framework?, fontFamily?, theme?, fontSize?, lineHeight?, uiZoom? }`,
   or legacy `text/yaml` with `{ url, framework?, ... }` (fetches the
   markdown, then forwards as JSON). Returns `{ head, body }`.
-- `POST /v1/render/token` / `POST /mcp-token`: mints the browser token.
 - `OPTIONS`: 204 with CORS headers (trusted origins only).
 - Any other method/path: 405 / 404.
 
 ## Auth
 
 - `creds_live_…` — metered; see above. No CORS headers are emitted for it.
-- `X-Mcp-Token` — free browser path.
 - `X-Api-Key: <API_KEY>` — operator key, server-to-server only; rejected
   when an `Origin` header is present.
 - Outbound calls to `/api/render` always carry an HMAC-SHA256 signature
@@ -41,7 +41,7 @@ Both surfaces also accept the free browser path: `X-Mcp-Token`, a
 
 Allowlist-only (`https://flatwrite.md` plus any `https://<sub>.flatwrite.md`
 origin, and worker-specific dev allowances). Browser-safe allow-headers:
-`Content-Type, X-Mcp-Token, Accept, Mcp-Session-Id, Last-Event-Id` —
+`Content-Type, Accept, Mcp-Session-Id, Last-Event-Id` —
 `X-Api-Key` and `Authorization` are intentionally not advertised.
 
 ## Error shape
@@ -49,7 +49,7 @@ origin, and worker-specific dev allowances). Browser-safe allow-headers:
 All errors are JSON with `{ error, code, retryAfter?, detail?,
 available_micros? }`. Codes include `UNAUTHORIZED`, `FORBIDDEN`,
 `INSUFFICIENT_CREDITS` (402, wallet shortfall), `BILLING_UNAVAILABLE`
-(503, billing unreachable — fail closed), `INVALID_TOKEN`,
+(503, billing unreachable — fail closed),
 `MISSING_CONTENT`, `INVALID_JSON`, `INVALID_YAML`, `METHOD_NOT_ALLOWED`,
 `PAYLOAD_TOO_LARGE`, `RATE_LIMIT`, `UPSTREAM_FETCH_FAILED`,
 `UPSTREAM_UNREACHABLE`, `UNSUPPORTED_MEDIA_TYPE`, `MISCONFIGURED`,

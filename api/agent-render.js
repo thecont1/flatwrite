@@ -1,0 +1,89 @@
+// api/agent-render.js — same-origin proxy for the metered render API.
+//
+// Companion to api/agent-assist.js: the site's WebMCP tools call this
+// instead of minting an anonymous token. The site's own funded
+// creds_live_ key rides server-side, so human usage on flatwrite.md
+// stays free while every call is metered to FlatWrite's wallet.
+// Agents calling flatwrite.creds.im/v1/render directly need their own
+// creds_live_ key — there is no anonymous path.
+//
+// Env: FLATWRITE_CREDS_KEY (required), FLATWRITE_API_BASE (optional
+// override, default https://flatwrite.creds.im), TRUST_PROXY (optional).
+'use strict';
+
+const { readBody } = require('../core/io');
+const { createRateLimiter } = require('../core/rate-limit');
+
+const MAX_BYTES = 1024 * 1024;
+const UPSTREAM_TIMEOUT_MS = 30_000;
+
+// 60 renders per minute per caller IP — matches /api/render's budget.
+const limiter = createRateLimiter({ windowMs: 60_000, max: 60 });
+
+const TRUST_PROXY = process.env.TRUST_PROXY === '1' || process.env.TRUST_PROXY === 'true';
+
+function getClientIp(req) {
+  if (TRUST_PROXY) {
+    const fwd = req.headers['x-forwarded-for'];
+    if (fwd) return String(fwd).split(',')[0].trim();
+  }
+  return req.socket && req.socket.remoteAddress || 'unknown';
+}
+
+function json(res, status, obj) {
+  res.statusCode = status;
+  res.setHeader('Content-Type', 'application/json');
+  res.end(JSON.stringify(obj));
+}
+
+module.exports = async function handleAgentRender(req, res) {
+  if (req.method !== 'POST') {
+    return json(res, 405, { error: 'POST only' });
+  }
+
+  const credsKey = process.env.FLATWRITE_CREDS_KEY;
+  if (!credsKey) return json(res, 500, { error: 'Server misconfigured' });
+
+  const ip = getClientIp(req);
+  const { allowed, remaining, resetMs } = limiter.check(ip);
+  if (!allowed) {
+    const retryAfter = Math.ceil(resetMs / 1000);
+    res.setHeader('Retry-After', String(retryAfter));
+    res.setHeader('X-RateLimit-Limit', '60');
+    res.setHeader('X-RateLimit-Remaining', '0');
+    return json(res, 429, { error: 'Rate limit exceeded', retryAfter });
+  }
+  res.setHeader('X-RateLimit-Limit', '60');
+  res.setHeader('X-RateLimit-Remaining', String(remaining));
+
+  let body;
+  try {
+    body = await readBody(req, MAX_BYTES);
+  } catch (e) {
+    const status = e.message === 'Payload too large' ? 413 : 400;
+    const error = e.message === 'Payload too large' ? 'Payload too large' : 'Failed to read request body';
+    return json(res, status, { error });
+  }
+
+  const base = (process.env.FLATWRITE_API_BASE || 'https://flatwrite.creds.im').replace(/\/+$/, '');
+  let upstream;
+  try {
+    upstream = await fetch(`${base}/v1/render`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${credsKey}`,
+      },
+      body,
+      signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+    });
+  } catch (e) {
+    return json(res, 502, { error: 'Render service unreachable', code: 'UPSTREAM_UNREACHABLE' });
+  }
+
+  const text = await upstream.text();
+  res.statusCode = upstream.status;
+  res.setHeader('Content-Type', 'application/json');
+  res.setHeader('Cache-Control', 'private, no-store');
+  res.end(text);
+};

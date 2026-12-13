@@ -39,8 +39,9 @@ tests {
 }
 
 docs {
-  Streamable HTTP MCP endpoint. Server-to-server callers authenticate with
-  X-Api-Key (operator) or Authorization: Bearer creds_live_…; the server
-  forwards the caller's creds key upstream so metered tool calls bill the
-  caller's wallet. Browser callers must use X-Mcp-Token instead.
+  Streamable HTTP MCP endpoint. Callers authenticate with X-Api-Key
+  (operator, server-to-server) or Authorization: Bearer creds_live_…; the
+  server forwards the caller's creds key upstream so metered tool calls
+  bill the caller's wallet. Browser callers are rejected — there is no
+  anonymous token path.
 }

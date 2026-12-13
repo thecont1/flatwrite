@@ -4,12 +4,12 @@ The canonical usage guide is [`bruno/README.md`](../bruno/README.md).
 
 ## Coverage
 
-`bruno/flatwrite-api` covers every operation in `openapi.yaml` (20 requests,
+`bruno/flatwrite-api` covers every operation in `openapi.yaml` (17 requests,
 enforced by `bruno:lint`):
 
-- **render**: `POST /v1/render`, `OPTIONS /v1/render`, `POST /v1/render/token`
-- **assist**: `POST /v1/assist`, `GET /v1/assist/health`, `POST /v1/assist/token`
-- **extract**: `POST /v1/extract`, `OPTIONS /v1/extract`, `POST /v1/extract/token`
+- **render**: `POST /v1/render`, `OPTIONS /v1/render`
+- **assist**: `POST /v1/assist`, `GET /v1/assist/health`
+- **extract**: `POST /v1/extract`, `OPTIONS /v1/extract`
 - **projects**: `POST /v1/projects`, `GET /v1/projects/{id}`, `GET …/document.pdf`,
   `POST …/passes`, `POST …/budget`, `POST …/deliver`, `POST …/estimate`,
   `POST …/abandon`
@@ -24,7 +24,7 @@ an OPEN project to return 200.
 
 `bruno/flatwrite-webmcp` contains:
 
-- four executable HTTP requests (`render_markdown`, two auth modes for `assist_document`, `create_share_link`)
+- four executable HTTP requests (`render_markdown`, two auth modes for `assist_document` — creds key and the site's `/api/agent-assist` proxy — `create_share_link`)
 - one skipped contract for `list_render_options`, because no HTTP endpoint exists
 - nine skipped browser-only side-effect contracts from `public/webmcp-tools.js`
 
@@ -32,11 +32,9 @@ an OPEN project to return 200.
 
 The planning counts were stale. `public/webmcp-tools.js` currently exposes 12 document tools: two render/discovery tools, nine browser/editor tools (including browser-mode sharing), and `assist_document`. Counting two HTTP auth flavours and the HTTP share adapter produces five planned HTTP files, but only four map to real endpoints.
 
-Token issuers are not interchangeable. Assist uses HMAC scope `assist`; Render and Extract use `mcp`. On the creds.im surface the issuers are `POST /v1/{service}/token` on `flatwrite.creds.im` (legacy `*.flatwrite.md` hosts still answer `/mcp-token`); collection pre-request scripts therefore choose the issuer path from the request URL and cache separate token/expiry variables.
+The anonymous `X-Mcp-Token` mint path was removed (forgeable-Origin security finding): every metered call now needs a `creds_live_` key, and flatwrite.md's own pages reach the API through same-origin `/api/agent-*` proxies holding the site's funded key server-side. The WebMCP collection's browser-mode assist request therefore targets `{{shareBaseUrl}}/api/agent-assist`, not the worker directly.
 
-The token workers require `Origin`, return a 60-second token, and encode `expiresAt` as seconds since Unix epoch. A millisecond comparison would refresh every token immediately.
-
-Transient token and retry state uses Bruno runtime variables. `bru.setCollectionVar`
+Transient retry state uses Bruno runtime variables. `bru.setCollectionVar`
 persists mutations into `collection.bru` in CLI v4 and must never hold credentials.
 
 The share handler is `POST /api/share`, not `/share`, and returns `{ key }`. The richer WebMCP share envelope is assembled in browser code.

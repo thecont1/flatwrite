@@ -310,11 +310,10 @@ Codes that used to appear here but are **not emitted** by any surface today (`IN
 | Surface | `render_pdf` | `check_pdf_layout` | `open_project` |
 |---|---|---|---|
 | creds.im account key (`creds_live_…`, Bearer or X-Api-Key) | allowed — delivery settles on that wallet | allowed | allowed |
-| `X-Mcp-Token` (60-second, origin-minted) | not allowed (`ACCOUNT_REQUIRED`) | not allowed | not allowed |
 | Operator `X-Api-Key` | not allowed (`ACCOUNT_REQUIRED`) | not allowed | not allowed |
 | Browser session via WebMCP | not allowed | not allowed | not allowed |
 
-The browser tier stays free, and the free HTML render stays free. The paid product is the finished, verified PDF — and it is paid for by a real prepaid wallet, so the metered tools require the caller's own creds.im key: the MCP worker forwards it to the deliver service, which authorizes and commits against it. A browser token proves a human is present; it carries no wallet and must not become a free agent tier.
+The browser tier stays free, and the free HTML render stays free — on flatwrite.md through the site's same-origin `/api/agent-*` proxies, which hold the site's funded `creds_live_…` key server-side. The paid product is the finished, verified PDF — and it is paid for by a real prepaid wallet, so the metered tools require the caller's own creds.im key: the MCP worker forwards it to the deliver service, which authorizes and commits against it. There is no anonymous agent credential: the former `X-Mcp-Token` mint path was removed because its `Origin`-only check was forgeable by any HTTP client.
 
 ---
 

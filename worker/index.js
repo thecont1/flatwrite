@@ -19,6 +19,8 @@
 // This is the Worker that replaces the Vercel deployment. It serves:
 //
 //   POST /api/render         → api/render.js         (canonical render handler)
+//   POST /api/agent-render   → api/agent-render.js   (metered render proxy)
+//   POST /api/agent-assist   → api/agent-assist.js   (metered assist proxy)
 //   POST /api/fetch-document → api/fetch-document.js (SSRF-guarded document fetch)
 //   POST /api/import-url     → api/import-url.js     (retired: 410)
 //   POST /api/share          → Dustebin paste create (index.js handleShare logic)
@@ -50,6 +52,8 @@
 // and wrap them with CJS interop. This works in
 // workerd (import.meta.url is unavailable there, so createRequire is not).
 import handleRender from '../api/render.js';
+import handleAgentRender from '../api/agent-render.js';
+import handleAgentAssist from '../api/agent-assist.js';
 import handleImportUrl from '../api/import-url.js';
 import handleFetchDocument from '../api/fetch-document.js';
 import { setAssetReader } from '../core/inline-assets.js';
@@ -371,6 +375,16 @@ export default {
         return toWorkerResponse(state);
       }
       return Response.json({ error: 'POST only' }, { status: 405 });
+    }
+    if (pathname === '/api/agent-render') {
+      const { res, state } = makeResponseShim();
+      await handleAgentRender(makeRequestShim(request, 1024 * 1024), res);
+      return toWorkerResponse(state);
+    }
+    if (pathname === '/api/agent-assist') {
+      const { res, state } = makeResponseShim();
+      await handleAgentAssist(makeRequestShim(request, 2 * 1024 * 1024), res);
+      return toWorkerResponse(state);
     }
     if (pathname === '/api/fetch-document') {
       // All methods go through the canonical handler so the documented

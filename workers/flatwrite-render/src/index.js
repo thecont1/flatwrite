@@ -15,12 +15,7 @@
  */
 
 import yaml from 'js-yaml';
-import {
-  mintToken,
-  verifyToken,
-  constantTimeEqual,
-  sign,
-} from '../../../public/webmcp-shared.js';
+import { constantTimeEqual } from '../../../public/webmcp-shared.js';
 import {
   presentedCredsKey,
   authorizeOp,
@@ -38,14 +33,11 @@ import {
  *
  *   - POST application/json  → forwards body to /api/render, returns { head, body }
  *   - POST text/yaml         → parses YAML, fetches `url`, builds JSON, forwards
- *   - POST /mcp-token        → mints a short-lived HMAC-signed token for
- *                               browser-side WebMCP clients (legacy host).
- *                               On flatwrite.creds.im the same mint lives at
- *                               POST /v1/render/token.
  *   - OPTIONS                → 204 with CORS headers (only when Origin
  *                               is on the trusted-origin allowlist)
  *
- * Auth model:
+ * Auth model — every caller is metered or operator-held; there is no
+ * anonymous/free path:
  *   - creds_live_ key (Bearer or X-Api-Key) — creds.im surface only;
  *     metered through the BILLING service binding (authorize → work →
  *     commit on success / release on failure).
@@ -55,66 +47,21 @@ import {
  *                   server, the MCP Streamable HTTP server, and the
  *                   WebMCP Worker when called via the MCP tools. Set
  *                   via `wrangler secret put API_KEY`.
- *   - X-Mcp-Token — short-lived HMAC token (60s default). Browser-safe.
- *                    Used by the WebMCP page-side script (public/webmcp.js)
- *                    which cannot safely embed the long-lived key. The
- *                    Worker validates the token and replaces it with
- *                    the upstream X-Api-Key before forwarding to
- *                    /api/render. Tokens are minted by POST /mcp-token
- *                    (or /v1/render/token on the creds.im host) and
- *                    scoped to "mcp".
  *
  * CORS:
  *   - Allowlisted origins get a single-value Access-Control-Allow-Origin
- *     echoing the request's Origin. This is required for the browser
- *     to read the response when the response carries credentialed
- *     custom headers (X-Mcp-Token) — `*` would block that.
+ *     echoing the request's Origin.
  *   - Untrusted origins get NO Access-Control-Allow-Origin. The browser
  *     blocks the response from being read by JS.
  *   - The preflight allow-headers list is restricted to
- *     `Content-Type, X-Mcp-Token, Accept, Mcp-Session-Id, Last-Event-Id`.
+ *     `Content-Type, Accept, Mcp-Session-Id, Last-Event-Id`.
  *     It does NOT include `X-Api-Key` — the long-lived key path is
  *     server-to-server only.
  */
 
-const TOKEN_TTL_SECONDS = 60;
-
-// Per-IP rate limiting for the /mcp-token endpoint. Production deploys
-// should eventually back this with Cloudflare KV or Durable Objects so
-// the limit is shared across Worker instances; the in-memory map below
-// is a local guard that still mitigates single-instance bursts.
-const RATE_LIMIT_WINDOW_SECONDS = 60;
-const RATE_LIMIT_MAX_TOKENS_PER_IP = 10;
-const tokenRequestLog = new Map(); // ip -> array of timestamps
-
 const TRUSTED_ORIGINS = new Set([
   'https://flatwrite.md',
 ]);
-
-/**
- * Check whether a client IP has exceeded the /mcp-token rate limit.
- * Uses a simple sliding-window counter kept in memory. Returns true
- * if the request is allowed, false if it should be throttled.
- */
-function isTokenRateLimited(ip) {
-  if (!ip) return false; // can't rate-limit without an IP
-  const now = Date.now();
-  const windowMs = RATE_LIMIT_WINDOW_SECONDS * 1000;
-  let log = tokenRequestLog.get(ip);
-  if (!log) {
-    log = [];
-    tokenRequestLog.set(ip, log);
-  }
-  // Evict entries outside the sliding window.
-  const cutoff = now - windowMs;
-  const withinWindow = log.filter((ts) => ts > cutoff);
-  if (withinWindow.length >= RATE_LIMIT_MAX_TOKENS_PER_IP) {
-    return true;
-  }
-  withinWindow.push(now);
-  tokenRequestLog.set(ip, withinWindow);
-  return false;
-}
 
 /**
  * True if the request's Origin is in the trusted-origin allowlist
@@ -130,6 +77,23 @@ function isTrustedOrigin(origin) {
 }
 
 const JSON_HEADERS = { 'Content-Type': 'application/json; charset=utf-8' };
+
+/**
+ * HMAC-SHA256 hex signature for the internal render channel. Local to
+ * this worker — it signs requests to flatwrite.md/api/render with
+ * INTERNAL_RENDER_KEY; it is not part of the shared manifest module.
+ */
+async function sign(secret, payload) {
+  const key = await crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign'],
+  );
+  const sig = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(payload));
+  return [...new Uint8Array(sig)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
 
 // Headers we forward verbatim from the upstream /api/render response.
 const FORWARDED_RATE_LIMIT_HEADERS = [
@@ -186,11 +150,8 @@ function isBrowserRequest(req) {
 }
 
 /**
- * Authenticate a request. Three paths on the creds.im surface, two on
+ * Authenticate a request. Two paths on the creds.im surface, one on
  * the legacy flatwrite.md surface:
- *   - X-Mcp-Token — short-lived HMAC, accepted from any caller
- *     (browser or server). The Worker validates the signature
- *     against env.API_KEY.
  *   - creds_live_ key — `Authorization: Bearer` or `X-Api-Key`,
  *     metered through the BILLING service binding. Origin is not
  *     policed for it (no ACAO is emitted, so browsers cannot read
@@ -202,17 +163,6 @@ function isBrowserRequest(req) {
 async function authenticateRequest(req, env, opts = {}) {
   if (!env.API_KEY) {
     return { ok: false, status: 500, body: { error: 'Worker misconfigured', code: 'MISCONFIGURED' } };
-  }
-  // Short-lived token — accepted from any caller.
-  const token = req.headers.get('X-Mcp-Token');
-  if (token) {
-    const v = await verifyToken(env.API_KEY, token, 'mcp');
-    if (v.ok) return { ok: true, kind: 'token' };
-    return {
-      ok: false,
-      status: 401,
-      body: { error: 'Invalid or expired token', code: 'INVALID_TOKEN', detail: v.reason },
-    };
   }
   // Creds.im key — metered through creds-billing. Checked before the
   // browser-Origin gate: creds keys are server-side credentials and
@@ -227,7 +177,7 @@ async function authenticateRequest(req, env, opts = {}) {
       ok: false,
       status: 401,
       body: {
-        error: 'X-Api-Key cannot be used from a browser. Use X-Mcp-Token instead.',
+        error: 'X-Api-Key cannot be used from a browser.',
         code: 'API_KEY_NOT_ALLOWED_FROM_BROWSER',
       },
     };
@@ -240,7 +190,7 @@ async function authenticateRequest(req, env, opts = {}) {
 function preflightHeaders(cors, requested) {
   // Browser-safe allow-headers. Note: X-Api-Key is intentionally
   // absent — long-lived keys are server-to-server only.
-  const allowed = ['Content-Type', 'X-Mcp-Token', 'Accept', 'Mcp-Session-Id', 'Last-Event-Id'];
+  const allowed = ['Content-Type', 'Accept', 'Mcp-Session-Id', 'Last-Event-Id'];
   let allowHeaders = allowed.join(', ');
   if (requested) {
     const requestedList = requested.split(',').map((h) => h.trim().toLowerCase());
@@ -278,7 +228,7 @@ async function handleRender(req, env, opts = {}) {
     return jsonResponse(405, { error: 'POST only', code: 'METHOD_NOT_ALLOWED' });
   }
 
-  // CORS is offered only to the browser token path. Creds keys are
+  // CORS is offered only to non-creds callers. Creds keys are
   // server-side credentials: no ACAO is emitted for them, so a browser
   // cannot read a creds-keyed response even from a trusted origin.
   const credsAttempt = Boolean(presentedCredsKey(req));
@@ -292,8 +242,8 @@ async function handleRender(req, env, opts = {}) {
 
   // Metered path: a creds_live_ key reserves its estimate before any
   // body work — including the YAML path's upstream markdown fetch —
-  // and every failure exit below releases the hold. Token and operator
-  // callers never touch BILLING.
+  // and every failure exit below releases the hold. Operator callers
+  // never touch BILLING.
   let hold = null;
   if (auth.kind === 'creds') {
     try {
@@ -394,7 +344,7 @@ async function handleRender(req, env, opts = {}) {
 
   // Sign request with HMAC and delegate to /api/render. The Worker is
   // the single auth gate — we always sign with the internal HMAC key,
-  // and the upstream never sees the caller's X-Api-Key or X-Mcp-Token.
+  // and the upstream never sees the caller's credentials.
   // UPSTREAM_RENDER_URL exists for local integration runs; production
   // leaves it unset and always reaches the canonical flatwrite.md host.
   const upstreamUrl = env.UPSTREAM_RENDER_URL || 'https://flatwrite.md/api/render';
@@ -468,42 +418,6 @@ async function handleRender(req, env, opts = {}) {
   return jsonResponse(upstream.status, parsed, cors, forwardedHeaders);
 }
 
-async function handleMintToken(req, env) {
-  const method = req.method.toUpperCase();
-  if (method !== 'POST' && method !== 'OPTIONS') {
-    return jsonResponse(405, { error: 'POST only', code: 'METHOD_NOT_ALLOWED' });
-  }
-
-  if (!env.API_KEY) {
-    return jsonResponse(500, { error: 'Worker misconfigured', code: 'MISCONFIGURED' });
-  }
-
-  // Origin check — only browser-side callers from approved hosts.
-  // Non-browser clients (curl, MCP server) should use the long-lived key.
-  const cors = corsFor(req);
-  const origin = req.headers.get('Origin');
-  if (!origin || !isTrustedOrigin(origin)) {
-    return jsonResponse(
-      403,
-      { error: 'Origin not allowed', code: 'ORIGIN_NOT_ALLOWED' },
-      cors,
-    );
-  }
-
-  // Rate-limit token minting per IP to prevent exhaustion attacks.
-  const ip = req.headers.get('CF-Connecting-IP') || 'unknown';
-  if (isTokenRateLimited(ip)) {
-    return jsonResponse(
-      429,
-      { error: 'Rate limit exceeded', code: 'RATE_LIMIT' },
-      cors,
-    );
-  }
-
-  const { token, exp } = await mintToken(env.API_KEY, TOKEN_TTL_SECONDS, 'mcp');
-  return jsonResponse(200, { token, expiresAt: exp, scope: 'mcp' }, cors);
-}
-
 /**
  * Which public surface a request arrived on. The worker answers its
  * legacy paths on *.flatwrite.md hosts and the creds.im paths on
@@ -532,9 +446,6 @@ export default {
     }
 
     if (surface === 'creds') {
-      if (url.pathname === '/v1/render/token') {
-        return handleMintToken(req, env);
-      }
       if (url.pathname === '/v1/render') {
         return handleRender(req, env, { creds: true });
       }
@@ -542,9 +453,6 @@ export default {
     }
 
     if (surface === 'legacy') {
-      if (url.pathname === '/mcp-token') {
-        return handleMintToken(req, env);
-      }
       if (url.pathname === '/render' || url.pathname === '/' || url.pathname === '') {
         return handleRender(req, env);
       }
@@ -553,9 +461,6 @@ export default {
 
     // Dev surface: both path families, so wrangler dev and the local
     // integration harness can reach the creds paths on localhost.
-    if (url.pathname === '/v1/render/token' || url.pathname === '/mcp-token') {
-      return handleMintToken(req, env);
-    }
     if (url.pathname === '/v1/render') {
       return handleRender(req, env, { creds: true });
     }

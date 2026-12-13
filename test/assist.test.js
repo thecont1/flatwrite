@@ -17,7 +17,6 @@ import {
 import { buildMessages } from '../workers/flatwrite-assist/src/prompts.js';
 import { runAssistPipeline } from '../workers/flatwrite-assist/src/pipeline.js';
 import { createChatClient, DEFAULT_MODEL } from '../workers/flatwrite-assist/src/llm.js';
-import { mintToken } from '../public/webmcp-shared.js';
 
 const KEY = 'test-assist-api-key';
 const OPENROUTER = 'test-openrouter-key';
@@ -352,7 +351,9 @@ describe('assist Worker HTTP', () => {
     expect(body.markdown).toBe('OK md');
   });
 
-  test('accepts mint token + X-Mcp-Token from trusted origin', async () => {
+  test('forged X-Mcp-Token is rejected — the free mint path was removed', async () => {
+    // Origin alone used to mint a free token, which any HTTP client could
+    // forge. The mint endpoints are gone; a forged token must 401.
     llmHandler = async () => {
       return new Response(
         JSON.stringify({ choices: [{ message: { content: 'tok' } }], usage: {} }),
@@ -361,23 +362,19 @@ describe('assist Worker HTTP', () => {
     };
 
     const { default: worker } = await loadWorker();
-    const { token } = await mintToken(KEY, 60, 'assist');
     const resp = await worker.fetch(
       new Request('https://assist.flatwrite.md/assist', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           Origin: 'https://flatwrite.md',
-          'X-Mcp-Token': token,
+          'X-Mcp-Token': 'forged.token.value',
         },
         body: JSON.stringify({ mode: 'shorten', markdown: 'long text here' }),
       }),
       workerEnv(),
     );
-    expect(resp.status).toBe(200);
-    const body = await resp.json();
-    expect(body.ok).toBe(true);
-    expect(resp.headers.get('Access-Control-Allow-Origin')).toBe('https://flatwrite.md');
+    expect(resp.status).toBe(401);
   });
 
   test('health endpoint', async () => {

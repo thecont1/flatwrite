@@ -401,3 +401,80 @@ describe("worker/index.js — unknown API paths", () => {
     expect((await resp.json()).error).toBe("not_found");
   });
 });
+
+describe("worker/index.js — /api/agent-* metered proxies", () => {
+  test("/api/agent-render forwards to creds.im with the server-side key", async () => {
+    process.env.FLATWRITE_CREDS_KEY = "creds_live_sitekey";
+    const seen = [];
+    globalThis.fetch = mock(async (url, opts) => {
+      seen.push({ url: String(url), opts });
+      return new Response(JSON.stringify({ head: "<style/>", body: "<h1>Hi</h1>" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+    const { default: worker } = await loadWorker();
+    const resp = await worker.fetch(
+      wreq("POST", "/api/agent-render", {
+        body: { markdown: "# hi" },
+        headers: { "content-type": "application/json", "cf-connecting-ip": "10.9.9.1" },
+      }),
+      {},
+      {},
+    );
+    expect(resp.status).toBe(200);
+    const body = await resp.json();
+    expect(body.head).toBe("<style/>");
+    expect(seen).toHaveLength(1);
+    expect(seen[0].url).toBe("https://flatwrite.creds.im/v1/render");
+    expect(seen[0].opts.headers.Authorization).toBe("Bearer creds_live_sitekey");
+    // The browser-supplied request carried no credentials of its own.
+    expect(JSON.parse(seen[0].opts.body).markdown).toBe("# hi");
+  });
+
+  test("/api/agent-assist forwards to creds.im /v1/assist", async () => {
+    process.env.FLATWRITE_CREDS_KEY = "creds_live_sitekey";
+    const seen = [];
+    globalThis.fetch = mock(async (url, opts) => {
+      seen.push({ url: String(url), opts });
+      return new Response(JSON.stringify({ ok: true, markdown: "tightened" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+    const { default: worker } = await loadWorker();
+    const resp = await worker.fetch(
+      wreq("POST", "/api/agent-assist", {
+        body: { mode: "rewrite", markdown: "# A" },
+        headers: { "content-type": "application/json", "cf-connecting-ip": "10.9.9.2" },
+      }),
+      {},
+      {},
+    );
+    expect(resp.status).toBe(200);
+    expect((await resp.json()).markdown).toBe("tightened");
+    expect(seen).toHaveLength(1);
+    expect(seen[0].url).toBe("https://flatwrite.creds.im/v1/assist");
+    expect(seen[0].opts.headers.Authorization).toBe("Bearer creds_live_sitekey");
+  });
+
+  test("missing FLATWRITE_CREDS_KEY fails closed with 500", async () => {
+    delete process.env.FLATWRITE_CREDS_KEY;
+    const { default: worker } = await loadWorker();
+    const resp = await worker.fetch(
+      wreq("POST", "/api/agent-render", {
+        body: { markdown: "# hi" },
+        headers: { "content-type": "application/json", "cf-connecting-ip": "10.9.9.3" },
+      }),
+      {},
+      {},
+    );
+    expect(resp.status).toBe(500);
+  });
+
+  test("GET on a proxy route → 405", async () => {
+    const { default: worker } = await loadWorker();
+    const resp = await worker.fetch(wreq("GET", "/api/agent-render"), {}, {});
+    expect(resp.status).toBe(405);
+  });
+});

@@ -26,7 +26,7 @@
  *   4. Pre-flight validate fontFamily against the bundled inventory
  *   5. Pre-flight validate the markdown URL against the allowlist
  *   6. Return a typed { ok, kind, artifacts, ... } envelope on success
- *   7. Mint a short-lived token from /v1/render/token and send it as X-Mcp-Token
+ *   7. POST renders to the same-origin /api/agent-render proxy with no auth headers
  *   8. Call the executor as `t.execute(args)` — Chrome's WebMCP API
  *      uses the `execute` property on a registered tool.
  *   9. Register via `document.modelContext` (Chrome 150+ spec shape)
@@ -100,7 +100,7 @@ function fakeResponse(status, body) {
  * every registered tool, then evaluate webmcp.js inside it.
  *
  * The fakeFetch here is the "minimal" version: it returns a SENTINEL
- * error on any URL. Tests that need real token/render behavior use
+ * error on any URL. Tests that need real render behavior use
  * sandboxWithFetch() below.
  *
  * Tests that exercise the tool function call it as `t.execute(args)`
@@ -153,7 +153,7 @@ function loadWebmcpWithSandbox(opts) {
       },
     } : undefined,
     fetch: async () =>
-      fakeResponse(200, { token: "fake.token", expiresAt: Math.floor(Date.now() / 1000) + 60 }),
+      fakeResponse(200, { head: "<style/>", body: "<h1>Hi</h1>" }),
     URL, console, Promise, Object,
   };
   const fn = new Function(
@@ -218,21 +218,15 @@ function sandboxWithFetchChrome149(fetchImpl) {
 }
 
 /**
- * A fakeFetch that mints a fake token on /v1/render/token and otherwise
- * captures the request to /v1/render and returns a successful render.
+ * A fakeFetch that answers the same-origin /api/agent-render proxy
+ * with a successful render and captures every request.
  */
-function fakeFetchWithTokenMint() {
+function fakeFetchWithRender() {
   const calls = [];
   const fakeFetch = async (url, init) => {
     const body = init && init.body ? JSON.parse(init.body) : null;
     calls.push({ url, init, body });
-    if (url.endsWith("/v1/render/token")) {
-      return fakeResponse(200, {
-        token: "fake.token",
-        expiresAt: Math.floor(Date.now() / 1000) + 60,
-      });
-    }
-    if (url.endsWith("/v1/render")) {
+    if (url.endsWith("/api/agent-render")) {
       return fakeResponse(200, { head: "<style/>", body: "<h1>Hi</h1>" });
     }
     throw new Error("unexpected URL: " + url);
@@ -498,8 +492,8 @@ describe("webmcp.js — render_markdown handler", () => {
     }
   });
 
-  test("mints a token from /v1/render/token and uses X-Mcp-Token (not X-Api-Key) for markdown", async () => {
-    const { fakeFetch, calls } = fakeFetchWithTokenMint();
+  test("POSTs to the same-origin /api/agent-render proxy with no auth headers for markdown", async () => {
+    const { fakeFetch, calls } = fakeFetchWithRender();
     const tools = sandboxWithFetch(fakeFetch);
     const t = findTool(tools, "render_markdown");
     const result = await t.execute({
@@ -510,25 +504,23 @@ describe("webmcp.js — render_markdown handler", () => {
       fontSize: 18,
       lineHeight: 1.6,
     });
-    // First call: token mint.
-    expect(calls[0].url).toContain("/v1/render/token");
+    // Exactly one call: the same-origin proxy holds the creds key
+    // server-side, so the page sends no auth headers at all.
+    expect(calls).toHaveLength(1);
+    expect(calls[0].url).toBe("/api/agent-render");
     expect(calls[0].init.method).toBe("POST");
-    // Second call: render with the minted token.
-    expect(calls[1].url).toBe("https://flatwrite.creds.im/v1/render");
-    expect(calls[1].init.method).toBe("POST");
-    expect(calls[1].init.headers["Content-Type"]).toBe("application/json");
-    expect(calls[1].init.headers["X-Mcp-Token"]).toBe("fake.token");
-    // CRITICAL: the long-lived key header must NOT be sent.
-    expect(calls[1].init.headers["X-Api-Key"]).toBeUndefined();
+    expect(calls[0].init.headers["Content-Type"]).toBe("application/json");
+    expect(calls[0].init.headers["X-Mcp-Token"]).toBeUndefined();
+    expect(calls[0].init.headers["X-Api-Key"]).toBeUndefined();
     // Friendly aliases translated to canonical names
-    expect(calls[1].body.font).toBe("Comfortaa");
-    expect(calls[1].body.appFramework).toBe("spectre");
-    expect(calls[1].body.fontSize).toBe(18);
-    expect(calls[1].body.lineHeight).toBe(1.6);
-    expect(calls[1].body.pageSize).toBe("A3");
-    expect(calls[1].body.markdown).toBe("# Hi");
+    expect(calls[0].body.font).toBe("Comfortaa");
+    expect(calls[0].body.appFramework).toBe("spectre");
+    expect(calls[0].body.fontSize).toBe(18);
+    expect(calls[0].body.lineHeight).toBe(1.6);
+    expect(calls[0].body.pageSize).toBe("A3");
+    expect(calls[0].body.markdown).toBe("# Hi");
     // Public alias `fontFamily` should NOT leak onto the wire
-    expect("fontFamily" in calls[1].body).toBe(false);
+    expect("fontFamily" in calls[0].body).toBe(false);
     // Result is returned in WebMCP structuredContent format with typed envelope.
     expect(result.content).toEqual([
       { type: "text", text: "Rendered markdown as HTML head/body fragments" },
@@ -540,7 +532,7 @@ describe("webmcp.js — render_markdown handler", () => {
   });
 
   test("translates string scale tokens to canonical size/weight/line fields", async () => {
-    const { fakeFetch, calls } = fakeFetchWithTokenMint();
+    const { fakeFetch, calls } = fakeFetchWithRender();
     const tools = sandboxWithFetch(fakeFetch);
     const t = findTool(tools, "render_markdown");
     await t.execute({
@@ -550,7 +542,7 @@ describe("webmcp.js — render_markdown handler", () => {
       fontWeight: "-3",
       lineHeight: "0",
     });
-    const renderCall = calls.find((c) => c.url.endsWith("/render"));
+    const renderCall = calls.find((c) => c.url.endsWith("/api/agent-render"));
     expect(renderCall.body.font).toBe("Playfair Display");
     expect(renderCall.body.size).toBe("-1");
     expect(renderCall.body.weight).toBe("-3");
@@ -567,14 +559,14 @@ describe("webmcp.js — render_markdown handler", () => {
     // list, so callers who set theme: "dark" believed it was applied
     // when it was silently dropped. This test pins the fix.
     let captured = null;
-    const { fakeFetch, calls } = fakeFetchWithTokenMint();
+    const { fakeFetch, calls } = fakeFetchWithRender();
     const tools = sandboxWithFetch(fakeFetch);
     const t = findTool(tools, "render_markdown");
     await t.execute({
       markdown: "# Theme test",
       theme: "dark",
     });
-    const renderCall = calls.find((c) => c.url.endsWith("/render"));
+    const renderCall = calls.find((c) => c.url.endsWith("/api/agent-render"));
     expect(renderCall.body.theme).toBe("dark");
   });
 
@@ -587,7 +579,7 @@ describe("webmcp.js — render_markdown handler", () => {
   });
 
   test("accepts the deprecated `url` alias for backward compat", async () => {
-    const { fakeFetch, calls } = fakeFetchWithTokenMint();
+    const { fakeFetch, calls } = fakeFetchWithRender();
     const tools = sandboxWithFetch(fakeFetch);
     const t = findTool(tools, "render_markdown");
     // Older agents send `url`; the handler must still translate it to
@@ -595,7 +587,7 @@ describe("webmcp.js — render_markdown handler", () => {
     const result = await t.execute({
       url: "https://raw.githubusercontent.com/foo/bar/main/README.md",
     });
-    const renderCall = calls.find((c) => c.url.endsWith("/render"));
+    const renderCall = calls.find((c) => c.url.endsWith("/api/agent-render"));
     expect(renderCall.body.markdownUrl).toBe(
       "https://raw.githubusercontent.com/foo/bar/main/README.md",
     );
@@ -604,14 +596,14 @@ describe("webmcp.js — render_markdown handler", () => {
   });
 
   test("canonical markdownUrl wins when both url and markdownUrl are sent", async () => {
-    const { fakeFetch, calls } = fakeFetchWithTokenMint();
+    const { fakeFetch, calls } = fakeFetchWithRender();
     const tools = sandboxWithFetch(fakeFetch);
     const t = findTool(tools, "render_markdown");
     await t.execute({
       url: "https://wrong-host.example.com/rejected.md",
       markdownUrl: "https://raw.githubusercontent.com/foo/bar/main/README.md",
     });
-    const renderCall = calls.find((c) => c.url.endsWith("/render"));
+    const renderCall = calls.find((c) => c.url.endsWith("/api/agent-render"));
     expect(renderCall.body.markdownUrl).toBe(
       "https://raw.githubusercontent.com/foo/bar/main/README.md",
     );
@@ -633,20 +625,20 @@ describe("webmcp.js — render_markdown handler", () => {
     expect(result.structuredContent.error.code).toBe("INVALID_URL");
   });
 
-  test("accepts an allowlisted URL, mints a token, and forwards markdownUrl", async () => {
-    const { fakeFetch, calls } = fakeFetchWithTokenMint();
+  test("accepts an allowlisted URL and forwards markdownUrl through the proxy", async () => {
+    const { fakeFetch, calls } = fakeFetchWithRender();
     const tools = sandboxWithFetch(fakeFetch);
     const t = findTool(tools, "render_markdown");
     const result = await t.execute({
       url: "https://raw.githubusercontent.com/foo/bar/main/README.md",
       fontFamily: "Comfortaa",
     });
-    const renderCall = calls.find((c) => c.url.endsWith("/render"));
+    const renderCall = calls.find((c) => c.url.endsWith("/api/agent-render"));
     expect(renderCall.body.markdownUrl).toBe(
       "https://raw.githubusercontent.com/foo/bar/main/README.md",
     );
     expect(renderCall.body.font).toBe("Comfortaa");
-    expect(renderCall.init.headers["X-Mcp-Token"]).toBe("fake.token");
+    expect(renderCall.init.headers["X-Mcp-Token"]).toBeUndefined();
     expect(renderCall.init.headers["X-Api-Key"]).toBeUndefined();
     expect(result.structuredContent.ok).toBe(true);
     expect(result.structuredContent.artifacts.body).toBe("<h1>Hi</h1>");

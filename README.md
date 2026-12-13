@@ -67,9 +67,10 @@ curl -X POST https://flatwrite.creds.im/v1/render \
 ```
 
 Metered endpoints bill the caller's prepaid [creds.im](https://billing.creds.im)
-wallet — get a `creds_live_…` key there. Browser clients on flatwrite.md use a
-short-lived `X-Mcp-Token` minted by each service's `/v1/*/token` endpoint
-instead; those calls are free.
+wallet — get a `creds_live_…` key there. Every agent call is metered; there is
+no anonymous token. flatwrite.md's own pages reach the API through same-origin
+`/api/agent-*` proxies that hold the site's funded key server-side, so human
+usage on the site stays free *and* metered.
 
 ### Producing a PDF from an agent
 

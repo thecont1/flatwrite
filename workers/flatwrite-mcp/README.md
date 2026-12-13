@@ -27,7 +27,7 @@ uses the same single-request, single-response shape.
 
 ## Auth
 
-Three paths:
+Two paths:
 
 - `Authorization: Bearer creds_live_…` (or `X-Api-Key: creds_live_…`) —
   a creds.im account key. The worker is **not** metered itself: it
@@ -37,14 +37,12 @@ Three paths:
   wallet. Top up at <https://billing.creds.im>.
 - `X-Api-Key` — long-lived operator key, server-to-server only,
   unmetered; rejected from any caller that carries an `Origin` header.
-- `X-Mcp-Token` — 60-second HMAC token minted by the render Worker's
-  `/v1/render/token` (or `/mcp-token` on the legacy host). Browser-safe
-  and free, but the metered PDF tools refuse it with `ACCOUNT_REQUIRED`
-  — the free tier is for humans, and the paid product needs a real
-  wallet.
 
-Browser callers (requests with an `Origin` header) MUST use
-`X-Mcp-Token` or a creds key; `X-Api-Key` is rejected for them.
+There is no anonymous browser-token path: every caller is metered or
+operator-held. Browser callers (requests with an `Origin` header) are
+rejected outright — `X-Api-Key` is refused for them and no token
+exists. flatwrite.md's own pages reach the metered API through the
+site's same-origin `/api/agent-*` proxies instead.
 
 ## Client config
 

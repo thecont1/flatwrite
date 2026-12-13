@@ -160,11 +160,12 @@ describe("streamableHttpServer — basic transport", () => {
     expect(r.status).toBe(204);
     expect(r.headers.get("Access-Control-Allow-Origin")).toBe("https://flatwrite.md");
     expect(r.headers.get("Access-Control-Allow-Methods")).toContain("POST");
-    // The X-Api-Key header is intentionally NOT advertised to browsers.
-    // Only X-Mcp-Token (and the standard browser-safe headers) are.
+    // Neither X-Api-Key nor X-Mcp-Token is advertised to browsers —
+    // the anonymous token path was removed; metered agent traffic
+    // authenticates upstream with a caller-held creds_live_ key.
     const allow = r.headers.get("Access-Control-Allow-Headers") || "";
     expect(allow.toLowerCase()).not.toContain("x-api-key");
-    expect(allow.toLowerCase()).toContain("x-mcp-token");
+    expect(allow.toLowerCase()).not.toContain("x-mcp-token");
   });
 
   test("CORS preflight omits headers for untrusted origins", async () => {
@@ -325,8 +326,8 @@ describe("streamableHttpServer — auth", () => {
   test("rejects X-Api-Key from a browser (server-to-server only)", async () => {
     // X-Api-Key is a long-lived secret. Even if a browser could guess it,
     // the server should refuse to accept it from any caller that looks
-    // browser-shaped (carries an Origin header). Browser callers must
-    // use the short-lived X-Mcp-Token flow instead.
+    // browser-shaped (carries an Origin header). There is no anonymous
+    // browser token path — the X-Mcp-Token flow was removed.
     const r = await fetch(`http://127.0.0.1:${port}/mcp`, {
       method: "POST",
       headers: {
@@ -341,12 +342,10 @@ describe("streamableHttpServer — auth", () => {
     expect(body.code).toBe("API_KEY_NOT_ALLOWED_FROM_BROWSER");
   });
 
-  test("accepts X-Mcp-Token from a browser", async () => {
-    // The token path is the only one browsers should use. Test that
-    // an X-Mcp-Token value is accepted (the upstream Worker is
-    // responsible for actually validating the signature).
-    // First initialize a session via the token, then verify it
-    // returns 200 (not 401 UNAUTHORIZED).
+  test("rejects X-Mcp-Token — the anonymous token path was removed", async () => {
+    // A forged X-Mcp-Token must not authenticate. With an Origin
+    // header the request is browser-shaped and rejected outright;
+    // without one it falls through to the X-Api-Key check and 401s.
     const r = await fetch(`http://127.0.0.1:${port}/mcp`, {
       method: "POST",
       headers: {
@@ -366,8 +365,9 @@ describe("streamableHttpServer — auth", () => {
         },
       }),
     });
-    // Initialize succeeds (not 401 UNAUTHORIZED, not 403 ORIGIN).
-    expect(r.status).toBe(200);
+    expect(r.status).toBe(401);
+    const body = await r.json();
+    expect(body.code).toBe("API_KEY_NOT_ALLOWED_FROM_BROWSER");
   });
 
   test("omits CORS headers for untrusted origin", async () => {

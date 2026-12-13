@@ -33,14 +33,14 @@ The browser app is framework-free vanilla JavaScript centered on `public/app.js`
 ```text
 flatwrite.md                    Cloudflare-proxied Vercel: static public/ app + serverless /api/* handlers
 *.thecontrarian.workers.dev     Cloudflare mirror of the static app and /api routing shim
-render.flatwrite.md             render API + /mcp-token          (legacy surface)
-extract.flatwrite.md            extract API + /mcp-token         (legacy surface)
-assist.flatwrite.md             AI-assist API + /mcp-token (legacy surface)
-mcp.flatwrite.md                MCP Streamable HTTP transport    (legacy surface)
+render.flatwrite.md             render API                            (legacy surface)
+extract.flatwrite.md            extract API                           (legacy surface)
+assist.flatwrite.md             AI-assist API                         (legacy surface)
+mcp.flatwrite.md                MCP Streamable HTTP transport          (legacy surface)
 flatwrite.creds.im              unified creds.im surface:
-  /v1/render*                   render API + /v1/render/token    (creds_live_ metered)
-  /v1/assist*                   assist API + /v1/assist/token, /v1/assist/health
-  /v1/extract*                  extract API + /v1/extract/token
+  /v1/render*                   render API                             (creds_live_ metered)
+  /v1/assist*                   assist API, /v1/assist/health          (creds_live_ metered)
+  /v1/extract*                  extract API                            (creds_live_ metered)
   /v1/projects*                 flatwrite-deliver: metered PDF projects
   /mcp*                         MCP Streamable HTTP transport
 creds-billing                   shared prepaid wallet + BillingRPC (separate repo: websites/creds-billing)
@@ -59,7 +59,7 @@ Operational facts:
 |---|---|---|
 | `flatwrite` mirror | `INTERNAL_RENDER_KEY`, `DUSTEBIN_BASE_URL` | Render forwarding and share paste access |
 | `flatwrite-render` | `API_KEY`, `INTERNAL_RENDER_KEY` | Public auth and HMAC-signed forwarding to `/api/render` |
-| `flatwrite-extract` | `API_KEY` | API-key verification and HMAC token minting |
+| `flatwrite-extract` | `API_KEY` | API-key verification |
 | `flatwrite-assist` | `API_KEY`, OpenRouter credentials | Public auth and model access |
 | `flatwrite-deliver` | `API_KEY`, `DOWNLOAD_TOKEN_SECRET` (optional) | Public auth and delivered-PDF download-token signing |
 | `flatwrite-mcp` | `API_KEY` | Public auth; forwards the caller's `creds_live_` key upstream |
@@ -105,7 +105,7 @@ app.js → local-extract.js → extract-worker.js → extract-core.js
 
 ```text
 multipart/form-data upload (≤25 MiB)
-  → auth (X-Api-Key or X-Mcp-Token)
+  → auth (creds_live_ key or operator X-Api-Key)
   → extension/type validation
   → in-process WASM conversion
   → { markdown, metadata } or structured error
@@ -140,11 +140,12 @@ After fetching, the browser constructs a `File` and runs the same local conversi
 
 ## 7. Authentication and security model
 
-Public Workers use three credential types:
+Public Workers use two credential types:
 
 - **`creds_live_…` (creds.im key):** the metered credential, accepted as `Authorization: Bearer` or `X-Api-Key` on the `/v1/*` surfaces. Resolved through the `BILLING` service binding (`identify`/`authorize`/`commit`/`release`) against the shared prepaid wallet at billing.creds.im; top up there. On metered calls the worker authorizes before work and commits on success (releasing on failure); browser `Origin` is not policed for it and no CORS headers are emitted, so browsers cannot read creds-keyed responses.
 - **`X-Api-Key`:** long-lived operator secret (`env.API_KEY`), server-to-server only and unmetered. Any request carrying an `Origin` header is rejected with `API_KEY_NOT_ALLOWED_FROM_BROWSER`, and preflight responses do not advertise the header.
-- **`X-Mcp-Token`:** 60-second HMAC-signed token minted by `POST /v1/*/token` on the creds.im host (or `/mcp-token` on the legacy hosts) for trusted browser origins. Free — never touches the wallet. Render/extract tokens use scope `mcp`; assist tokens use scope `assist`.
+
+There is no anonymous browser credential. The former `X-Mcp-Token` path was removed: its mint endpoints trusted only the client-supplied `Origin` header, which any HTTP client can forge, letting anyone mint free tokens and spend upstream LLM/render costs uncharged. flatwrite.md's own pages reach the metered API through same-origin `/api/agent-render` and `/api/agent-assist` proxies (`api/agent-*.js`, routed in `index.js` and `vercel.json`) that attach the site's funded `creds_live_…` key server-side (`FLATWRITE_CREDS_KEY` env) with a per-IP rate limit — human usage on the site stays free and is metered to FlatWrite's wallet.
 
 HMAC comparison is constant-time. Trusted origins include the apex, single-label `*.flatwrite.md` subdomains such as `www`, and worker-specific local-development allowances. CORS is allowlist-only.
 
@@ -167,7 +168,6 @@ Canonical public errors:
 | Scanned/image-only PDF | 422 | `NEEDS_OCR` | wrapped conversion |
 | Encrypted file | 422 | `ENCRYPTED` | wrapped conversion |
 | Conversion engine failure | 500 | `CONVERT_FAILED` | wrapped conversion |
-| Invalid/expired token | 401 | `INVALID_TOKEN` | flat |
 | API key used from a browser | 401 | `API_KEY_NOT_ALLOWED_FROM_BROWSER` | flat |
 | Untrusted origin | 403 | `ORIGIN_NOT_ALLOWED` | flat |
 | Rate limit | 429 | `RATE_LIMIT` | flat |

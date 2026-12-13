@@ -15,9 +15,6 @@ signing (`INTERNAL_EXTRACT_KEY`), and `UPSTREAM_URL` are gone.
   `multipart/form-data` with a single `file` field. Converts in-process
   and returns `{ markdown, metadata: { extractionType, filename,
   fileType, sizeBytes } }`.
-- `POST /v1/extract/token` (creds.im) / `POST /mcp-token` (legacy):
-  mints a short-lived (60s) HMAC-signed token for browser-side WebMCP
-  clients. Mirrors the render worker's flow.
 - `OPTIONS`: 204 with CORS headers (trusted origins only).
 - Any other method or path: 405 / 404.
 
@@ -45,7 +42,7 @@ API clients parse both):
 
 ## Auth
 
-Three paths, dispatched by surface:
+Two paths, dispatched by surface:
 
 - `creds_live_…` (`Authorization: Bearer` or `X-Api-Key`) — creds.im
   account key, metered through the `BILLING` service binding
@@ -54,8 +51,10 @@ Three paths, dispatched by surface:
   it.
 - `X-Api-Key` — long-lived operator key, server-to-server only, unmetered.
   Rejected if the request carries an `Origin` header.
-- `X-Mcp-Token` — short-lived HMAC (60s), browser-safe and free. The Worker
-  validates the signature against `env.API_KEY`.
+
+There is no anonymous browser-token path: flatwrite.md's own pages reach
+the API through the same-origin `/api/agent-render` proxy, which holds
+the site's funded key server-side.
 
 ## CORS
 
@@ -70,7 +69,7 @@ Untrusted origins get no `Access-Control-Allow-Origin`, so the
 browser blocks the response from being read by JS.
 
 The preflight `Access-Control-Allow-Headers` is
-`Content-Type, X-Mcp-Token, Accept`. `X-Api-Key` is intentionally
+`Content-Type, Accept`. `X-Api-Key` is intentionally
 absent — long-lived keys are server-to-server only.
 
 ## Secrets (set via `wrangler secret put`)

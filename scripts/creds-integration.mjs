@@ -22,7 +22,8 @@
 //      charged on the shared wallet (free-first).
 //   2. render with an unfunded creds_live_ key → 402 insufficient_credits.
 //   3. render with a bogus creds_live_ key → 401 unauthorized.
-//   4. render with an X-Mcp-Token → 200 and no spend.
+//   4. the removed X-Mcp-Token path stays removed: /v1/render/token → 404
+//      and a forged X-Mcp-Token header → 401 with no spend.
 //   5. assist with the funded key → 200 and the min-1000-micros commit.
 //   6. deliver open/status with the funded key → 200 (identify path).
 
@@ -409,22 +410,22 @@ async function main() {
             bogusRender.status === 401 && bogusRender.json && bogusRender.json.code === 'UNAUTHORIZED',
             `status=${bogusRender.status} body=${JSON.stringify(bogusRender.json).slice(0, 250)}`);
 
-        info('== 4. X-Mcp-Token render → 200 and no spend ==');
+        info('== 4. removed token path: /v1/render/token → 404, forged X-Mcp-Token → 401 ==');
         const mint = await req('POST', `${BASE_RENDER}/v1/render/token`, {
             headers: { Origin: 'https://flatwrite.md' },
         });
-        row('token mint → 200', mint.status === 200 && mint.json && typeof mint.json.token === 'string',
+        row('token mint endpoint removed → 404', mint.status === 404,
             `status=${mint.status}`);
         const tokenRender = await req('POST', `${BASE_RENDER}/v1/render`, {
-            headers: { 'X-Mcp-Token': mint.json && mint.json.token, Origin: 'https://flatwrite.md' },
+            headers: { 'X-Mcp-Token': 'forged.token.value', Origin: 'https://flatwrite.md' },
             body: renderBody,
         });
-        row('X-Mcp-Token render → 200', tokenRender.status === 200,
+        row('forged X-Mcp-Token render → 401', tokenRender.status === 401,
             `status=${tokenRender.status} body=${JSON.stringify(tokenRender.json).slice(0, 200)}`);
         const usageAfterToken = await req('GET', `${BASE_BILLING}/v1/usage`, { key: funded.plaintext });
         const spendsAfterToken = ((usageAfterToken.json && usageAfterToken.json.spends) || [])
             .filter((s) => s.service === 'flatwrite');
-        row('token render spent nothing', spendsAfterToken.length === flatwriteSpends.length,
+        row('forged-token render spent nothing', spendsAfterToken.length === flatwriteSpends.length,
             `spends before=${flatwriteSpends.length} after=${spendsAfterToken.length}`);
 
         info('== 5. funded creds key: POST /v1/assist → 200, min-1000 commit ==');

@@ -15,8 +15,6 @@
  */
 
 import {
-  mintToken,
-  verifyToken,
   constantTimeEqual,
 } from '../../../public/webmcp-shared.js';
 import { convert, ExtractError } from '../../../public/extract-core.js';
@@ -42,9 +40,6 @@ import {
  *                              converts in-process and returns
  *                              { markdown, metadata } as JSON (legacy host)
  *   - POST /v1/extract       → same, creds.im host (creds_live_ metered)
- *   - POST /mcp-token        → mints a short-lived HMAC-signed token for
- *                              browser-side WebMCP clients (mirrors render)
- *   - POST /v1/extract/token → same, creds.im host
  *   - OPTIONS                → 204 with CORS headers (only for trusted
  *                              origins).
  *
@@ -59,8 +54,6 @@ import {
  *                    (authorize → convert → commit/release).
  *   - X-Api-Key    — long-lived operator key, server-to-server only.
  *                    Rejected if the request carries an Origin header.
- *   - X-Mcp-Token  — short-lived HMAC token (60s default). Browser-safe.
- *                    The Worker validates the signature against env.API_KEY.
  *
  * Error wire contract (preserved from the previous Fly-hosted service):
  *   - Worker-level validation errors (method, auth, content-type, boundary,
@@ -77,17 +70,13 @@ import {
  *     list; long-lived keys are server-to-server only.
  */
 
-const TOKEN_TTL_SECONDS = 60;
-
-// Per-IP rate limiting for the /mcp-token endpoint. Local guard; production
+// Per-IP rate limiting for /extract itself: conversion costs real
+// in-isolate CPU, so the endpoint gets its own per-IP budget —
+// generous for interactive and batch use, tight enough to bound
+// scripted burn of the Free-plan isolate. Local guard; production
 // deploys should back this with KV or Durable Objects.
 const RATE_LIMIT_WINDOW_SECONDS = 60;
-const RATE_LIMIT_MAX_TOKENS_PER_IP = 10;
-// Conversion costs real in-isolate CPU and /mcp-token is Origin-gated only,
-// so /extract gets its own per-IP budget — generous for interactive and
-// batch use, tight enough to bound scripted burn of the Free-plan isolate.
 const RATE_LIMIT_MAX_EXTRACT_PER_IP = 30;
-const tokenRequestLog = new Map(); // ip -> array of timestamps
 const extractRequestLog = new Map(); // ip -> array of timestamps
 
 // Hard cap on distinct tracked IPs to bound memory under an IP-rotation
@@ -142,10 +131,6 @@ function hitRateLimit(log2, ip, maxPerWindow) {
   return false;
 }
 
-function isTokenRateLimited(ip) {
-  return hitRateLimit(tokenRequestLog, ip, RATE_LIMIT_MAX_TOKENS_PER_IP);
-}
-
 function isExtractRateLimited(ip) {
   return hitRateLimit(extractRequestLog, ip, RATE_LIMIT_MAX_EXTRACT_PER_IP);
 }
@@ -185,17 +170,6 @@ async function authenticateRequest(req, env, opts = {}) {
   if (!env.API_KEY) {
     return { ok: false, status: 500, body: { error: 'Worker misconfigured', code: 'MISCONFIGURED' } };
   }
-  // Short-lived token — accepted from any caller.
-  const token = req.headers.get('X-Mcp-Token');
-  if (token) {
-    const v = await verifyToken(env.API_KEY, token, 'mcp');
-    if (v.ok) return { ok: true, kind: 'token' };
-    return {
-      ok: false,
-      status: 401,
-      body: { error: 'Invalid or expired token', code: 'INVALID_TOKEN', detail: v.reason },
-    };
-  }
   // Creds.im key — metered via BILLING on the /v1/* surface. Origin is
   // not policed for it and no ACAO is emitted, so browsers cannot read
   // creds-keyed responses.
@@ -209,7 +183,7 @@ async function authenticateRequest(req, env, opts = {}) {
       ok: false,
       status: 401,
       body: {
-        error: 'X-Api-Key cannot be used from a browser. Use X-Mcp-Token instead.',
+        error: 'X-Api-Key cannot be used from a browser.',
         code: 'API_KEY_NOT_ALLOWED_FROM_BROWSER',
       },
     };
@@ -223,7 +197,7 @@ function preflightHeaders(cors, requested) {
   // Note: Content-Type is needed for multipart/form-data requests from
   // the browser. X-Api-Key is intentionally absent — long-lived keys are
   // server-to-server only.
-  const allowed = ['Content-Type', 'X-Mcp-Token', 'Accept'];
+  const allowed = ['Content-Type', 'Accept'];
   let allowHeaders = allowed.join(', ');
   if (requested) {
     const requestedList = requested.split(',').map((h) => h.trim().toLowerCase());
@@ -452,32 +426,10 @@ async function handleExtract(req, env, devOrigins, opts = {}) {
   }
 }
 
-async function handleMintToken(req, env, devOrigins) {
-  const cors = corsFor(req, devOrigins);
-  // OPTIONS is already handled by the top-level fetch() router before it
-  // ever reaches here, so only POST is a valid method at this point.
-  if (req.method.toUpperCase() !== 'POST') {
-    return jsonResponse(405, { error: 'POST only', code: 'METHOD_NOT_ALLOWED' }, cors);
-  }
-  if (!env.API_KEY) {
-    return jsonResponse(500, { error: 'Worker misconfigured', code: 'MISCONFIGURED' }, cors);
-  }
-  const origin = req.headers.get('Origin');
-  if (!origin || !isTrustedOrigin(origin, devOrigins)) {
-    return jsonResponse(403, { error: 'Origin not allowed', code: 'ORIGIN_NOT_ALLOWED' }, cors);
-  }
-  const ip = req.headers.get('CF-Connecting-IP') || 'unknown';
-  if (isTokenRateLimited(ip)) {
-    return jsonResponse(429, { error: 'Rate limit exceeded', code: 'RATE_LIMIT' }, cors);
-  }
-  const { token, exp } = await mintToken(env.API_KEY, TOKEN_TTL_SECONDS, 'mcp');
-  return jsonResponse(200, { token, expiresAt: exp, scope: 'mcp' }, cors);
-}
-
 // Exposed for tests only — lets test suites assert the rate-limit Map
-// stays bounded without needing to issue 10,000+ real requests through
-// the full Worker fetch() handler.
-export const __testing = { tokenRequestLog, extractRequestLog, MAX_TRACKED_IPS, isTokenRateLimited, isExtractRateLimited };
+// stays bounded without needing to issue MAX_TRACKED_IPS+ real requests
+// through the full Worker fetch() handler.
+export const __testing = { extractRequestLog, MAX_TRACKED_IPS, isExtractRateLimited };
 
 /**
  * Which public surface a request arrived on — same rule as the other
@@ -505,9 +457,6 @@ export default {
     }
 
     if (surface === 'creds') {
-      if (url.pathname === '/v1/extract/token') {
-        return handleMintToken(req, env, devOrigins);
-      }
       if (url.pathname === '/v1/extract') {
         return handleExtract(req, env, devOrigins, { creds: true });
       }
@@ -515,9 +464,6 @@ export default {
     }
 
     if (surface === 'legacy') {
-      if (url.pathname === '/mcp-token') {
-        return handleMintToken(req, env, devOrigins);
-      }
       if (url.pathname === '/extract' || url.pathname === '/' || url.pathname === '') {
         return handleExtract(req, env, devOrigins);
       }
@@ -525,9 +471,6 @@ export default {
     }
 
     // Dev surface: both path families.
-    if (url.pathname === '/v1/extract/token' || url.pathname === '/mcp-token') {
-      return handleMintToken(req, env, devOrigins);
-    }
     if (url.pathname === '/v1/extract') {
       return handleExtract(req, env, devOrigins, { creds: true });
     }

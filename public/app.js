@@ -6187,34 +6187,13 @@
      AI Assist
      ========================================================================== */
 
-  var ASSIST_URL = "https://flatwrite.creds.im/v1/assist";
-  var ASSIST_TOKEN_URL = "https://flatwrite.creds.im/v1/assist/token";
-  var assistCachedToken = null;
-  var assistInflightToken = null;
+  /* Same-origin proxy: the site holds its funded creds_live_ key
+     server-side, so assist stays free for people here while every
+     call is metered upstream. The agent-facing API has no anonymous
+     token path — agents call it with their own key. */
+  var ASSIST_URL = "/api/agent-assist";
   var assistPending = null; // last successful result awaiting Accept
   var assistMode = "rewrite";
-
-  async function getAssistToken() {
-    if (assistCachedToken && assistCachedToken.expiresAt > Math.floor(Date.now() / 1000) + 10) {
-      return assistCachedToken;
-    }
-    if (assistInflightToken) return assistInflightToken;
-    assistInflightToken = (async function () {
-      var res = await fetch(ASSIST_TOKEN_URL, { method: "POST" });
-      if (!res.ok) {
-        var errText = await res.text().catch(function () { return ""; });
-        throw new Error("Token mint failed (" + res.status + ")" + (errText ? ": " + errText.slice(0, 120) : ""));
-      }
-      var data = await res.json();
-      assistCachedToken = { token: data.token, expiresAt: data.expiresAt };
-      return assistCachedToken;
-    })();
-    try {
-      return await assistInflightToken;
-    } finally {
-      assistInflightToken = null;
-    }
-  }
 
   function getAssistSelection() {
     var start = editor.selectionStart;
@@ -6291,12 +6270,10 @@
       throw { code: "MISSING_INSTRUCTION", message: "Custom mode needs an instruction" };
     }
 
-    var tok = await getAssistToken();
     var res = await fetch(ASSIST_URL, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        "X-Mcp-Token": tok.token,
       },
       body: JSON.stringify({
         mode: mode,

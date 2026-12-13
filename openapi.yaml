@@ -2,6 +2,9 @@ openapi: 3.0.3
 info:
   title: FlatWrite API
   version: 0.4.0
+  license:
+    name: AGPL-3.0
+    url: https://www.gnu.org/licenses/agpl-3.0.html
   description: |
     FlatWrite public APIs, all served from `https://flatwrite.creds.im`:
 
@@ -18,13 +21,14 @@ info:
     - **MCP** — `POST /mcp` is the Streamable HTTP MCP endpoint.
 
     Metered endpoints bill the caller's prepaid creds.im wallet
-    (<https://billing.creds.im>). Server-to-server clients authenticate
-    with `Authorization: Bearer creds_live_…` (a creds.im API key; the
-    same key is also accepted in `X-Api-Key`). Browser clients cannot use
-    long-lived keys: they mint a short-lived `X-Mcp-Token` from the
-    service's `/v1/*/token` endpoint instead. A request that would
-    overdraw the wallet fails with `402` and an `available_micros`
-    balance; an unknown or revoked key fails with `401`.
+    (<https://billing.creds.im>). Every call authenticates with
+    `Authorization: Bearer creds_live_…` (a creds.im API key; the
+    same key is also accepted in `X-Api-Key`). There is no anonymous
+    or browser token path — flatwrite.md's own pages reach the API
+    through same-origin `/api/agent-*` proxies that hold the site's
+    funded key server-side. A request that would overdraw the wallet
+    fails with `402` and an `available_micros` balance; an unknown or
+    revoked key fails with `401`.
 
     See also `docs/ASSIST.md` and `workers/flatwrite-extract/README.md`.
   contact:
@@ -51,6 +55,7 @@ security:
 paths:
   /v1/render:
     options:
+      operationId: corsRender
       summary: CORS preflight
       description: |
         Returns the CORS headers required for browser clients to call the
@@ -69,6 +74,7 @@ paths:
             Access-Control-Max-Age:
               schema: { type: string }
     post:
+      operationId: renderMarkdown
       tags: [render]
       summary: Render markdown (or a markdown URL) to HTML fragments
       description: |
@@ -79,11 +85,9 @@ paths:
         links.
 
         A `creds_live_` key is metered at the flatwrite render rate (one
-        authorize/commit pair per call). `X-Mcp-Token` browser calls and the
-        operator key are not metered.
+        authorize/commit pair per call). The operator key is not metered.
       security:
         - CredsKeyAuth: []
-        - McpTokenAuth: []
       requestBody:
         required: true
         content:
@@ -103,12 +107,12 @@ paths:
           text/yaml:
             schema:
               type: object
+              description: |
+                YAML form: `url` points at raw markdown; every other key is a
+                design parameter forwarded to the renderer.
               required: [url]
               properties:
                 url: { type: string, format: uri }
-            description: |
-              YAML form: `url` points at raw markdown; every other key is a
-              design parameter forwarded to the renderer.
       responses:
         '200':
           description: Rendered HTML fragments
@@ -130,7 +134,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
         '401':
-          description: Missing or invalid credentials (creds key, X-Mcp-Token)
+          description: Missing or invalid credentials (creds key)
           content:
             application/json:
               schema:
@@ -193,44 +197,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
-  /v1/render/token:
-    post:
-      tags: [render]
-      summary: Mint a short-lived browser token for /v1/render
-      description: |
-        Browser clients obtain a short-lived HMAC token here instead of using
-        a server-to-server credentials key. The request `Origin` must be on
-        the trusted-origin allowlist (`https://flatwrite.md`, `https://www.flatwrite.md`,
-        and the creds.im family); minting is rate-limited per caller IP.
-        The returned token is sent as `X-Mcp-Token` and is accepted only by
-        the render endpoint — it is not a creds.im key and spends nothing.
-      security: []
-      responses:
-        '200':
-          description: Token minted
-          content:
-            application/json:
-              schema:
-                type: object
-                required: [token, expiresAt, scope]
-                properties:
-                  token: { type: string }
-                  expiresAt: { type: integer, format: int64, description: Expiry as epoch milliseconds }
-                  scope: { type: string, enum: [mcp] }
-        '403':
-          description: Origin not allowed
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorResponse'
-        '429':
-          description: Rate limit exceeded
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorResponse'
   /v1/assist:
     post:
+      operationId: assistDocument
       tags: [assist]
       summary: AI-assist a markdown document
       description: |
@@ -238,12 +207,10 @@ paths:
         Selection-aware. Does not persist state.
 
         A `creds_live_` key is metered per call at the flatwrite assist
-        rate — billed per token with a 1,000-micros minimum. Browser clients
-        must use `X-Mcp-Token` minted by `POST /v1/assist/token`;
-        long-lived keys are server-to-server only.
+        rate — billed per token with a 1,000-micros minimum. There is no
+        anonymous token path; every call is metered to the caller's wallet.
       security:
         - CredsKeyAuth: []
-        - McpTokenAuth: []
       requestBody:
         required: true
         content:
@@ -323,42 +290,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/AssistErrorResponse'
-  /v1/assist/token:
-    post:
-      tags: [assist]
-      summary: Mint a short-lived browser token for /v1/assist
-      description: |
-        Browser clients obtain a short-lived HMAC token here instead of using
-        a server-to-server credentials key. The request `Origin` must be on
-        the trusted-origin allowlist; minting is rate-limited per caller IP.
-        The returned token is sent as `X-Mcp-Token` with `scope: assist`.
-      security: []
-      responses:
-        '200':
-          description: Token minted
-          content:
-            application/json:
-              schema:
-                type: object
-                required: [token, expiresAt, scope]
-                properties:
-                  token: { type: string }
-                  expiresAt: { type: integer, format: int64 }
-                  scope: { type: string, enum: [assist] }
-        '403':
-          description: Origin not allowed
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/AssistErrorResponse'
-        '429':
-          description: Rate limit exceeded
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/AssistErrorResponse'
   /v1/assist/health:
     get:
+      operationId: getAssistHealth
       tags: [assist]
       summary: Assist service health
       security: []
@@ -375,6 +309,7 @@ paths:
                   llmConfigured: { type: boolean }
   /v1/extract:
     options:
+      operationId: corsExtract
       summary: CORS preflight
       description: |
         Returns the CORS headers required for browser clients to call the
@@ -394,6 +329,7 @@ paths:
             Access-Control-Max-Age:
               schema: { type: string }
     post:
+      operationId: extractDocument
       tags: [extract]
       summary: Convert an uploaded document to Markdown
       description: |
@@ -401,8 +337,7 @@ paths:
         deterministic Markdown in-process in the Cloudflare Worker using
         AnyDoc and pdf-inspector WebAssembly. There is no upstream conversion
         service. A `creds_live_` key is metered at the flatwrite extract
-        rate (per document); browser clients use `X-Mcp-Token` minted by
-        `POST /v1/extract/token`.
+        rate (per document); there is no anonymous token path.
 
         The public API is document-only: PDF, Word, PowerPoint, Excel, CSV,
         and EPUB inputs are supported. Image files (`.png`, `.jpg`, `.jpeg`,
@@ -421,7 +356,6 @@ paths:
         Cloudflare error 1102.
       security:
         - CredsKeyAuth: []
-        - McpTokenAuth: []
       requestBody:
         required: true
         content:
@@ -448,7 +382,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ExtractErrorResponse'
         '401':
-          description: Missing or invalid credentials (creds key / X-Mcp-Token)
+          description: Missing or invalid credentials (creds key)
           content:
             application/json:
               schema:
@@ -501,42 +435,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
-  /v1/extract/token:
-    post:
-      tags: [extract]
-      summary: Mint a short-lived browser token for /v1/extract
-      description: |
-        Browser clients obtain a short-lived HMAC token here instead of using
-        a server-to-server credentials key. The request `Origin` must be on
-        the trusted-origin allowlist; minting is rate-limited per caller IP.
-        The returned token is sent as `X-Mcp-Token` with `scope: mcp`.
-      security: []
-      responses:
-        '200':
-          description: Token minted
-          content:
-            application/json:
-              schema:
-                type: object
-                required: [token, expiresAt, scope]
-                properties:
-                  token: { type: string }
-                  expiresAt: { type: integer, format: int64 }
-                  scope: { type: string, enum: [mcp] }
-        '403':
-          description: Origin not allowed
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorResponse'
-        '429':
-          description: Rate limit exceeded
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorResponse'
   /v1/projects:
     post:
+      operationId: createProject
       tags: [projects]
       summary: Open a delivery project
       description: |
@@ -610,6 +511,7 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
   /v1/projects/{projectId}:
     get:
+      operationId: getProject
       tags: [projects]
       summary: Project status
       description: |
@@ -651,6 +553,7 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
   /v1/projects/{projectId}/passes:
     post:
+      operationId: recordProjectPass
       tags: [projects]
       summary: Record a work pass
       description: |
@@ -711,6 +614,7 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
   /v1/projects/{projectId}/budget:
     post:
+      operationId: raiseProjectBudget
       tags: [projects]
       summary: Raise the project budget
       description: |
@@ -767,6 +671,7 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
   /v1/projects/{projectId}/estimate:
     post:
+      operationId: estimateProject
       tags: [projects]
       summary: Price a document without opening a project
       description: |
@@ -823,6 +728,7 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
   /v1/projects/{projectId}/deliver:
     post:
+      operationId: deliverProject
       tags: [projects]
       summary: Deliver the PDF — the one billable event
       description: |
@@ -913,6 +819,7 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
   /v1/projects/{projectId}/abandon:
     post:
+      operationId: abandonProject
       tags: [projects]
       summary: Abandon the project
       description: |
@@ -932,7 +839,9 @@ paths:
                 type: object
                 properties:
                   project: { $ref: '#/components/schemas/ProjectSummary' }
-                  event: { type: 'null' }
+                  event:
+                    type: object
+                    nullable: true
                   billed: { type: boolean, enum: [false] }
         '401':
           description: Missing or invalid creds.im key
@@ -948,6 +857,7 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
   /v1/projects/{projectId}/document.pdf:
     get:
+      operationId: downloadProjectDocument
       tags: [projects]
       summary: Download the delivered PDF
       description: |
@@ -989,17 +899,16 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
   /mcp:
     post:
+      operationId: invokeMcp
       tags: [mcp]
       summary: MCP endpoint (Streamable HTTP)
       description: |
         The FlatWrite MCP server — markdown rendering, document assist, and
         PDF project tools over the Model Context Protocol. Clients present
-        their creds.im key or a minted token; the server forwards the
-        caller's credentials upstream so each call is metered to the
-        caller's wallet.
+        their creds.im key; the server forwards the caller's credentials
+        upstream so each call is metered to the caller's wallet.
       security:
         - CredsKeyAuth: []
-        - McpTokenAuth: []
       responses:
         '200':
           description: MCP response (JSON or SSE stream)
@@ -1023,6 +932,7 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
   /api/import-url:
     post:
+      operationId: importUrlRetired
       tags: [extract]
       summary: Retired server-side URL import endpoint
       deprecated: true
@@ -1043,6 +953,7 @@ paths:
                 $ref: '#/components/schemas/EndpointRetiredResponse'
   /api/fetch-document:
     post:
+      operationId: fetchDocument
       tags: [extract]
       summary: Fetch a document URL for browser-local conversion
       description: |
@@ -1171,14 +1082,6 @@ components:
         Also accepted in the `X-Api-Key` header. Metered endpoints reserve
         and settle against the account's prepaid wallet; the wallet's free
         monthly allowance applies first.
-    McpTokenAuth:
-      type: apiKey
-      in: header
-      name: X-Mcp-Token
-      description: |
-        Browser-facing short-lived HMAC token minted by the target
-        service's `/v1/*/token` endpoint. Used by browser clients;
-        long-lived creds keys are server-to-server only.
   schemas:
     MarkdownRenderRequest:
       type: object
@@ -1227,7 +1130,7 @@ components:
           description: HTML to inject into <body>.
     AssistResponse:
       type: object
-      required: [ok, markdown, piece, scope]
+      required: [ok, markdown, piece, scope, explanation, model, usage, selection]
       properties:
         ok: { type: boolean, enum: [true] }
         markdown: { type: string }
@@ -1238,6 +1141,18 @@ components:
         usage:
           type: object
           nullable: true
+          required: [inputTokens, outputTokens, totalTokens]
+          properties:
+            inputTokens: { type: integer, nullable: true }
+            outputTokens: { type: integer, nullable: true }
+            totalTokens: { type: integer, nullable: true }
+        selection:
+          type: object
+          nullable: true
+          required: [start, end]
+          properties:
+            start: { type: integer, minimum: 0 }
+            end: { type: integer, minimum: 0 }
     AssistErrorResponse:
       type: object
       required: [ok, error]

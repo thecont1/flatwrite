@@ -1,19 +1,18 @@
 meta {
-  name: WebMCP assist_document (browser token)
+  name: WebMCP assist_document (site proxy)
   type: http
   seq: 4
-  tags: [webmcp, http-backed, assist, browser-auth]
+  tags: [webmcp, http-backed, assist, site-proxy]
 }
 
 post {
-  url: {{assistBaseUrl}}/v1/assist
+  url: {{shareBaseUrl}}/api/agent-assist
   body: json
   auth: none
 }
 
 headers {
   Content-Type: application/json
-  X-Mcp-Token: {{assistMcpToken}}
 }
 
 body:json {
@@ -21,11 +20,6 @@ body:json {
     "markdown": "# Browser draft\n\nTeh sentence needs fixing.",
     "mode": "fix_grammar"
   }
-}
-
-script:pre-request {
-  // Token minting is collection-level; this request only opts in by declaring
-  // X-Mcp-Token. The collection script writes the current token to the header.
 }
 
 script:post-response {
@@ -39,7 +33,7 @@ script:post-response {
 }
 
 tests {
-  test("browser-auth response matches assist_document schema", function() {
+  test("site-proxy response matches assist_document schema", function() {
     expect(res.getStatus()).to.equal(200);
     const body = res.getBody();
     const allowedRootKeys = [
@@ -69,6 +63,8 @@ tests {
 }
 
 docs {
-  Assist tokens use scope `assist`, require an allowed Origin to mint, expire
-  after 60 seconds, and report expiresAt in Unix epoch seconds.
+  The human free path: flatwrite.md's same-origin /api/agent-assist proxy
+  holds the site's funded creds_live_ key server-side and forwards to the
+  metered /v1/assist upstream. Requires FLATWRITE_CREDS_KEY on the site
+  deployment; agents calling flatwrite.creds.im directly need their own key.
 }

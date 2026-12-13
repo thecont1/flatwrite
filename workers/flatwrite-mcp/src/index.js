@@ -46,7 +46,6 @@ import {
   constantTimeEqual,
   sanitizeDetail,
   validateFontFamily,
-  verifyToken,
   validateMarkdownUrl,
   ALLOWED_APP_FRAMEWORKS,
   ALLOWED_DOC_ENGINES,
@@ -139,13 +138,10 @@ function corsFor(req) {
 /**
  * Preflight headers. The Allow-Headers list is restricted to
  * browser-safe headers — X-Api-Key is intentionally absent since
- * the long-lived key is server-to-server only. Browser callers use
- * X-Mcp-Token (the public Worker at flatwrite.creds.im mints those
- * via /v1/render/token; the token is bound to a short TTL and an Origin
- * check, then verified by HMAC).
+ * the long-lived key is server-to-server only.
  */
 function preflightHeaders(cors, requested) {
-  const allowed = ["Content-Type", "X-Mcp-Token", "Accept", "Mcp-Session-Id", "Last-Event-Id"];
+  const allowed = ["Content-Type", "Accept", "Mcp-Session-Id", "Last-Event-Id"];
   let allowHeaders = allowed.join(", ");
   if (requested) {
     const filtered = requested
@@ -171,7 +167,7 @@ function isBrowserRequest(req) {
 // Outbound call to the render worker. A creds_live_ caller's key is
 // forwarded verbatim as `Authorization: Bearer` so the render worker
 // meters THAT key — this worker never bills for render calls itself.
-// Token and operator callers keep the shared operator key upstream.
+// Operator callers keep the shared operator key upstream.
 async function callUpstream(upstreamUrl, auth, body) {
   const headers = { "Content-Type": "application/json" };
   if (auth && auth.kind === "creds" && auth.key) {
@@ -282,41 +278,19 @@ function createMcpServer(requestEnv) {
 }
 
 /**
- * Authenticate. Two paths:
- *   - X-Mcp-Token — short-lived HMAC, browser-safe. The token
- *     encodes `{ exp, sig }` where `sig = HMAC(env.API_KEY, exp + ".mcp")`.
- *     The Worker verifies the signature itself rather than trusting
- *     the upstream render Worker, so this Worker is the gate even
- *     though the token format is the same as the render Worker.
- *     (Both Workers share env.API_KEY; either can mint, either can
- *     verify. The token is bound to scope "mcp" so a token minted
- *     for a different scope — if we add one later — won't work here.)
- *   - X-Api-Key — long-lived operator key, server-to-server only. Rejected
- *     from any caller that carries an Origin header.
- *   - creds_live_ key — `Authorization: Bearer` or `X-Api-Key`, a
- *     creds.im account key. NOT metered here: the worker forwards it
- *     to the render upstream, which does the billing. It also unlocks
- *     the metered PDF project tools (flatwrite-deliver bills them).
+ * Authenticate. Two paths — every caller is metered or operator-held:
+ *   - creds_live_ key — `Authorization: Bearer` or `X-Api-Key`,
+ *     forwarded upstream so render meters it. Also unlocks the metered
+ *     PDF project tools (flatwrite-deliver bills them).
+ *   - X-Api-Key — long-lived operator key, accepted only from
+ *     non-browser callers (no Origin header). Server-to-server only.
  *
- * Browser callers (those with an Origin header) MUST use X-Mcp-Token.
- * The page-side script (public/webmcp.js) gets a fresh token by
- * calling the render Worker's /v1/render/token (or /mcp-token on the
- * legacy host).
+ * Browser callers (those with an Origin header) have no free path:
+ * X-Api-Key is rejected for them and there is no anonymous token.
  */
 async function authenticateRequest(req, env) {
   if (!env.API_KEY) {
     return { ok: false, status: 500, body: { error: "Worker misconfigured", code: "MISCONFIGURED" } };
-  }
-  // Short-lived token — accepted from any caller.
-  const token = req.headers.get("X-Mcp-Token");
-  if (token) {
-    const v = await verifyToken(env.API_KEY, token, "mcp");
-    if (v.ok) return { ok: true, kind: "token" };
-    return {
-      ok: false,
-      status: 401,
-      body: { error: "Invalid or expired token", code: "INVALID_TOKEN", detail: v.reason },
-    };
   }
   // Creds.im key — server-side credential; Origin is not policed and
   // no ACAO is emitted for it (see the fetch handler).
@@ -328,7 +302,7 @@ async function authenticateRequest(req, env) {
       ok: false,
       status: 401,
       body: {
-        error: "X-Api-Key cannot be used from a browser. Use X-Mcp-Token instead.",
+        error: "X-Api-Key cannot be used from a browser.",
         code: "API_KEY_NOT_ALLOWED_FROM_BROWSER",
       },
     };
@@ -388,9 +362,8 @@ export default {
       enableJsonResponse: true,
     });
     // The authenticated env travels with this request's server only:
-    // the metered PDF tools must not be reachable with the short-lived,
-    // origin-minted browser token. A browser session is the free tier,
-    // and the free tier is for humans.
+    // the metered PDF tools must not be reachable without the caller's
+    // own creds_live_ key — every caller is metered or operator-held.
     const mcp = createMcpServer({ ...env, authKind: auth.kind, credsKey: auth.key });
 
     try {

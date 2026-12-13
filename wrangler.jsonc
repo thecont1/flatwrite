@@ -27,6 +27,8 @@
   // node:module (createRequire), plus Buffer. Secrets/vars to configure:
   //   INTERNAL_RENDER_KEY  — HMAC secret for /api/render (same as Vercel)
   //   DUSTEBIN_BASE_URL    — paste bin base URL for /api/share + /api/s
+  //   FLATWRITE_CREDS_KEY  — funded creds_live_ key for /api/agent-render
+  //                        and /api/agent-assist (same as Vercel)
   // Conversion is browser-local or in-process in the extract Worker; no
   // upstream extract-service secrets are used here.
   "compatibility_flags": [
