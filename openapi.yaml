@@ -1,27 +1,40 @@
 openapi: 3.0.3
 info:
   title: FlatWrite API
-  version: 0.3.0
+  version: 0.4.0
   description: |
-    FlatWrite public APIs:
+    FlatWrite public APIs, all served from `https://flatwrite.creds.im`:
 
-    - **Render** at `https://render.flatwrite.md` — markdown → HTML fragments
-    - **Assist** at `https://assist.flatwrite.md` — Morph-powered document AI
-      (Reflex → Router → Compact → Fast Models)
-    - **Extract** at `https://extract.flatwrite.md` — document files → Markdown
-      via in-process WASM conversion
+    - **Render** — `POST /v1/render` renders markdown (or a markdown URL)
+      into `{ head, body }` HTML fragments.
+    - **Assist** — `POST /v1/assist` runs the Morph-powered document AI
+      pipeline (Reflex → Router → Compact → Fast Models).
+    - **Extract** — `POST /v1/extract` converts document files
+      (PDF, DOCX, PPTX, XLSX, CSV, EPUB, …) to Markdown via in-process
+      WASM conversion.
+    - **Projects** — `/v1/projects*` is the metered PDF delivery service:
+      open a project, record passes against its budget, and deliver once.
+      The single billable event is `POST /v1/projects/{id}/deliver`.
+    - **MCP** — `POST /mcp` is the Streamable HTTP MCP endpoint.
+
+    Metered endpoints bill the caller's prepaid creds.im wallet
+    (<https://billing.creds.im>). Server-to-server clients authenticate
+    with `Authorization: Bearer creds_live_…` (a creds.im API key; the
+    same key is also accepted in `X-Api-Key`). Browser clients cannot use
+    long-lived keys: they mint a short-lived `X-Mcp-Token` from the
+    service's `/v1/*/token` endpoint instead. A request that would
+    overdraw the wallet fails with `402` and an `available_micros`
+    balance; an unknown or revoked key fails with `401`.
 
     See also `docs/MORPH-ASSIST.md` and `workers/flatwrite-extract/README.md`.
   contact:
     name: Mahesh Shantaram
     url: https://thecontrarian.in
 servers:
-  - url: https://render.flatwrite.md
-    description: Render production
-  - url: https://assist.flatwrite.md
-    description: Assist production (Morph)
-  - url: https://extract.flatwrite.md
-    description: Production (in-process WASM extraction)
+  - url: https://flatwrite.creds.im
+    description: FlatWrite API production
+  - url: https://flatwrite.md
+    description: Legacy flatwrite.md endpoints still served for cutover (/api/*)
 tags:
   - name: render
     description: Render markdown into HTML head/body fragments
@@ -29,10 +42,14 @@ tags:
     description: AI document assist via Morph
   - name: extract
     description: Convert document files (PDF, DOCX, PPTX, XLSX, CSV, EPUB, etc.) to Markdown
+  - name: projects
+    description: Metered PDF delivery projects on the shared creds.im wallet
+  - name: mcp
+    description: Streamable HTTP MCP endpoint
 security:
-  - ApiKeyAuth: []
+  - CredsKeyAuth: []
 paths:
-  /render:
+  /v1/render:
     options:
       summary: CORS preflight
       description: |
@@ -52,6 +69,7 @@ paths:
             Access-Control-Max-Age:
               schema: { type: string }
     post:
+      tags: [render]
       summary: Render markdown (or a markdown URL) to HTML fragments
       description: |
         Renders the given markdown (or markdown fetched from `markdownUrl`) into
@@ -59,6 +77,13 @@ paths:
         document. If both `markdown` and `markdownUrl` are provided, `markdown`
         wins and `markdownUrl` is used as the base URL for resolving relative
         links.
+
+        A `creds_live_` key is metered at the flatwrite render rate (one
+        authorize/commit pair per call). `X-Mcp-Token` browser calls and the
+        operator key are not metered.
+      security:
+        - CredsKeyAuth: []
+        - McpTokenAuth: []
       requestBody:
         required: true
         content:
@@ -75,6 +100,15 @@ paths:
                 summary: Markdown fetched from a URL
                 value:
                   markdownUrl: https://raw.githubusercontent.com/owner/repo/main/README.md
+          text/yaml:
+            schema:
+              type: object
+              required: [url]
+              properties:
+                url: { type: string, format: uri }
+            description: |
+              YAML form: `url` points at raw markdown; every other key is a
+              design parameter forwarded to the renderer.
       responses:
         '200':
           description: Rendered HTML fragments
@@ -90,13 +124,25 @@ paths:
               schema:
                 $ref: '#/components/schemas/MarkdownRenderResponse'
         '400':
-          description: Bad request (missing fields, invalid JSON)
+          description: Bad request (missing fields, invalid JSON/YAML)
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
         '401':
-          description: Missing or invalid X-Api-Key
+          description: Missing or invalid credentials (creds key, X-Mcp-Token)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '402':
+          description: Insufficient creds.im credit
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: creds.im key not authorized for this operation
           content:
             application/json:
               schema:
@@ -114,7 +160,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
         '415':
-          description: Unsupported media type (Worker only)
+          description: Unsupported media type
           content:
             application/json:
               schema:
@@ -141,7 +187,193 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
-  /extract:
+        '503':
+          description: creds.im billing unavailable (fail closed)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /v1/render/token:
+    post:
+      tags: [render]
+      summary: Mint a short-lived browser token for /v1/render
+      description: |
+        Browser clients obtain a short-lived HMAC token here instead of using
+        a server-to-server credentials key. The request `Origin` must be on
+        the trusted-origin allowlist (`https://flatwrite.md`, `https://www.flatwrite.md`,
+        and the creds.im family); minting is rate-limited per caller IP.
+        The returned token is sent as `X-Mcp-Token` and is accepted only by
+        the render endpoint — it is not a creds.im key and spends nothing.
+      security: []
+      responses:
+        '200':
+          description: Token minted
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [token, expiresAt, scope]
+                properties:
+                  token: { type: string }
+                  expiresAt: { type: integer, format: int64, description: Expiry as epoch milliseconds }
+                  scope: { type: string, enum: [mcp] }
+        '403':
+          description: Origin not allowed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '429':
+          description: Rate limit exceeded
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /v1/assist:
+    post:
+      tags: [assist]
+      summary: AI-assist a markdown document (Morph pipeline)
+      description: |
+        Runs Reflex → Model Router → Compact (optional) → Fast Models and
+        returns edited markdown. Selection-aware. Does not persist state.
+
+        A `creds_live_` key is metered per call at the flatwrite assist
+        rate — billed per token with a 1,000-micros minimum. Browser clients
+        must use `X-Mcp-Token` minted by `POST /v1/assist/token`;
+        long-lived keys are server-to-server only.
+      security:
+        - CredsKeyAuth: []
+        - McpTokenAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [markdown]
+              properties:
+                markdown:
+                  type: string
+                  description: Full document markdown
+                mode:
+                  type: string
+                  enum: [custom, rewrite, shorten, fix_grammar]
+                  default: rewrite
+                instruction:
+                  type: string
+                  description: Required when mode is custom
+                selection:
+                  type: object
+                  properties:
+                    start: { type: integer, minimum: 0 }
+                    end: { type: integer, minimum: 0 }
+                    text: { type: string }
+                options:
+                  type: object
+                  properties:
+                    tone: { type: string }
+                    preserveFrontmatter: { type: boolean, default: true }
+                    maxOutputTokens: { type: integer }
+            example:
+              mode: rewrite
+              markdown: "# Draft\n\nTeh quick brown fox."
+      responses:
+        '200':
+          description: Assist result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AssistResponse'
+        '400':
+          description: Validation or reflex block
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AssistErrorResponse'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AssistErrorResponse'
+        '402':
+          description: Insufficient creds.im credit (error.available_micros carries the balance)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AssistErrorResponse'
+        '429':
+          description: Rate limited
+          headers:
+            Retry-After:
+              schema: { type: integer }
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AssistErrorResponse'
+        '502':
+          description: Upstream Morph failure
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AssistErrorResponse'
+        '503':
+          description: creds.im billing unavailable (fail closed)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AssistErrorResponse'
+  /v1/assist/token:
+    post:
+      tags: [assist]
+      summary: Mint a short-lived browser token for /v1/assist
+      description: |
+        Browser clients obtain a short-lived HMAC token here instead of using
+        a server-to-server credentials key. The request `Origin` must be on
+        the trusted-origin allowlist; minting is rate-limited per caller IP.
+        The returned token is sent as `X-Mcp-Token` with `scope: assist`.
+      security: []
+      responses:
+        '200':
+          description: Token minted
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [token, expiresAt, scope]
+                properties:
+                  token: { type: string }
+                  expiresAt: { type: integer, format: int64 }
+                  scope: { type: string, enum: [assist] }
+        '403':
+          description: Origin not allowed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AssistErrorResponse'
+        '429':
+          description: Rate limit exceeded
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AssistErrorResponse'
+  /v1/assist/health:
+    get:
+      tags: [assist]
+      summary: Assist service health
+      security: []
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean, enum: [true] }
+                  service: { type: string, enum: [flatwrite-assist] }
+                  morphConfigured: { type: boolean }
+  /v1/extract:
     options:
       summary: CORS preflight
       description: |
@@ -168,9 +400,9 @@ paths:
         Accepts a single file via `multipart/form-data` and converts it to
         deterministic Markdown in-process in the Cloudflare Worker using
         AnyDoc and pdf-inspector WebAssembly. There is no upstream conversion
-        service. Authentication is unchanged: `X-Api-Key` is server-to-server;
-        browser clients use `X-Mcp-Token` minted by the extract Worker's
-        `/mcp-token` endpoint.
+        service. A `creds_live_` key is metered at the flatwrite extract
+        rate (per document); browser clients use `X-Mcp-Token` minted by
+        `POST /v1/extract/token`.
 
         The public API is document-only: PDF, Word, PowerPoint, Excel, CSV,
         and EPUB inputs are supported. Image files (`.png`, `.jpg`, `.jpeg`,
@@ -188,7 +420,7 @@ paths:
         250–350 ms CPU and are best-effort — they may eventually hit
         Cloudflare error 1102.
       security:
-        - ApiKeyAuth: []
+        - CredsKeyAuth: []
         - McpTokenAuth: []
       requestBody:
         required: true
@@ -216,7 +448,19 @@ paths:
               schema:
                 $ref: '#/components/schemas/ExtractErrorResponse'
         '401':
-          description: Missing or invalid X-Api-Key / X-Mcp-Token
+          description: Missing or invalid credentials (creds key / X-Mcp-Token)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '402':
+          description: Insufficient creds.im credit
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: creds.im key not authorized for this operation
           content:
             application/json:
               schema:
@@ -251,6 +495,532 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ExtractErrorResponse'
+        '503':
+          description: creds.im billing unavailable (fail closed)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /v1/extract/token:
+    post:
+      tags: [extract]
+      summary: Mint a short-lived browser token for /v1/extract
+      description: |
+        Browser clients obtain a short-lived HMAC token here instead of using
+        a server-to-server credentials key. The request `Origin` must be on
+        the trusted-origin allowlist; minting is rate-limited per caller IP.
+        The returned token is sent as `X-Mcp-Token` with `scope: mcp`.
+      security: []
+      responses:
+        '200':
+          description: Token minted
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [token, expiresAt, scope]
+                properties:
+                  token: { type: string }
+                  expiresAt: { type: integer, format: int64 }
+                  scope: { type: string, enum: [mcp] }
+        '403':
+          description: Origin not allowed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '429':
+          description: Rate limit exceeded
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /v1/projects:
+    post:
+      tags: [projects]
+      summary: Open a delivery project
+      description: |
+        Opens a metered PDF-delivery project owned by the caller's creds.im
+        account. The response carries the rate, a non-binding estimate, and
+        the default work budget. Opening is free — the wallet is only
+        touched at `POST /v1/projects/{id}/deliver`. Re-opening the same id
+        while the project is OPEN is idempotent (200, `created: false`).
+
+        `id` becomes an R2 key and a download filename: 1–128 chars of
+        letters, digits, `.`, `_`, `-`, starting with a letter or digit.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [id, markdown]
+              properties:
+                id: { type: string, minLength: 1, maxLength: 128 }
+                markdown: { type: string, description: The document to deliver }
+                pages: { type: integer, description: Authoritative page count when known }
+                budgetAmount: { type: integer, description: Work budget override (minor units) }
+                rendererVersion: { type: string }
+                style: { type: object, description: Layout/style overrides applied at delivery }
+            example:
+              id: report-2026-12
+              markdown: "# Quarterly report\n\n…"
+      responses:
+        '200':
+          description: Existing OPEN project returned (idempotent open)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProjectOpenResponse'
+        '201':
+          description: Project opened
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProjectOpenResponse'
+        '400':
+          description: Missing/invalid id or empty markdown
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Missing or invalid creds.im key
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '402':
+          description: Insufficient creds.im credit (estimate quoting is free; delivery is what spends)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: Project id belongs to another account or is not OPEN
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: creds.im billing unavailable (fail closed)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /v1/projects/{projectId}:
+    get:
+      tags: [projects]
+      summary: Project status
+      description: |
+        Returns the project summary, pending usage, and the billable event
+        once delivered. `?include=markdown` also returns the document itself
+        for the owning account.
+      parameters:
+        - name: projectId
+          in: path
+          required: true
+          schema: { type: string }
+        - name: include
+          in: query
+          schema: { type: string, enum: [markdown] }
+      responses:
+        '200':
+          description: Project status
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProjectStatusResponse'
+        '401':
+          description: Missing or invalid creds.im key
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: No such project
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: include=markdown requested for a project owned by another account
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /v1/projects/{projectId}/passes:
+    post:
+      tags: [projects]
+      summary: Record a work pass
+      description: |
+        Records a pass (content or style change) against the project's
+        budget and returns the running total. A pass is never a bill —
+        `billed: false` is in the response so the invariant is visible.
+        A pass that would exceed the budget is refused.
+      parameters:
+        - name: projectId
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                kind: { type: string, description: Pass kind (content/style) }
+                markdown: { type: string, description: Replacement document (re-prices complexity) }
+                pages: { type: integer }
+                style: { type: object }
+      responses:
+        '200':
+          description: Pass recorded
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  project: { $ref: '#/components/schemas/ProjectSummary' }
+                  pending: { type: object }
+                  budget: { type: object }
+                  billed: { type: boolean, enum: [false] }
+        '400':
+          description: Invalid pass
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Missing or invalid creds.im key
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: No such project
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: Ownership conflict or illegal transition
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /v1/projects/{projectId}/budget:
+    post:
+      tags: [projects]
+      summary: Raise the project budget
+      description: |
+        Raises the work budget (a customer-side cap only — the wallet is
+        never held for the project lifetime; the charge happens once, at
+        delivery).
+      parameters:
+        - name: projectId
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [budgetAmount]
+              properties:
+                budgetAmount: { type: integer, description: New budget in minor units }
+      responses:
+        '200':
+          description: Budget raised
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  project: { $ref: '#/components/schemas/ProjectSummary' }
+                  budget: { type: object }
+        '400':
+          description: Invalid budget
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Missing or invalid creds.im key
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: No such project
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: Ownership conflict or illegal transition
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /v1/projects/{projectId}/estimate:
+    post:
+      tags: [projects]
+      summary: Price a document without opening a project
+      description: |
+        A cheap non-binding quote for a document: complexity units, the
+        rate, and the estimated micros. The price comes from the
+        creds-billing rate card. Requires a creds.im key (identify only —
+        nothing is reserved or charged).
+      parameters:
+        - name: projectId
+          in: path
+          required: true
+          schema: { type: string, description: Any project id; only the path shape matters }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                markdown: { type: string }
+                pages: { type: integer, description: Authoritative page count when known }
+      responses:
+        '200':
+          description: Estimate
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  units: { type: number }
+                  formula: { type: string }
+                  breakdown: { type: object }
+                  counts: { type: object }
+                  pageCountSource: { type: string, enum: [measured, estimated] }
+                  rate: { $ref: '#/components/schemas/MoneyRate' }
+                  estimate: { $ref: '#/components/schemas/MoneyQuote' }
+        '400':
+          description: Invalid request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Missing or invalid creds.im key
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: creds.im billing unavailable (fail closed)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /v1/projects/{projectId}/deliver:
+    post:
+      tags: [projects]
+      summary: Deliver the PDF — the one billable event
+      description: |
+        Stores the rendered PDF and settles the project against the
+        caller's creds.im wallet: authorize → store → commit, all inside
+        one request. The charge is the wallet's own number from the rate
+        card (a commit is idempotent on the reservation, so a retried
+        delivery cannot double-charge). A failed commit releases the
+        reservation, removes the stored bytes, and returns 503 — the
+        project stays OPEN.
+
+        The body must carry the rendered PDF as base64 (`bytesBase64` —
+        a complete, readable PDF: `%PDF-x.y` header, `%%EOF`/`startxref`
+        tail, and an uncompressed page tree), the document `markdown`
+        actually rendered (re-priced if it differs from the opened
+        revision), optional `style` overrides, and `renderedAt`. On
+        success the response's `url` is a signed, expiring download link
+        for the artifact.
+      parameters:
+        - name: projectId
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [bytesBase64]
+              properties:
+                bytesBase64: { type: string, description: Base64-encoded PDF bytes }
+                markdown: { type: string, description: The rendered document (re-priced on change) }
+                style: { type: object }
+                renderedAt: { type: integer, format: int64, description: Epoch milliseconds }
+                pageCount: { type: integer }
+                pages: { type: integer }
+                sha256: { type: string }
+                filename: { type: string }
+      responses:
+        '200':
+          description: Delivered and charged
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProjectDeliverResponse'
+        '400':
+          description: Invalid input (missing/invalid bytesBase64, bad renderedAt, over-cap body)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Missing or invalid creds.im key
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '402':
+          description: Insufficient creds.im credit or budget exceeded
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: No such project
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: Project is not OPEN or ownership conflict
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '410':
+          description: Project has expired
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: creds.im billing unavailable or commit failed — nothing delivered, nothing charged
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /v1/projects/{projectId}/abandon:
+    post:
+      tags: [projects]
+      summary: Abandon the project
+      description: |
+        Ends the project without charging. Any crashed delivery's wallet
+        hold is released and stored bytes are cleaned up.
+      parameters:
+        - name: projectId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Abandoned — nothing billed
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  project: { $ref: '#/components/schemas/ProjectSummary' }
+                  event: { type: 'null' }
+                  billed: { type: boolean, enum: [false] }
+        '401':
+          description: Missing or invalid creds.im key
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: No such project
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /v1/projects/{projectId}/document.pdf:
+    get:
+      tags: [projects]
+      summary: Download the delivered PDF
+      description: |
+        The artifact URL handed back by delivery. Authorised either by the
+        owning creds.im key or by the expiring `token`/`expires` query
+        parameters baked into the signed URL — no key is needed to open it
+        in a browser.
+      security:
+        - CredsKeyAuth: []
+        - {}
+      parameters:
+        - name: projectId
+          in: path
+          required: true
+          schema: { type: string }
+        - name: expires
+          in: query
+          schema: { type: integer, format: int64 }
+        - name: token
+          in: query
+          schema: { type: string }
+      responses:
+        '200':
+          description: The PDF bytes
+          content:
+            application/pdf:
+              schema: { type: string, format: binary }
+        '401':
+          description: Missing or invalid creds.im key
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: No delivered document
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /mcp:
+    post:
+      tags: [mcp]
+      summary: MCP endpoint (Streamable HTTP)
+      description: |
+        The FlatWrite MCP server — markdown rendering, document assist, and
+        PDF project tools over the Model Context Protocol. Clients present
+        their creds.im key or a minted token; the server forwards the
+        caller's credentials upstream so each call is metered to the
+        caller's wallet.
+      security:
+        - CredsKeyAuth: []
+        - McpTokenAuth: []
+      responses:
+        '200':
+          description: MCP response (JSON or SSE stream)
+        '401':
+          description: Missing or invalid credentials
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '402':
+          description: Insufficient creds.im credit (proxied from the metered upstream)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: creds.im billing unavailable (fail closed)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
   /api/import-url:
     post:
       tags: [extract]
@@ -294,7 +1064,7 @@ paths:
         never forwarded.
 
         This endpoint is rate-limited but unauthenticated: callers never
-        present `X-Api-Key` or `X-Mcp-Token` for it.
+        present credentials for it.
       security: []
       servers:
         - url: https://flatwrite.md
@@ -391,141 +1161,24 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/FetchDocumentErrorResponse'
-  /assist:
-    post:
-      tags: [assist]
-      summary: AI-assist a markdown document (Morph pipeline)
-      description: |
-        Runs Reflex → Model Router → Compact (optional) → Fast Models and
-        returns edited markdown. Selection-aware. Does not persist state.
-        Browser clients must use `X-Mcp-Token` from `POST /mcp-token` on
-        the assist host; long-lived `X-Api-Key` is server-to-server only.
-      servers:
-        - url: https://assist.flatwrite.md
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [markdown]
-              properties:
-                markdown:
-                  type: string
-                  description: Full document markdown
-                mode:
-                  type: string
-                  enum: [custom, rewrite, shorten, fix_grammar]
-                  default: rewrite
-                instruction:
-                  type: string
-                  description: Required when mode is custom
-                selection:
-                  type: object
-                  properties:
-                    start: { type: integer, minimum: 0 }
-                    end: { type: integer, minimum: 0 }
-                    text: { type: string }
-                options:
-                  type: object
-                  properties:
-                    tone: { type: string }
-                    preserveFrontmatter: { type: boolean, default: true }
-                    maxOutputTokens: { type: integer }
-            example:
-              mode: rewrite
-              markdown: "# Draft\n\nTeh quick brown fox."
-      responses:
-        '200':
-          description: Assist result
-          content:
-            application/json:
-              schema:
-                type: object
-                required: [ok, markdown, piece, scope]
-                properties:
-                  ok: { type: boolean, enum: [true] }
-                  markdown: { type: string }
-                  piece: { type: string }
-                  scope: { type: string, enum: [selection, document] }
-                  explanation: { type: string }
-                  model: { type: string }
-                  routing:
-                    type: object
-                    properties:
-                      tier: { type: string }
-                      difficulty: { type: string }
-                      confidence: { type: number, nullable: true }
-                      domain: { type: string, nullable: true }
-                  compacted: { type: boolean }
-                  usage:
-                    type: object
-                    nullable: true
-                  reflex:
-                    type: object
-        '400':
-          description: Validation or reflex block
-        '401':
-          description: Unauthorized
-        '429':
-          description: Rate limited
-        '502':
-          description: Upstream Morph failure
-  /mcp-token:
-    post:
-      tags: [assist, extract]
-      summary: Mint short-lived browser token (Assist or Extract)
-      description: |
-        Browser clients obtain short-lived HMAC tokens here instead of using
-        the server-to-server `X-Api-Key`. OpenAPI cannot repeat a path key,
-        so this single operation documents both independent minting services:
-
-        - `POST https://assist.flatwrite.md/mcp-token` — mints a token with
-          `scope: assist`, accepted by the Assist API.
-        - `POST https://extract.flatwrite.md/mcp-token` — mints a token with
-          `scope: mcp`, accepted by the Extract API as `X-Mcp-Token`.
-
-        Both validate the request `Origin` against the trusted-origin
-        allowlist, rate-limit per caller IP, and return the same response
-        contract shown below. Tokens are host-scoped: an assist token is not
-        valid for extract and vice versa.
-      security: []
-      servers:
-        - url: https://assist.flatwrite.md
-      responses:
-        '200':
-          description: Token minted
-          content:
-            application/json:
-              schema:
-                type: object
-                properties:
-                  token: { type: string }
-                  expiresAt: { type: integer }
-                  scope: { type: string, enum: [assist, mcp] }
-        '403':
-          description: Origin not allowed
-  /health:
-    get:
-      tags: [assist]
-      summary: Assist service health
-      security: []
-      servers:
-        - url: https://assist.flatwrite.md
-      responses:
-        '200':
-          description: OK
 components:
   securitySchemes:
-    ApiKeyAuth:
-      type: apiKey
-      in: header
-      name: X-Api-Key
+    CredsKeyAuth:
+      type: http
+      scheme: bearer
+      description: |
+        A creds.im API key (`creds_live_…`) from <https://billing.creds.im>.
+        Also accepted in the `X-Api-Key` header. Metered endpoints reserve
+        and settle against the account's prepaid wallet; the wallet's free
+        monthly allowance applies first.
     McpTokenAuth:
       type: apiKey
       in: header
       name: X-Mcp-Token
-      description: Browser-facing short-lived MCP token minted by the target Worker. Used by browser clients; long-lived X-Api-Key is server-to-server only.
+      description: |
+        Browser-facing short-lived HMAC token minted by the target
+        service's `/v1/*/token` endpoint. Used by browser clients;
+        long-lived creds keys are server-to-server only.
   schemas:
     MarkdownRenderRequest:
       type: object
@@ -572,6 +1225,47 @@ components:
         body:
           type: string
           description: HTML to inject into <body>.
+    AssistResponse:
+      type: object
+      required: [ok, markdown, piece, scope]
+      properties:
+        ok: { type: boolean, enum: [true] }
+        markdown: { type: string }
+        piece: { type: string }
+        scope: { type: string, enum: [selection, document] }
+        explanation: { type: string }
+        model: { type: string }
+        routing:
+          type: object
+          properties:
+            tier: { type: string }
+            difficulty: { type: string }
+            confidence: { type: number, nullable: true }
+            domain: { type: string, nullable: true }
+        compacted: { type: boolean }
+        usage:
+          type: object
+          nullable: true
+        reflex:
+          type: object
+    AssistErrorResponse:
+      type: object
+      required: [ok, error]
+      properties:
+        ok: { type: boolean, enum: [false] }
+        error:
+          type: object
+          required: [code, message, retryable]
+          properties:
+            code:
+              type: string
+              description: Machine-readable error code.
+            message: { type: string }
+            retryable: { type: boolean }
+            available_micros:
+              type: integer
+              description: Remaining wallet balance in micro-USD (402 only).
+            detail: { type: string }
     ErrorResponse:
       type: object
       required: [error, code]
@@ -586,7 +1280,12 @@ components:
             - MISSING_CONTENT
             - INVALID_JSON
             - INVALID_YAML
+            - INVALID_INPUT
+            - INVALID_MODE
+            - INVALID_SELECTION
+            - INVALID_TOKEN
             - UNAUTHORIZED
+            - FORBIDDEN
             - METHOD_NOT_ALLOWED
             - PAYLOAD_TOO_LARGE
             - RATE_LIMIT
@@ -596,16 +1295,31 @@ components:
             - UNSUPPORTED_FILE_TYPE
             - MISCONFIGURED
             - RENDER_FAILED
+            - ASSIST_FAILED
+            - EMPTY_MODEL_OUTPUT
+            - MORPH_CHAT_FAILED
             - EMPTY_FILE
             - BAD_REQUEST
             - ENDPOINT_RETIRED
             - NEEDS_OCR
             - ENCRYPTED
             - CONVERT_FAILED
-            - INVALID_TOKEN
             - API_KEY_NOT_ALLOWED_FROM_BROWSER
             - ORIGIN_NOT_ALLOWED
             - NOT_FOUND
+            - INSUFFICIENT_CREDITS
+            - BILLING_UNAVAILABLE
+            - BILLING_ERROR
+            - BUDGET_EXCEEDED
+            - PROJECT_OWNERSHIP_CONFLICT
+            - PROJECT_EXPIRED
+            - ILLEGAL_TRANSITION
+            - INTERNAL_ERROR
+            - NOT_CONFIGURED
+        available_micros:
+          type: integer
+          nullable: true
+          description: Remaining wallet balance in micro-USD (402 only).
         detail:
           type: string
           description: Optional additional context (e.g. upstream error).
@@ -716,3 +1430,96 @@ components:
               type: integer
               format: int32
               description: Size of the upload in bytes.
+    MoneyRate:
+      type: object
+      required: [microsPerUnit, currency]
+      properties:
+        microsPerUnit:
+          type: integer
+          description: Price per complexity unit in micro-USD.
+        currency: { type: string, enum: [USD] }
+    MoneyQuote:
+      type: object
+      required: [units, micros, currency]
+      properties:
+        units: { type: number, description: Complexity units billed }
+        micros: { type: integer, description: Price in micro-USD }
+        formatted: { type: string, description: Human-readable amount }
+        currency: { type: string, enum: [USD] }
+    ProjectSummary:
+      type: object
+      required: [id, state, accountId, rail]
+      properties:
+        id: { type: string }
+        state:
+          type: string
+          enum: [OPEN, DELIVERED, ABANDONED, EXPIRED]
+        accountId: { type: string, description: The creds.im account that owns the project }
+        rail: { type: string, enum: [creds] }
+        style: { type: object }
+        rendererVersion: { type: string }
+        rate: { $ref: '#/components/schemas/MoneyRate' }
+        estimate: { $ref: '#/components/schemas/MoneyQuote' }
+        budget: { type: object }
+        pageCountSource: { type: string, enum: [measured, estimated] }
+        units: { type: number }
+        baseUnits: { type: number }
+        counters: { type: object }
+        passes: { type: array, items: { type: object } }
+        pendingReQuote: { type: boolean }
+        openedAt: { type: integer, format: int64 }
+        expiresAt: { type: integer, format: int64 }
+        deliveredAt: { type: integer, format: int64, nullable: true }
+        endedAt: { type: integer, format: int64, nullable: true }
+    ProjectOpenResponse:
+      type: object
+      required: [project, rate, estimate, budget]
+      properties:
+        project: { $ref: '#/components/schemas/ProjectSummary' }
+        created: { type: boolean }
+        rate: { $ref: '#/components/schemas/MoneyRate' }
+        estimate: { $ref: '#/components/schemas/MoneyQuote' }
+        budget: { type: object }
+        complexity:
+          type: object
+          properties:
+            units: { type: number }
+            breakdown: { type: object }
+            formula: { type: string }
+            counts: { type: object }
+            pageCountSource: { type: string }
+    ProjectStatusResponse:
+      type: object
+      required: [project]
+      properties:
+        project: { $ref: '#/components/schemas/ProjectSummary' }
+        pending: { type: object }
+        event: { type: object, nullable: true, description: The billable event once delivered }
+        markdown: { type: string, description: Present only with ?include=markdown for the owning account }
+    ProjectDeliverResponse:
+      type: object
+      required: [project, event, receipt]
+      properties:
+        project: { $ref: '#/components/schemas/ProjectSummary' }
+        event: { type: object }
+        receipt:
+          type: object
+          required: [eventId, micros]
+          properties:
+            eventId: { type: string }
+            micros: { type: integer, description: Charged amount in micro-USD }
+            formatted: { type: string }
+            duplicate: { type: boolean, description: True when a retried delivery settled the same reservation }
+        pdf:
+          type: object
+          properties:
+            key: { type: string }
+            stored: { type: boolean }
+            size: { type: integer }
+            sha256: { type: string }
+            pageCount: { type: integer, nullable: true }
+        url:
+          type: string
+          nullable: true
+          description: Signed, expiring download URL for the delivered PDF
+        rail: { type: string, enum: [creds] }

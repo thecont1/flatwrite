@@ -1,0 +1,46 @@
+meta {
+  name: MCP endpoint (POST /mcp)
+  type: http
+  seq: 9
+  tags: [mcp]
+}
+
+post {
+  url: {{mcpBaseUrl}}/mcp
+  body: json
+  auth: none
+}
+
+headers {
+  Content-Type: application/json
+  Accept: application/json, text/event-stream
+  X-Api-Key: {{apiKey}}
+}
+
+body:json {
+  {
+    "jsonrpc": "2.0",
+    "id": 1,
+    "method": "initialize",
+    "params": {
+      "protocolVersion": "2025-03-26",
+      "capabilities": {},
+      "clientInfo": { "name": "bruno", "version": "1.0.0" }
+    }
+  }
+}
+
+tests {
+  test("returns an MCP response or a structured error", function() {
+    expect([200, 400, 401, 402, 503]).to.include(res.getStatus());
+    const contentType = res.getHeader('content-type') || '';
+    expect(contentType).to.match(/json|event-stream/);
+  });
+}
+
+docs {
+  Streamable HTTP MCP endpoint. Server-to-server callers authenticate with
+  X-Api-Key (operator) or Authorization: Bearer creds_live_…; the server
+  forwards the caller's creds key upstream so metered tool calls bill the
+  caller's wallet. Browser callers must use X-Mcp-Token instead.
+}

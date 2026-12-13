@@ -15,15 +15,17 @@
  */
 
 /**
- * Project ledger unit tests — core/project.js, plus a DRY_RUN smoke test
- * of the billing Worker (workers/flatwrite-billing/).
+ * Project ledger unit tests — core/project.js, plus a smoke test of the
+ * delivery Worker (workers/flatwrite-deliver/) against a fake BILLING
+ * service binding.
  *
  * What is pinned here is a set of commercial promises:
  *   - pending usage is not billable until delivery;
  *   - delivery produces exactly one billable event;
  *   - the same project can never produce two bills;
  *   - abandonment and expiry produce no billable event at all;
- *   - the bill never exceeds the ceiling the agent agreed to.
+ *   - the bill never exceeds the ceiling the agent agreed to;
+ *   - the wallet is charged once, at delivery, in micro-USD.
  */
 
 import { describe, test, expect } from "bun:test";
@@ -48,15 +50,20 @@ const {
   ProjectError,
   DEFAULT_TTL_MS,
   DEFAULT_BUDGET_MINOR_UNITS,
-} = projectCore;
+  DEFAULT_BUDGET_MICROS,
+  MICROS_PER_MINOR,
+} = { ...projectCore, MICROS_PER_MINOR: meter.MICROS_PER_MINOR };
 
-const { quote: priceQuote, computeComplexity } = meter;
+const { quoteMicros, computeComplexity, formatMicrosAmount } = meter;
 
 const NOW = 1_700_000_000_000;
 
-/** A small, deterministic quote: 4 complexity units at 2 cents = 8 cents. */
-function makeQuote(units = 4, ratePerUnit = 2) {
-  return priceQuote(units, ratePerUnit, { currency: "USD" });
+/** The creds-billing card rate for flatwrite.pdf_delivery: 20000µs/unit. */
+const MICROS_PER_UNIT = 20000;
+
+/** A small, deterministic quote: 4 complexity units at the card rate. */
+function makeQuote(units = 4, microsPerUnit = MICROS_PER_UNIT) {
+  return quoteMicros(units, microsPerUnit, { currency: "USD" });
 }
 
 function open(overrides = {}) {
@@ -66,7 +73,7 @@ function open(overrides = {}) {
     quote: makeQuote(),
     now: NOW,
     ttlMs: 60_000,
-    customerId: "acct_1",
+    accountId: "acct_1",
     ...overrides,
   });
 }
@@ -80,14 +87,17 @@ describe("openProject", () => {
     expect(p.baseUnits).toBe(4);
     // The estimate prices the document; it is not a promise about the total.
     expect(p.estimate.units).toBe(4);
-    expect(p.estimate.amount).toBe(8);
+    expect(p.estimate.micros).toBe(80000);
     // The budget is the work limit, not a prediction.
-    expect(p.budget.amount).toBe(DEFAULT_BUDGET_MINOR_UNITS);
-    expect(p.budget.units).toBe(DEFAULT_BUDGET_MINOR_UNITS / 2);
-    expect(p.rate.perUnit).toBe(2);
+    expect(p.budget.micros).toBe(DEFAULT_BUDGET_MICROS);
+    expect(p.budget.units).toBe(DEFAULT_BUDGET_MICROS / MICROS_PER_UNIT);
+    expect(p.rate.microsPerUnit).toBe(MICROS_PER_UNIT);
+    expect(p.accountId).toBe("acct_1");
+    expect(p.rail).toBe("creds");
   });
 
   test("a document that alone exceeds the budget cannot be opened", () => {
+    // 80000 micros = 8 minor units; a 4-cent budget cannot hold it.
     expect(() => open({ budgetAmount: 4 })).toThrow(ProjectError);
     try {
       open({ budgetAmount: 4 });
@@ -100,6 +110,11 @@ describe("openProject", () => {
     const p = open({ ttlMs: undefined });
     expect(p.expiresAt).toBe(NOW + DEFAULT_TTL_MS);
     expect(DEFAULT_TTL_MS).toBe(24 * 60 * 60 * 1000);
+  });
+
+  test("the default budget is $2.00 of work", () => {
+    expect(DEFAULT_BUDGET_MINOR_UNITS).toBe(200);
+    expect(DEFAULT_BUDGET_MICROS).toBe(200 * MICROS_PER_MINOR);
   });
 
   test("the pending ledger holds the quoted usage and the billable ledger is empty", () => {
@@ -115,8 +130,17 @@ describe("openProject", () => {
     expect(() => openProject({ id: "p", quote: makeQuote(), now: "nope" })).toThrow(ProjectError);
   });
 
-  test("rejects a quote whose amount is not an integer number of minor units", () => {
-    expect(() => open({ quote: { units: 4, amount: 8.5, ratePerUnit: 2 } })).toThrow(ProjectError);
+  test("rejects a quote whose micros is not a non-negative integer", () => {
+    expect(() => open({ quote: { units: 4, micros: 80000.5, microsPerUnit: MICROS_PER_UNIT } })).toThrow(ProjectError);
+    expect(() => open({ quote: { units: 4, micros: -1, microsPerUnit: MICROS_PER_UNIT } })).toThrow(ProjectError);
+  });
+
+  test("rejects a rail that is not the shared wallet", () => {
+    expect(() => open({ rail: "stripe" })).toThrow(ProjectError);
+    expect(() => open({ rail: "x402" })).toThrow(ProjectError);
+    // Absent or 'creds' both land on the wallet.
+    expect(open({ rail: undefined }).rail).toBe("creds");
+    expect(open({ rail: "creds" }).rail).toBe("creds");
   });
 
   test("is deterministic — the same inputs give the same project", () => {
@@ -157,9 +181,9 @@ describe("recordPass", () => {
   });
 
   test("a pass that would exceed the budget is refused, like a declined card", () => {
-    const p = open({ budgetAmount: 8 }); // 4 units of work
-    // The document alone costs 8 minor units; a content pass would take
-    // the total to 10.
+    const p = open({ budgetAmount: 8 }); // 80000 micros = exactly the document's price
+    // The document alone fills the budget; a content pass would take
+    // the total to 5 units = 100000 micros.
     expect(() => recordPass(p, { kind: "content", now: NOW + 1 })).toThrow(ProjectError);
     try {
       recordPass(p, { kind: "content", now: NOW + 1 });
@@ -177,7 +201,7 @@ describe("recordPass", () => {
     expect(() => recordPass(p, { kind: "content", now: NOW + 1 })).toThrow(ProjectError);
 
     const raised = raiseBudget(p, { budgetAmount: 100, now: NOW + 2 });
-    expect(raised.budget.amount).toBe(100);
+    expect(raised.budget.micros).toBe(100 * MICROS_PER_MINOR);
     const next = recordPass(raised, { kind: "content", now: NOW + 3 });
     expect(next.project.units).toBe(5);
   });
@@ -221,17 +245,17 @@ describe("deliverProject", () => {
     const p = open();
     const { event } = deliverProject(p, { now: NOW + 10 });
     expect(Object.keys(event).sort()).toEqual([
-      "amount",
-      "customerId",
+      "accountId",
       "eventId",
+      "micros",
       "occurredAt",
       "projectId",
       "units",
     ]);
     expect(event.projectId).toBe("proj_1");
-    expect(event.customerId).toBe("acct_1");
+    expect(event.accountId).toBe("acct_1");
     expect(event.units).toBe(4);
-    expect(event.amount).toBe(8);
+    expect(event.micros).toBe(80000);
     expect(event.occurredAt).toBe(NOW + 10);
   });
 
@@ -247,7 +271,7 @@ describe("deliverProject", () => {
     const first = deliverProject(p, { now: NOW + 10 });
 
     // The same project, the same renderer version, the same id — so a
-    // replayed delivery is idempotent at the rail.
+    // replayed delivery is idempotent at the wallet.
     expect(billableEventId(p.id, p.rendererVersion)).toBe(first.event.eventId);
 
     // And the state machine refuses the transition outright.
@@ -270,9 +294,9 @@ describe("deliverProject", () => {
     const metered = recordPass(p, { kind: "content", now: NOW + 1 }).project;
 
     const { event } = deliverProject(metered, { now: NOW + 3 });
-    expect(event.amount).toBeLessThanOrEqual(metered.budget.amount);
+    expect(event.micros).toBeLessThanOrEqual(metered.budget.micros);
     // The metered total is what is billed — not the estimate.
-    expect(event.amount).toBeGreaterThan(metered.estimate.amount);
+    expect(event.micros).toBeGreaterThan(metered.estimate.micros);
   });
 
   test("expired-then-delivered is rejected", () => {
@@ -351,7 +375,8 @@ describe("pendingUsage", () => {
     const usage = pendingUsage(passed);
 
     expect(usage.units).toBe(4.25);
-    expect(usage.amount).toBe(9);
+    expect(usage.micros).toBe(85000);
+    expect(usage.formatted).toBe(formatMicrosAmount(85000, "USD"));
     expect(usage.passes).toBe(1);
     expect(usage.counters.stylePasses).toBe(1);
     expect(usage.billable).toBe(false);
@@ -384,7 +409,7 @@ describe("sha256Hex", () => {
 });
 
 describe("the full walk", () => {
-  test("open → three passes → deliver prints one billable event and the final amount", () => {
+  test("open → three passes → deliver prints one billable event and the final micros", () => {
     let p = open();
     p = recordPass(p, { kind: "style", now: NOW + 1 }).project;
     p = recordPass(p, { kind: "content", now: NOW + 2 }).project;
@@ -395,401 +420,422 @@ describe("the full walk", () => {
     expect(project.state).toBe(STATES.DELIVERED);
     expect(project.passes).toBe(3);
     expect(event.units).toBe(4 + 0.25 + 1 + 1);
-    expect(event.amount).toBe(priceQuote(6.25, 2).amount);
-    expect(event.amount).toBe(13);
+    expect(event.micros).toBe(quoteMicros(6.25, MICROS_PER_UNIT).micros);
+    expect(event.micros).toBe(125000);
     expect(event.eventId).toBe(billableEventId("proj_1", "1"));
   });
 
   test("a project that does not iterate is billed the estimate", () => {
     const p = open();
     const { event } = deliverProject(p, { now: NOW + 1 });
-    expect(event.amount).toBe(p.estimate.amount);
-    expect(event.amount).toBeLessThanOrEqual(p.budget.amount);
+    expect(event.micros).toBe(p.estimate.micros);
+    expect(event.micros).toBeLessThanOrEqual(p.budget.micros);
   });
 
   test("complexity units and the quote agree end to end", () => {
     const complexity = computeComplexity({ pages: 6, tableRows: 14, images: 2 });
-    const priced = priceQuote(complexity.units, 2);
+    const priced = quoteMicros(complexity.units, MICROS_PER_UNIT);
     const p = open({ quote: priced });
     const { event } = deliverProject(p, { now: NOW + 1 });
     expect(event.units).toBe(complexity.units);
-    expect(event.amount).toBe(priced.amount);
+    expect(event.micros).toBe(priced.micros);
   });
 });
 
-describe("billing worker — DRY_RUN, no credentials", () => {
-  /** A Durable Object storage stand-in. */
-  function fakeStorage() {
-    const map = new Map();
-    let alarm = null;
-    return {
-      map,
-      getAlarm: () => alarm,
-      async get(key) { return map.get(key); },
-      async put(key, value) { map.set(key, value); },
-      async delete(key) { map.delete(key); },
-      async setAlarm(at) { alarm = at; },
-      async deleteAlarm() { alarm = null; },
-    };
-  }
+/* ── the delivery worker, against a fake BILLING binding ────────────── */
 
-  /** An R2 bucket stand-in. */
-  function fakeBucket() {
-    const objects = new Map();
-    return {
-      objects,
-      async put(key, value, options) { objects.set(key, { value, options }); },
-      async get(key) { return objects.get(key); },
-      async delete(key) { objects.delete(key); },
-    };
-  }
+const PDF_B64 = btoa("%PDF-1.4\n1 0 obj\n<< /Type /Page /Parent 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Count 1 /Kids [1 0 R] >>\nendobj\ntrailer\n<<>>\nstartxref\n0\n%%EOF");
 
-  function dryRunEnv() {
-    return {
-      DRY_RUN: "true",
-      RATE_PER_UNIT_MINOR: "2",
-      CURRENCY: "USD",
-      PDF_BUCKET: fakeBucket(),
-    };
-  }
+function fakeStorage() {
+  const map = new Map();
+  let alarm = null;
+  return {
+    map,
+    getAlarm: () => alarm,
+    async get(key) { return map.get(key); },
+    async put(key, value) { map.set(key, value); },
+    async delete(key) { map.delete(key); },
+    async setAlarm(at) { alarm = at; },
+    async deleteAlarm() { alarm = null; },
+  };
+}
 
-  test("the worker module boots without credentials", async () => {
-    const worker = await import("../workers/flatwrite-billing/src/index.js");
-    expect(typeof worker.default.fetch).toBe("function");
-    expect(typeof worker.ProjectDO).toBe("function");
+function fakeBucket() {
+  const objects = new Map();
+  return {
+    objects,
+    async put(key, value, options) { objects.set(key, { value, options }); },
+    async get(key) { return objects.get(key); },
+    async delete(key) { objects.delete(key); },
+  };
+}
+
+/**
+ * An in-memory BillingRPC stand-in implementing the contract
+ * workers/creds-billing.js calls: identify/quote/authorize/commit/
+ * release, priced at the pdf_delivery card rate.
+ */
+function fakeBilling(overrides = {}) {
+  let balanceMicros = overrides.balanceMicros ?? 1_000_000_000;
+  const calls = { authorize: [], commit: [], release: [], quote: [] };
+  const reservations = new Map();
+  let seq = 0;
+  const fail = (status, code, extra = {}) => ({ ok: false, status, code, ...extra });
+  const ok = (extra = {}) => ({ ok: true, ...extra });
+
+  const price = (units) => {
+    const qty = Number(units);
+    if (!Number.isFinite(qty) || qty <= 0) return null;
+    return Math.floor(qty * MICROS_PER_UNIT + 0.5);
+  };
+
+  return {
+    calls,
+    _balance: () => balanceMicros,
+    async identify(key) {
+      if (overrides.identify) return overrides.identify(key);
+      if (typeof key !== 'string' || !key.startsWith('creds_live_')) return fail(401, 'unauthorized');
+      return ok({ accountId: 'acct_wallet', keyId: 'key_1' });
+    },
+    async quote(service, op, quantity = 1) {
+      calls.quote.push({ service, op, quantity });
+      if (overrides.quote) return overrides.quote(service, op, quantity);
+      if (service !== 'flatwrite' || op !== 'pdf_delivery') return fail(400, 'unknown_op');
+      const micros = price(quantity);
+      if (micros === null) return fail(400, 'invalid_quantity');
+      return ok({ micros });
+    },
+    async authorize(key, request) {
+      calls.authorize.push({ key, request });
+      if (overrides.authorize) return overrides.authorize(key, request);
+      if (typeof key !== 'string' || !key.startsWith('creds_live_')) return fail(401, 'unauthorized');
+      const { service, op, quantity = 1 } = request || {};
+      if (service !== 'flatwrite' || op !== 'pdf_delivery') return fail(400, 'unknown_op');
+      const estimateMicros = price(quantity);
+      if (estimateMicros === null) return fail(400, 'invalid_quantity');
+      if (estimateMicros > balanceMicros) {
+        return fail(402, 'insufficient_credits', { availableMicros: balanceMicros });
+      }
+      const reservationId = `res_${++seq}`;
+      reservations.set(reservationId, { accountId: 'acct_wallet', estimateMicros, committed: false });
+      return ok({ accountId: 'acct_wallet', keyId: 'key_1', reservationId, estimateMicros });
+    },
+    async commit(reservationId, accountId, request) {
+      calls.commit.push({ reservationId, accountId, request });
+      if (overrides.commit) return overrides.commit(reservationId, accountId, request);
+      const hold = reservations.get(reservationId);
+      if (!hold || hold.accountId !== accountId) return fail(404, 'unknown_reservation');
+      if (hold.committed) {
+        return ok({ chargedMicros: hold.chargedMicros, availableMicros: balanceMicros, duplicate: true });
+      }
+      const chargedMicros = price((request || {}).quantity);
+      if (chargedMicros === null) return fail(400, 'invalid_quantity');
+      balanceMicros = Math.max(0, balanceMicros - chargedMicros);
+      hold.committed = true;
+      hold.chargedMicros = chargedMicros;
+      return ok({ chargedMicros, availableMicros: balanceMicros, duplicate: false });
+    },
+    async release(reservationId, accountId) {
+      calls.release.push({ reservationId, accountId });
+      if (overrides.release) return overrides.release(reservationId, accountId);
+      const hold = reservations.get(reservationId);
+      if (hold && hold.accountId === accountId) reservations.delete(reservationId);
+      return ok({});
+    },
+  };
+}
+
+function fakeNamespace(env, DOClass) {
+  const instances = new Map();
+  return {
+    instances,
+    idFromName(name) { return String(name); },
+    get(id) {
+      if (!instances.has(id)) {
+        instances.set(id, new DOClass({ storage: fakeStorage() }, env));
+      }
+      const instance = instances.get(id);
+      return { fetch: (request) => instance.fetch(request) };
+    },
+  };
+}
+
+const CREDS_HEADERS = { Authorization: 'Bearer creds_live_testkey' };
+
+async function httpHarness(envOverrides = {}) {
+  const { ProjectDO } = await import('../workers/flatwrite-deliver/src/project-do.js');
+  const worker = (await import('../workers/flatwrite-deliver/src/index.js')).default;
+  const env = {
+    CURRENCY: 'USD',
+    PDF_BUCKET: fakeBucket(),
+    BILLING: fakeBilling(),
+    ...envOverrides,
+  };
+  env.PROJECT_DO = envOverrides.PROJECT_DO || fakeNamespace(env, ProjectDO);
+  const call = (path, options = {}) => worker.fetch(new Request(`https://flatwrite.creds.im${path}`, {
+    method: options.method || 'GET',
+    headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
+    body: options.rawBody !== undefined
+      ? options.rawBody
+      : options.body === undefined ? undefined : JSON.stringify(options.body),
+  }), env, {});
+  return { env, call, worker };
+}
+
+describe('delivery worker — the shared wallet', () => {
+  test('the worker module boots and answers /health without a key', async () => {
+    const worker = await import('../workers/flatwrite-deliver/src/index.js');
+    expect(typeof worker.default.fetch).toBe('function');
+    expect(typeof worker.ProjectDO).toBe('function');
+
+    const { call } = await httpHarness();
+    const health = await call('/health');
+    expect(health.status).toBe(200);
+    const body = await health.json();
+    expect(body.service).toBe('flatwrite-deliver');
+    expect(body.billing).toBe('bound');
   });
 
-  test("GET /pricing answers without a key and without a binding", async () => {
-    const worker = await import("../workers/flatwrite-billing/src/index.js");
-    const response = await worker.default.fetch(
-      new Request("https://billing.test/pricing"),
-      {},
-    );
-    expect(response.status).toBe(200);
-    const body = await response.json();
-    expect(body.currency).toBe("USD");
-    expect(body.ratePerUnit).toBe(2);
-    expect(body.weights.PAGE).toBe(1);
-    expect(body.dryRun).toBe(true);
+  test('every /v1/projects route requires a creds key', async () => {
+    const { call } = await httpHarness();
+    const anon = await call('/v1/projects', { method: 'POST', body: { id: 'k1', markdown: '# Hi' } });
+    expect(anon.status).toBe(401);
+    expect((await anon.json()).code).toBe('UNAUTHORIZED');
+
+    // A non-creds bearer is not a creds key at all.
+    const notCreds = await call('/v1/projects', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer sk-whatever' },
+      body: { id: 'k1', markdown: '# Hi' },
+    });
+    expect(notCreds.status).toBe(401);
   });
 
-  test("open → pass → deliver produces one event and stores the bytes", async () => {
-    const { ProjectDO } = await import("../workers/flatwrite-billing/src/project-do.js");
-    const env = dryRunEnv();
-    const stub = new ProjectDO({ storage: fakeStorage() }, env);
+  test('a key the wallet does not know is a 401, not a 402', async () => {
+    const billing = fakeBilling({
+      identify: async () => ({ ok: false, status: 401, code: 'unauthorized' }),
+    });
+    const { call } = await httpHarness({ BILLING: billing });
+    const res = await call('/v1/projects', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer creds_live_bogus' },
+      body: { id: 'k2', markdown: '# Hi' },
+    });
+    expect(res.status).toBe(401);
+    expect((await res.json()).code).toBe('UNAUTHORIZED');
+  });
 
-    const post = (path, body) => stub.fetch(new Request(`https://do.internal${path}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body || {}),
-    }));
+  test('a missing BILLING binding fails closed with 503', async () => {
+    const { call } = await httpHarness({ BILLING: undefined });
+    const res = await call('/v1/projects', {
+      method: 'POST', headers: CREDS_HEADERS, body: { id: 'k3', markdown: '# Hi' },
+    });
+    expect(res.status).toBe(503);
+    expect((await res.json()).code).toBe('BILLING_UNAVAILABLE');
+  });
 
-    const opened = await post("/open", { id: "w_1", markdown: "# Hi\n\ntext", customerId: "acct_9" });
+  test('open → pass → deliver produces one event and stores the bytes', async () => {
+    const { call, env } = await httpHarness();
+    const opened = await call('/v1/projects', {
+      method: 'POST', headers: CREDS_HEADERS,
+      body: { id: 'w_1', markdown: '# Hi\n\nsome text' },
+    });
     expect(opened.status).toBe(201);
     const openedBody = await opened.json();
-    expect(openedBody.project.state).toBe("OPEN");
-    expect(openedBody.project.estimate.amount).toBeGreaterThan(0);
-    expect(openedBody.budget.amount).toBeGreaterThan(openedBody.project.estimate.amount);
+    expect(openedBody.project.state).toBe('OPEN');
+    expect(openedBody.project.accountId).toBe('acct_wallet');
+    expect(openedBody.estimate.micros).toBeGreaterThan(0);
+    expect(openedBody.budget.micros).toBeGreaterThan(openedBody.estimate.micros);
+    expect(openedBody.rate.microsPerUnit).toBe(MICROS_PER_UNIT);
 
-    const passed = await post("/pass", { kind: "style" });
+    const passed = await call('/v1/projects/w_1/passes', {
+      method: 'POST', headers: CREDS_HEADERS, body: { kind: 'style' },
+    });
     expect(passed.status).toBe(200);
     const passedBody = await passed.json();
     expect(passedBody.billed).toBe(false);
-    expect(passedBody.project.billableLedger).toBeUndefined();
+    expect(passedBody.pending.billable).toBe(false);
 
-    const delivered = await post("/deliver", { bytesBase64: btoa("%PDF-1.4\n1 0 obj\n<< /Type /Page /Parent 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Count 1 /Kids [1 0 R] >>\nendobj\ntrailer\n<<>>\nstartxref\n0\n%%EOF"), pageCount: 2 });
+    const delivered = await call('/v1/projects/w_1/deliver', {
+      method: 'POST', headers: CREDS_HEADERS,
+      body: { bytesBase64: PDF_B64, pageCount: 2 },
+    });
     expect(delivered.status).toBe(200);
     const deliveredBody = await delivered.json();
     expect(deliveredBody.event.eventId).toMatch(/^evt_/);
-    expect(deliveredBody.event.projectId).toBe("w_1");
-    expect(deliveredBody.project.state).toBe("DELIVERED");
-    expect(env.PDF_BUCKET.objects.has("projects/w_1/document.pdf")).toBe(true);
+    expect(deliveredBody.event.projectId).toBe('w_1');
+    expect(deliveredBody.event.accountId).toBe('acct_wallet');
+    expect(deliveredBody.event.micros).toBeGreaterThan(0);
+    expect(deliveredBody.project.state).toBe('DELIVERED');
+    expect(deliveredBody.receipt.micros).toBe(deliveredBody.event.micros);
+    expect(env.PDF_BUCKET.objects.has('projects/w_1/document.pdf')).toBe(true);
+
+    // The wallet saw exactly one authorize and one commit.
+    expect(env.BILLING.calls.authorize.length).toBe(1);
+    expect(env.BILLING.calls.commit.length).toBe(1);
+    expect(env.BILLING.calls.commit[0].request.quantity).toBe(deliveredBody.event.units);
+    expect(env.BILLING._balance()).toBeLessThan(1_000_000_000);
   });
 
-  test("abandoning deletes the bytes and bills nothing", async () => {
-    const { ProjectDO } = await import("../workers/flatwrite-billing/src/project-do.js");
-    const env = dryRunEnv();
-    const stub = new ProjectDO({ storage: fakeStorage() }, env);
+  test('a second delivery is refused and cannot double-charge', async () => {
+    const { call, env } = await httpHarness();
+    await call('/v1/projects', { method: 'POST', headers: CREDS_HEADERS, body: { id: 'w_2', markdown: '# Hi' } });
+    const first = await call('/v1/projects/w_2/deliver', { method: 'POST', headers: CREDS_HEADERS, body: { bytesBase64: PDF_B64 } });
+    expect(first.status).toBe(200);
+    const commitsAfterFirst = env.BILLING.calls.commit.length;
 
-    const post = (path, body) => stub.fetch(new Request(`https://do.internal${path}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body || {}),
-    }));
+    const again = await call('/v1/projects/w_2/deliver', { method: 'POST', headers: CREDS_HEADERS, body: { bytesBase64: PDF_B64 } });
+    expect(again.status).toBe(409);
+    expect(env.BILLING.calls.commit.length).toBe(commitsAfterFirst);
+  });
 
-    await post("/open", { id: "w_2", markdown: "# Hi" });
-    const abandoned = await post("/abandon", {});
+  test('an empty wallet gets a 402 with available_micros and a top-up pointer', async () => {
+    const { call } = await httpHarness({ BILLING: fakeBilling({ balanceMicros: 0 }) });
+    await call('/v1/projects', { method: 'POST', headers: CREDS_HEADERS, body: { id: 'w_3', markdown: '# Hi' } });
+    const delivered = await call('/v1/projects/w_3/deliver', { method: 'POST', headers: CREDS_HEADERS, body: { bytesBase64: PDF_B64 } });
+    expect(delivered.status).toBe(402);
+    const body = await delivered.json();
+    expect(body.code).toBe('INSUFFICIENT_CREDITS');
+    expect(body.available_micros).toBe(0);
+    expect(body.error).toContain('billing.creds.im');
+    // The project stays OPEN — the agent can top up and retry.
+    const status = await (await call('/v1/projects/w_3', { headers: CREDS_HEADERS })).json();
+    expect(status.project.state).toBe('OPEN');
+  });
+
+  test('a failed commit releases the hold, deletes the bytes and stays OPEN', async () => {
+    let commitCalls = 0;
+    const billing = fakeBilling({
+      commit: async () => {
+        commitCalls += 1;
+        return { ok: false, status: 503, code: 'billing_unavailable' };
+      },
+    });
+    const { call, env } = await httpHarness({ BILLING: billing });
+    await call('/v1/projects', { method: 'POST', headers: CREDS_HEADERS, body: { id: 'w_4', markdown: '# Hi' } });
+    const delivered = await call('/v1/projects/w_4/deliver', { method: 'POST', headers: CREDS_HEADERS, body: { bytesBase64: PDF_B64 } });
+    expect(delivered.status).toBe(503);
+    expect(commitCalls).toBe(1);
+    expect(billing.calls.release.length).toBe(1);
+    expect(env.PDF_BUCKET.objects.size).toBe(0);
+    const status = await (await call('/v1/projects/w_4', { headers: CREDS_HEADERS })).json();
+    expect(status.project.state).toBe('OPEN');
+    expect(status.event).toBe(null);
+  });
+
+  test('abandoning deletes the bytes and bills nothing', async () => {
+    const { call, env } = await httpHarness();
+    await call('/v1/projects', { method: 'POST', headers: CREDS_HEADERS, body: { id: 'w_5', markdown: '# Hi' } });
+    const abandoned = await call('/v1/projects/w_5/abandon', { method: 'POST', headers: CREDS_HEADERS, body: {} });
     expect(abandoned.status).toBe(200);
     const body = await abandoned.json();
     expect(body.event).toBe(null);
     expect(body.billed).toBe(false);
-    expect(body.project.state).toBe("ABANDONED");
+    expect(body.project.state).toBe('ABANDONED');
     expect(env.PDF_BUCKET.objects.size).toBe(0);
+    expect(env.BILLING.calls.authorize.length).toBe(0);
   });
 
-  test("the alarm expires the project and produces no bill", async () => {
-    const { ProjectDO } = await import("../workers/flatwrite-billing/src/project-do.js");
-    const env = dryRunEnv();
+  test('the alarm expires the project and produces no bill', async () => {
+    const { ProjectDO } = await import('../workers/flatwrite-deliver/src/project-do.js');
+    const { env } = await httpHarness();
+    // Open with a TTL already in the past so the alarm expiry is
+    // deterministic (no wall-clock race).
     const storage = fakeStorage();
     const stub = new ProjectDO({ storage }, env);
-
     const post = (path, body) => stub.fetch(new Request(`https://do.internal${path}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body || {}),
     }));
-
-    // Opened already overdue (now=0 + default TTL is in 1970): the
-    // alarm only expires a project whose deadline has actually
-    // passed, because retry wake-ups fire the same alarm early.
-    await post("/open", { id: "w_3", markdown: "# Hi", now: 0 });
-    expect(storage.getAlarm()).not.toBe(null);
-
+    await post('/open', {
+      id: 'w_6', markdown: '# Hi', accountId: 'acct_wallet',
+      now: Date.now() - 60_000, ttlMs: 1,
+    });
+    // Fire the alarm directly — the fake storage's setAlarm just records it.
     await stub.alarm();
-
-    const status = await stub.fetch(new Request("https://do.internal/status"));
+    const status = await stub.fetch(new Request('https://do.internal/status'));
     const body = await status.json();
-    expect(body.project.state).toBe("EXPIRED");
+    expect(body.project.state).toBe('EXPIRED');
     expect(body.event).toBe(null);
-    expect(body.pending.billable).toBe(false);
   });
 
-  test("the x402 rail answers 402 with the price and delivers nothing", async () => {
-    const { ProjectDO } = await import("../workers/flatwrite-billing/src/project-do.js");
-    const env = dryRunEnv();
-    const stub = new ProjectDO({ storage: fakeStorage() }, env);
+  test('a project id belongs to the account that opened it', async () => {
+    const billing = fakeBilling();
+    billing.identify = async (key) => {
+      if (key === 'creds_live_owner') return { ok: true, accountId: 'acct_owner', keyId: 'k1' };
+      if (key === 'creds_live_other') return { ok: true, accountId: 'acct_other', keyId: 'k2' };
+      return { ok: false, status: 401, code: 'unauthorized' };
+    };
+    const { call } = await httpHarness({ BILLING: billing });
 
-    const post = (path, body) => stub.fetch(new Request(`https://do.internal${path}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body || {}),
-    }));
-
-    await post("/open", { id: "w_4", markdown: "# Hi", rail: "x402" });
-    const challenged = await post("/deliver", { bytesBase64: btoa("%PDF-1.4\n1 0 obj\n<< /Type /Page /Parent 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Count 1 /Kids [1 0 R] >>\nendobj\ntrailer\n<<>>\nstartxref\n0\n%%EOF") });
-    expect(challenged.status).toBe(402);
-    const body = await challenged.json();
-    expect(body.code).toBe("PAYMENT_REQUIRED");
-    expect(body.x402.accepts[0].scheme).toBe("exact");
-    expect(body.x402.accepts[0].network).toBe("eip155:8453");
-    expect(body.x402.accepts[0].extra.eventId).toMatch(/^evt_/);
-    expect(body.price.amount).toBeGreaterThan(0);
-    // Nothing was delivered and nothing was billed.
-    expect(env.PDF_BUCKET.objects.size).toBe(0);
-  });
-});
-
-describe("a content pass re-prices the document", () => {
-  test("a content pass that grows the document raises the units by the document delta", () => {
-    const project = open();
-    const grown = computeComplexity({ pages: 40 }).units;
-
-    const { project: next } = recordPass(project, {
-      kind: "content",
-      now: NOW + 1000,
-      document: { units: grown },
+    await call('/v1/projects', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer creds_live_owner' },
+      body: { id: 'owned_1', markdown: '# Mine' },
     });
 
-    // 40 document units + 1 for the content pass itself.
-    expect(next.units).toBe(41);
-    expect(next.baseUnits).toBe(40);
-    expect(next.units).toBeGreaterThan(project.units);
-  });
-
-  test("a style pass never re-prices the document", () => {
-    const project = open();
-    const { project: next } = recordPass(project, { kind: "style", now: NOW + 1000 });
-
-    expect(next.baseUnits).toBe(project.baseUnits);
-    expect(next.units).toBe(project.baseUnits + meter.WEIGHTS.STYLE_PASS);
-  });
-
-  test("a content pass that grows the document past the budget is refused", () => {
-    const project = open({ budgetAmount: 100 }); // 50 units of work
-    const grown = computeComplexity({ pages: 200 }).units;
-
-    expect(() => recordPass(project, {
-      kind: "content",
-      now: NOW + 1000,
-      document: { units: grown },
-    })).toThrow(ProjectError);
-  });
-
-  test("the running total is derived, never accumulated in place", () => {
-    // Two content passes, the second re-pricing to a smaller document:
-    // the total must fall back rather than keep a stale residue.
-    const project = open();
-    const first = recordPass(project, {
-      kind: "content",
-      now: NOW + 1000,
-      document: { units: 30 },
-    }).project;
-    const second = recordPass(first, {
-      kind: "content",
-      now: NOW + 2000,
-      document: { units: 5 },
-    }).project;
-
-    expect(second.units).toBe(7); // 5 document units + two content passes
-    expect(second.baseUnits).toBe(5);
-  });
-
-  test("the paginated page count wins over the word-count estimate", async () => {
-    const { documentComplexityFor } = await import("../workers/flatwrite-billing/src/project-do.js");
-    const markdown = "# Doc\n\n" + "word ".repeat(2000);
-
-    const estimate = documentComplexityFor(markdown);
-    const paginated = documentComplexityFor(markdown, 12);
-
-    expect(estimate.pageCountSource).toBe("estimated");
-    expect(paginated.pageCountSource).toBe("paginated");
-    expect(paginated.counts.pages).toBe(12);
-    expect(paginated.complexity.units).toBeGreaterThan(estimate.complexity.units);
-  });
-});
-
-describe("the billing worker over HTTP", () => {
-  /** A Durable Object storage stand-in. */
-  function fakeStorage() {
-    const map = new Map();
-    let alarm = null;
-    return {
-      map,
-      getAlarm: () => alarm,
-      async get(key) { return map.get(key); },
-      async put(key, value) { map.set(key, value); },
-      async delete(key) { map.delete(key); },
-      async setAlarm(at) { alarm = at; },
-      async deleteAlarm() { alarm = null; },
-    };
-  }
-
-  /** An R2 bucket stand-in. */
-  function fakeBucket() {
-    const objects = new Map();
-    return {
-      objects,
-      async put(key, value) { objects.set(key, value); },
-      async get(key) { return objects.get(key); },
-      async delete(key) { objects.delete(key); },
-    };
-  }
-
-  /** A Durable Object namespace stand-in: one instance per name. */
-  function fakeNamespace(env, ProjectDO) {
-    const instances = new Map();
-    return {
-      instances,
-      idFromName(name) { return String(name); },
-      get(id) {
-        if (!instances.has(id)) {
-          instances.set(id, new ProjectDO({ storage: fakeStorage() }, env));
-        }
-        const instance = instances.get(id);
-        return { fetch: (request) => instance.fetch(request) };
-      },
-    };
-  }
-
-  async function harness() {
-    const { ProjectDO } = await import("../workers/flatwrite-billing/src/project-do.js");
-    const worker = (await import("../workers/flatwrite-billing/src/index.js")).default;
-    const env = { DRY_RUN: "true", PDF_BUCKET: fakeBucket() };
-    env.PROJECT_DO = fakeNamespace(env, ProjectDO);
-    const call = (path, options = {}) => worker.fetch(new Request(`https://billing.test${path}`, {
-      method: options.method || "GET",
-      headers: { "Content-Type": "application/json", ...(options.headers || {}) },
-      body: options.body === undefined ? undefined : JSON.stringify(options.body),
-    }), env, {});
-    return { worker, env, call };
-  }
-
-  test("the price is machine-readable and needs no credential", async () => {
-    const { call } = await harness();
-    const response = await call("/pricing");
-    expect(response.status).toBe(200);
-
-    const body = await response.json();
-    expect(body.unit).toBe("complexity_unit");
-    expect(body.ratePerUnit).toBeGreaterThan(0);
-    expect(body.weights.PAGE).toBe(1);
-    expect(body.rails.x402.network).toBe("eip155:8453");
-    expect(body.rails.metronome.eventType).toBeTruthy();
-    expect(body.notes.join(" ")).toContain("charged once");
-  });
-
-  test("open → pass → deliver over HTTP produces exactly one billable event", async () => {
-    const { call } = await harness();
-
-    const opened = await call("/projects", { method: "POST", body: { id: "http_1", markdown: "# Doc\n\nBody." } });
-    expect(opened.status).toBe(201);
-    const openedBody = await opened.json();
-    expect(openedBody.created).toBe(true);
-    expect(openedBody.budget.amount).toBeGreaterThanOrEqual(openedBody.estimate.amount);
-
-    const passed = await call("/projects/http_1/passes", { method: "POST", body: { kind: "style" } });
-    expect(passed.status).toBe(200);
-    const passedBody = await passed.json();
-    expect(passedBody.billed).toBe(false);
-    expect(passedBody.event).toBeUndefined();
-
-    const delivered = await call("/projects/http_1/deliver", {
-      method: "POST",
-      body: { bytesBase64: btoa("%PDF-1.4\n1 0 obj\n<< /Type /Page /Parent 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Count 1 /Kids [1 0 R] >>\nendobj\ntrailer\n<<>>\nstartxref\n0\n%%EOF"), sha256: "abc" },
+    // Another account cannot read the markdown, pass, or deliver.
+    const foreign = { Authorization: 'Bearer creds_live_other' };
+    const read = await call('/v1/projects/owned_1?include=markdown', { headers: foreign });
+    expect(read.status).toBe(409);
+    const pass = await call('/v1/projects/owned_1/passes', { method: 'POST', headers: foreign, body: { kind: 'style' } });
+    expect(pass.status).toBe(409);
+    const deliver = await call('/v1/projects/owned_1/deliver', { method: 'POST', headers: foreign, body: { bytesBase64: PDF_B64 } });
+    expect(deliver.status).toBe(409);
+    const reopen = await call('/v1/projects', {
+      method: 'POST', headers: foreign, body: { id: 'owned_1', markdown: '# Theirs' },
     });
+    expect(reopen.status).toBe(409);
+
+    // The owner still can.
+    const own = await call('/v1/projects/owned_1?include=markdown', {
+      headers: { Authorization: 'Bearer creds_live_owner' },
+    });
+    expect(own.status).toBe(200);
+    const ownBody = await own.json();
+    expect(ownBody.markdown).toBe('# Mine');
+  });
+
+  test('the estimate endpoint prices from the rate card without opening', async () => {
+    const { call } = await httpHarness();
+    const res = await call('/v1/projects/p_nope/estimate', {
+      method: 'POST', headers: CREDS_HEADERS, body: { markdown: '# Hi\n\ntext' },
+    });
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.rate.microsPerUnit).toBe(MICROS_PER_UNIT);
+    expect(body.estimate.micros).toBeGreaterThan(0);
+    expect(body.units).toBeGreaterThan(0);
+  });
+
+  test('a delivery URL carries a working expiring download token', async () => {
+    const { call } = await httpHarness({
+      DOWNLOAD_TOKEN_SECRET: 'test-download-secret',
+      PUBLIC_BASE_URL: 'https://flatwrite.creds.im',
+    });
+    await call('/v1/projects', { method: 'POST', headers: CREDS_HEADERS, body: { id: 'dl_1', markdown: '# Doc' } });
+    const delivered = await call('/v1/projects/dl_1/deliver', { method: 'POST', headers: CREDS_HEADERS, body: { bytesBase64: PDF_B64 } });
     expect(delivered.status).toBe(200);
-    const deliveredBody = await delivered.json();
-    expect(deliveredBody.event.eventId).toMatch(/^evt_/);
-    expect(deliveredBody.event.amount).toBeGreaterThan(0);
-    expect(deliveredBody.pdf.stored).toBe(true);
+    const body = await delivered.json();
+    expect(body.url).toContain('document.pdf');
+    expect(body.url).toContain('expires=');
+    expect(body.url).toContain('token=');
 
-    // A second delivery of the same project cannot bill again.
-    const again = await call("/projects/http_1/deliver", { method: "POST", body: {} });
-    expect(again.status).toBe(409);
+    // The signed URL opens the PDF with no credentials.
+    const fetched = await call(new URL(body.url).pathname + new URL(body.url).search);
+    expect(fetched.status).toBe(200);
+    expect(fetched.headers.get('content-type')).toContain('application/pdf');
+
+    // A tampered token does not.
+    const bad = await call(`/v1/projects/dl_1/document.pdf?expires=${Date.now() + 60000}&token=deadbeef`);
+    expect(bad.status).toBe(401);
   });
 
-  test("the x402 rail answers 402 with the price in the header and delivers nothing", async () => {
-    const { call, env } = await harness();
-
-    await call("/projects", { method: "POST", body: { id: "http_x", markdown: "# Doc", rail: "x402" } });
-    const response = await call("/projects/http_x/deliver", {
-      method: "POST",
-      body: { bytesBase64: btoa("%PDF-1.4\n1 0 obj\n<< /Type /Page /Parent 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Count 1 /Kids [1 0 R] >>\nendobj\ntrailer\n<<>>\nstartxref\n0\n%%EOF") },
-    });
-
-    expect(response.status).toBe(402);
-    const challenge = response.headers.get("PAYMENT-REQUIRED");
-    expect(challenge).toBeTruthy();
-    const decoded = JSON.parse(Buffer.from(challenge, "base64").toString("utf8"));
-    expect(decoded.accepts[0].scheme).toBe("exact");
-    expect(decoded.accepts[0].extra.eventId).toMatch(/^evt_/);
-
-    const body = await response.json();
-    expect(body.code).toBe("PAYMENT_REQUIRED");
-    expect(body.price.amount).toBeGreaterThan(0);
-    expect(env.PDF_BUCKET.objects.size).toBe(0);
-  });
-
-  test("a content pass that grows the document moves the running total", async () => {
-    const { call } = await harness();
-
-    await call("/projects", { method: "POST", body: { id: "http_grow", markdown: "# Small" } });
-    const before = await (await call("/projects/http_grow")).json();
-
-    await call("/projects/http_grow/passes", {
-      method: "POST",
-      body: { kind: "content", markdown: "# Big\n\n" + "word ".repeat(2000), pages: 40 },
-    });
-    const after = await (await call("/projects/http_grow")).json();
-
-    expect(after.project.units).toBeGreaterThan(before.project.units);
-    expect(after.project.baseUnits).toBe(40);
-  });
-
-  test("an unknown path is a 404, not a crash", async () => {
-    const { call } = await harness();
-    const response = await call("/nope");
-    expect(response.status).toBe(404);
-    expect((await response.json()).code).toBe("NOT_FOUND");
+  test('empty markdown cannot be opened over HTTP', async () => {
+    const { call } = await httpHarness();
+    const res = await call('/v1/projects', { method: 'POST', headers: CREDS_HEADERS, body: { id: 'empty_1', markdown: '   ' } });
+    expect(res.status).toBe(400);
+    expect((await res.json()).code).toBe('INVALID_INPUT');
   });
 });

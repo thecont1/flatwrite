@@ -26,7 +26,7 @@
  *   4. Pre-flight validate fontFamily against the bundled inventory
  *   5. Pre-flight validate the markdown URL against the allowlist
  *   6. Return a typed { ok, kind, artifacts, ... } envelope on success
- *   7. Mint a short-lived token from /mcp-token and send it as X-Mcp-Token
+ *   7. Mint a short-lived token from /v1/render/token and send it as X-Mcp-Token
  *   8. Call the executor as `t.execute(args)` — Chrome's WebMCP API
  *      uses the `execute` property on a registered tool.
  *   9. Register via `document.modelContext` (Chrome 150+ spec shape)
@@ -218,21 +218,21 @@ function sandboxWithFetchChrome149(fetchImpl) {
 }
 
 /**
- * A fakeFetch that mints a fake token on /mcp-token and otherwise
- * captures the request to /render and returns a successful render.
+ * A fakeFetch that mints a fake token on /v1/render/token and otherwise
+ * captures the request to /v1/render and returns a successful render.
  */
 function fakeFetchWithTokenMint() {
   const calls = [];
   const fakeFetch = async (url, init) => {
     const body = init && init.body ? JSON.parse(init.body) : null;
     calls.push({ url, init, body });
-    if (url.endsWith("/mcp-token")) {
+    if (url.endsWith("/v1/render/token")) {
       return fakeResponse(200, {
         token: "fake.token",
         expiresAt: Math.floor(Date.now() / 1000) + 60,
       });
     }
-    if (url.endsWith("/render")) {
+    if (url.endsWith("/v1/render")) {
       return fakeResponse(200, { head: "<style/>", body: "<h1>Hi</h1>" });
     }
     throw new Error("unexpected URL: " + url);
@@ -498,7 +498,7 @@ describe("webmcp.js — render_markdown handler", () => {
     }
   });
 
-  test("mints a token from /mcp-token and uses X-Mcp-Token (not X-Api-Key) for markdown", async () => {
+  test("mints a token from /v1/render/token and uses X-Mcp-Token (not X-Api-Key) for markdown", async () => {
     const { fakeFetch, calls } = fakeFetchWithTokenMint();
     const tools = sandboxWithFetch(fakeFetch);
     const t = findTool(tools, "render_markdown");
@@ -511,10 +511,10 @@ describe("webmcp.js — render_markdown handler", () => {
       lineHeight: 1.6,
     });
     // First call: token mint.
-    expect(calls[0].url).toContain("/mcp-token");
+    expect(calls[0].url).toContain("/v1/render/token");
     expect(calls[0].init.method).toBe("POST");
     // Second call: render with the minted token.
-    expect(calls[1].url).toBe("https://render.flatwrite.md/render");
+    expect(calls[1].url).toBe("https://flatwrite.creds.im/v1/render");
     expect(calls[1].init.method).toBe("POST");
     expect(calls[1].init.headers["Content-Type"]).toBe("application/json");
     expect(calls[1].init.headers["X-Mcp-Token"]).toBe("fake.token");
@@ -766,9 +766,9 @@ describe("manifest parity — public/.well-known/model-context.docs.json vs webm
     expect(Array.isArray(m.handlers)).toBe(true);
     expect(m.handlers.length).toBeGreaterThanOrEqual(2);
     expect(m.handlers[0].transport).toBe("streamable-http");
-    expect(m.handlers[0].url).toBe("https://mcp.flatwrite.md/mcp");
+    expect(m.handlers[0].url).toBe("https://flatwrite.creds.im/mcp");
     expect(m.handlers[1].transport).toBe("http");
-    expect(m.handlers[1].url).toBe("https://render.flatwrite.md/render");
+    expect(m.handlers[1].url).toBe("https://flatwrite.creds.im/v1/render");
   });
 
   test("apps manifest declares two tools and the app handler", () => {
@@ -776,7 +776,7 @@ describe("manifest parity — public/.well-known/model-context.docs.json vs webm
     expect(m.handler).toBeUndefined();
     expect(Array.isArray(m.handlers)).toBe(true);
     expect(m.handlers.length).toBe(1);
-    expect(m.handlers[0].url).toBe("https://render.flatwrite.md/render?surface=app");
+    expect(m.handlers[0].url).toBe("https://flatwrite.creds.im/v1/render?surface=app");
     expect(m.handlers[0].transport).toBe("http");
     expect(m.tools.length).toBe(2);
     expect(m.tools.map(t => t.name).sort()).toEqual(["list_render_options", "render_markdown"]);

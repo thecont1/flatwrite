@@ -1,0 +1,41 @@
+meta {
+  name: Record work pass (POST /v1/projects/{projectId}/passes)
+  type: http
+  seq: 4
+  tags: [projects]
+}
+
+post {
+  url: {{deliverBaseUrl}}/v1/projects/{projectId}/passes
+  body: json
+  auth: none
+}
+
+headers {
+  Content-Type: application/json
+  X-Api-Key: {{apiKey}}
+}
+
+body:json {
+  {
+    "kind": "content",
+    "markdown": "# Bruno demo\n\nA delivery project opened from the Bruno collection.\n\nSecond pass."
+  }
+}
+
+tests {
+  test("returns a pass result or a structured error", function() {
+    expect([200, 400, 401, 404, 409]).to.include(res.getStatus());
+    const body = res.getBody();
+    if (res.getStatus() === 200) {
+      expect(body).to.have.property('billed').that.equals(false);
+    } else {
+      expect(body).to.have.property('code').that.is.a('string');
+    }
+  });
+}
+
+docs {
+  Records a pass against the project budget — never a bill (billed:false).
+  Replace {projectId} with a real OPEN project id.
+}

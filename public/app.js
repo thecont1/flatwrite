@@ -6187,8 +6187,8 @@
      Morph AI Assist
      ========================================================================== */
 
-  var ASSIST_URL = "https://assist.flatwrite.md/assist";
-  var ASSIST_TOKEN_URL = "https://assist.flatwrite.md/mcp-token";
+  var ASSIST_URL = "https://flatwrite.creds.im/v1/assist";
+  var ASSIST_TOKEN_URL = "https://flatwrite.creds.im/v1/assist/token";
   var assistCachedToken = null;
   var assistInflightToken = null;
   var assistPending = null; // last successful result awaiting Accept

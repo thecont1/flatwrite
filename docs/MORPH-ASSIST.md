@@ -15,16 +15,18 @@ Worker source: `workers/flatwrite-assist/`
 
 ```bash
 cd workers/flatwrite-assist
-npx wrangler secret put API_KEY        # same public key pattern as render
-npx wrangler secret put MORPH_API_KEY  # from https://morphllm.com/dashboard/api-keys
-npx wrangler deploy
+bunx wrangler secret put API_KEY        # operator key (server-to-server)
+bunx wrangler secret put MORPH_API_KEY  # from https://morphllm.com/dashboard/api-keys
+bunx wrangler deploy
 ```
 
-DNS: `assist.flatwrite.md` is configured in `wrangler.toml` (`route.pattern`).
+DNS: `wrangler.toml` routes `flatwrite.creds.im/v1/assist*` (creds.im
+surface) and `assist.flatwrite.md/*` (legacy, kept for cutover).
 
 Optional vars:
 
-- `MORPH_BASE_URL` (default `https://api.morphllm.com/v1`)
+- `MORPH_BASE_URL` (default `https://api.morphllm.com/v1`; local
+  integration stubs it to a loopback server)
 - `MORPH_MODEL_EASY` / `MORPH_MODEL_MEDIUM` / `MORPH_MODEL_HARD`
 
 Default tiers:
@@ -37,27 +39,35 @@ Default tiers:
 
 ## Auth
 
-Mirrors `render.flatwrite.md`:
+Three paths, dispatched by surface:
 
-- **Browser:** `POST /mcp-token` (trusted Origin) → short-lived `X-Mcp-Token` (scope `assist`)
-- **Server / MCP:** `X-Api-Key` (rejected if `Origin` is present)
+- **`creds_live_…` key** (`Authorization: Bearer` or `X-Api-Key`) on the
+  `/v1/*` surface — metered through the `BILLING` service binding
+  (creds-billing `BillingRPC`): authorize with the flat estimate → run →
+  commit the actual token count (500-token fallback when usage is
+  absent), release on failure. No CORS headers for it.
+- **Browser:** `POST /v1/assist/token` (creds host) or `/mcp-token`
+  (legacy) with a trusted Origin → short-lived `X-Mcp-Token`
+  (scope `assist`), free.
+- **Server / MCP:** operator `X-Api-Key` (rejected if `Origin` is present),
+  unmetered.
 
 Trusted origins: `https://flatwrite.md`, `https://www.flatwrite.md`, `*.flatwrite.md`, localhost.
 
 ## API
 
-### `GET /health`
+### `GET /v1/assist/health` (or `/health` on the legacy host)
 
 ```json
 { "ok": true, "service": "flatwrite-assist", "morphConfigured": true }
 ```
 
-### `POST /assist`
+### `POST /v1/assist` (or `/assist` on the legacy host)
 
 ```bash
-curl -s https://assist.flatwrite.md/assist \
+curl -s https://flatwrite.creds.im/v1/assist \
   -H 'Content-Type: application/json' \
-  -H "X-Api-Key: $FLATWRITE_API_KEY" \
+  -H "Authorization: Bearer $CREDS_LIVE_KEY" \
   -d '{
     "mode": "rewrite",
     "markdown": "# Hello\n\nThis is a draft.",
@@ -74,7 +84,9 @@ Optional `selection: { start, end, text? }` — operate on a span; response incl
 - `scope` — `selection` | `document`
 - `model`, `routing`, `compacted`, `usage`, `reflex`
 
-Errors use `{ ok: false, error: { code, message, retryable } }`.
+Errors use `{ ok: false, error: { code, message, retryable } }` — billing
+failures add `available_micros` on 402s and map to `UNAUTHORIZED` /
+`FORBIDDEN` / `INSUFFICIENT_CREDITS` / `BILLING_UNAVAILABLE`.
 
 Rate limit: 10 req/min/IP (token mint and assist separately).
 
@@ -95,7 +107,10 @@ Bridge: `window.__flatwrite.assistDocument({ mode, instruction, markdown?, selec
 bun test ./test/assist.test.js
 ```
 
-Mocks Morph HTTP; no live key required.
+Mocks Morph HTTP; no live key required. For the metered path,
+`creds-billing` must run locally too — the `BILLING` service binding
+resolves through wrangler's dev registry (see
+`scripts/creds-integration.mjs`).
 
 ## Security notes
 

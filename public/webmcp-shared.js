@@ -1015,9 +1015,9 @@ export const PDF_PROJECT_TOOLS = [
         name: 'render_pdf',
         title: 'Render PDF',
         description: 'Deliver the finished PDF. This is the only billed call: the document\u2019s complexity is ' +
-            'charged once, on delivery. If you are not an account holder, the first call returns a ' +
-            'payment challenge — pay it and call again with the proof in `payment`. Call this once ' +
-            'the findings are clean; delivering a document you know is broken still costs money.',
+            'charged once, on delivery, to the caller\u2019s creds.im wallet — top up at ' +
+            'https://billing.creds.im. Call this once the findings are clean; delivering a document ' +
+            'you know is broken still costs money.',
         inputFields: [
             {
                 name: 'projectId',
@@ -1029,11 +1029,6 @@ export const PDF_PROJECT_TOOLS = [
                 name: 'markdown',
                 type: 'string',
                 description: 'Final markdown, if it changed since the last check.',
-            },
-            {
-                name: 'payment',
-                type: 'string',
-                description: 'The payment proof from a previous 402 challenge, if you are paying per request.',
             },
             {
                 name: 'filename',
@@ -1072,7 +1067,7 @@ export const REGISTERED_SURFACES = [
     { id: 'app', status: 'ready', manifestFile: '.well-known/model-context.apps.json' },
 ];
 export const HANDLER_DOCS = {
-    url: 'https://render.flatwrite.md/render',
+    url: 'https://flatwrite.creds.im/v1/render',
     transport: 'http',
     method: 'POST',
     headers: {
@@ -1080,18 +1075,19 @@ export const HANDLER_DOCS = {
         'X-Api-Key': '<server-to-server key — clients mint X-Mcp-Token instead>',
     },
     authNote: 'Browser clients mint a short-lived X-Mcp-Token from ' +
-        'https://render.flatwrite.md/mcp-token first. Server-to-server clients ' +
-        'may use X-Api-Key directly.',
+        'https://flatwrite.creds.im/v1/render/token first. Server-to-server ' +
+        'clients use `Authorization: Bearer creds_live_…` — get a key at ' +
+        'https://billing.creds.im.',
 };
 /**
  * Streamable HTTP MCP handler for the Docs surface. Exposed at
- * https://mcp.flatwrite.md/mcp and fronts the same render Worker
+ * https://flatwrite.creds.im/mcp and fronts the same render Worker
  * that the HTTP handler fronts, so a tool call here produces
  * byte-identical output to a call via the HTTP handler. Preferred
  * by MCP-aware clients (Claude, Hermes, MCP Inspector).
  */
 export const HANDLER_DOCS_MCP = {
-    url: 'https://mcp.flatwrite.md/mcp',
+    url: 'https://flatwrite.creds.im/mcp',
     transport: 'streamable-http',
     method: 'POST',
     headers: {
@@ -1099,15 +1095,16 @@ export const HANDLER_DOCS_MCP = {
         'Accept': 'application/json, text/event-stream',
     },
     authNote: 'MCP Streamable HTTP transport. Server-to-server callers (no Origin ' +
-        'header) can use X-Api-Key. Browser callers MUST mint a short-lived ' +
-        'X-Mcp-Token from https://render.flatwrite.md/mcp-token first.',
+        'header) authenticate with `Authorization: Bearer creds_live_…` from ' +
+        'https://billing.creds.im. Browser callers MUST mint a short-lived ' +
+        'X-Mcp-Token from https://flatwrite.creds.im/v1/render/token first.',
 };
 export const HANDLER_APPS = {
-    url: 'https://render.flatwrite.md/render?surface=app',
+    url: 'https://flatwrite.creds.im/v1/render?surface=app',
     transport: 'http',
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    authNote: 'Browser clients mint a short-lived X-Mcp-Token from https://render.flatwrite.md/mcp-token first. Server-to-server clients may use X-Api-Key directly.',
+    authNote: 'Browser clients mint a short-lived X-Mcp-Token from https://flatwrite.creds.im/v1/render/token first. Server-to-server clients use `Authorization: Bearer creds_live_…` from https://billing.creds.im.',
 };
 const MANIFEST_SCHEMA_URL = 'https://webmcp.org/schemas/model-context-v1.json';
 const MANIFEST_VERSION = '1.0.0';

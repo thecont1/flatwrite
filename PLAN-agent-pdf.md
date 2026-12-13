@@ -1,5 +1,7 @@
 # FlatWrite — metered agent PDF: plan
 
+> **Superseded billing note (creds.unification):** the Stripe Checkout + Metronome + x402 rails described below were replaced by the shared creds.im prepaid wallet — `flatwrite-billing` is now `flatwrite-deliver`, prices come from the creds-billing rate card, and top-ups happen at <https://billing.creds.im>. `AGENT-PDF-CONTRACT.md` is the current source of truth; this plan remains as the historical record.
+
 **Status:** in execution. Phases 0–6 are built. Phase 7 is partly done (the price endpoint, the privacy exception and the skill are in place; the ledger view and the free-app discovery surface are not). **12 Dec update:** the card rail for the showcase is built — Stripe Checkout credit packs, a signature-verified `checkout.session.completed` webhook funding a per-customer credits ledger (idempotent on the session id), and delivery spend against it (`test/stripe-checkout.test.js`, 9 tests). Live activation still needs the Stripe sandbox and Metronome workspace to be created; see `docs/buildathon-demo.md`.
 **Started:** 11 December 2026.
 **Owner:** Mahesh Shantaram.

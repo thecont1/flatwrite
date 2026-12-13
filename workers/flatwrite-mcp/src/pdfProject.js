@@ -20,14 +20,21 @@
  * The tool definitions come from the shared module, so this file and the
  * stdio server cannot drift apart: same names, same fields, same
  * descriptions. Only the transport differs — the Worker calls the render
- * and billing services over HTTPS instead of over localhost.
+ * and deliver services over HTTPS instead of over localhost.
+ *
+ * Billing runs on the shared creds.im prepaid wallet: every call to the
+ * flatwrite-deliver service carries the CALLER's creds_live_ key as
+ * `Authorization: Bearer`, and deliver authorizes/commits against it.
+ * There is no server-side billing credential and no rail selection —
+ * the wallet is the only rail.
  */
 
 import { z } from "zod";
 import { PDF_PROJECT_TOOLS } from "../../../public/webmcp-shared.js";
 
 const DEFAULT_RENDER_URL = "http://127.0.0.1:8788";
-const DEFAULT_BILLING_URL = "http://127.0.0.1:8789";
+const DEFAULT_DELIVER_URL = "https://flatwrite.creds.im";
+const TOP_UP_URL = "https://billing.creds.im";
 
 /** Build a Zod schema from a shared field spec. */
 function zodField(field) {
@@ -161,24 +168,28 @@ export function registerPdfProjectTools(server, env) {
     const e = env() || {};
     return {
       renderUrl: e.RENDER_PDF_URL || DEFAULT_RENDER_URL,
-      billingUrl: e.BILLING_URL || DEFAULT_BILLING_URL,
-      apiKey: e.BILLING_API_KEY || "",
-      customerId: e.CUSTOMER_ID || undefined,
-      rail: e.RAIL || "metronome",
+      deliverUrl: e.DELIVER_URL || DEFAULT_DELIVER_URL,
+      credsKey: e.credsKey || "",
+      authKind: e.authKind || "",
     };
   };
 
+  /** Deliver-service auth: the caller's own creds_live_ key. */
+  function deliverHeaders(cfg) {
+    return cfg.credsKey ? { Authorization: `Bearer ${cfg.credsKey}` } : {};
+  }
+
   /**
-   * Load a project (markdown + stored style) from billing. Every
+   * Load a project (markdown + stored style) from deliver. Every
    * unsuccessful status stops here — 404 keeps PROJECT_NOT_FOUND,
    * anything else surfaces instead of rendering an empty document.
    */
   async function lookupProject(cfg, projectId) {
     const res = await callService(
-      cfg.billingUrl,
-      `/projects/${encodeURIComponent(projectId)}?include=markdown${cfg.customerId ? `&customerId=${encodeURIComponent(cfg.customerId)}` : ''}`,
+      cfg.deliverUrl,
+      `/v1/projects/${encodeURIComponent(projectId)}?include=markdown`,
       undefined,
-      { "X-Api-Key": cfg.apiKey },
+      deliverHeaders(cfg),
       "GET",
     );
     if (res.status === 200) {
@@ -208,24 +219,24 @@ export function registerPdfProjectTools(server, env) {
       name,
       { title: spec.title, description: spec.description, inputSchema: zodShape(spec) },
       async (args) => {
-        /* The metered PDF service is for agents running unattended. The
-         * 60-second browser token is for the free tier, which is for
-         * humans — it must not become a free agent tier. */
-        const kind = env().authKind;
-        if (kind === "token") {
+        /* The metered PDF service bills a creds.im wallet, so it needs
+         * the caller's own creds_live_ key. The 60-second browser token
+         * is the free tier for humans — it must not become a free
+         * agent tier, and the operator key carries no wallet. */
+        const cfg = config();
+        if (cfg.authKind !== "creds" || !cfg.credsKey) {
           return errorResult(
             "ACCOUNT_REQUIRED",
-            "the metered PDF tools need an account key, not a browser token — " +
-            "the browser tier stays free for people",
+            "the metered PDF tools need a creds.im API key (creds_live_…) — " +
+            `get one at ${TOP_UP_URL}; the browser token stays free for people`,
           );
         }
-        return handler(args);
+        return handler(args, cfg);
       },
     );
   };
 
-  register("open_project", async (args) => {
-    const cfg = config();
+  register("open_project", async (args, cfg) => {
     const markdown = String(args.markdown || "");
     if (!markdown.trim()) return errorResult("INVALID_INPUT", "markdown is required");
 
@@ -238,41 +249,21 @@ export function registerPdfProjectTools(server, env) {
     }
 
     const projectId = `p_${crypto.randomUUID()}`;
-    // Budget clamp (mirrors the stdio surface): no caller budget →
-    // clamp the server default (200) down to the available balance.
-    let openBudget = args.budget;
-    if ((openBudget === undefined || openBudget === null) && cfg.customerId && cfg.customerId !== "anonymous") {
-      try {
-        const credits = await callService(
-          cfg.billingUrl,
-          `/customers/${encodeURIComponent(cfg.customerId)}/credits`,
-          undefined,
-          cfg.apiKey ? { "X-Api-Key": cfg.apiKey } : {},
-          "GET",
-        );
-        const available = Number(credits.payload && credits.payload.customer && credits.payload.customer.balanceMinor);
-        if (credits.status === 200 && Number.isFinite(available) && available > 0) {
-          openBudget = Math.min(available, 200);
-        }
-      } catch { /* fall through to the server default */ }
-    }
     const opened = await callService(
-      cfg.billingUrl,
-      "/projects",
+      cfg.deliverUrl,
+      "/v1/projects",
       {
         id: projectId,
         markdown,
         pages: layout.payload.pageCount,
-        customerId: cfg.customerId,
-        rail: cfg.rail,
-        budgetAmount: openBudget,
+        budgetAmount: args.budget,
         style: stylePatchFromArgs(args),
       },
-      cfg.apiKey ? { "X-Api-Key": cfg.apiKey } : {},
+      deliverHeaders(cfg),
     );
     if (opened.status >= 400) {
       const payload = opened.payload || {};
-      return errorResult(payload.code || "PROJECT_OPEN_FAILED", payload.error || "the project could not be opened");
+      return deliverErrorResult(payload);
     }
 
     const project = opened.payload.project || {};
@@ -293,14 +284,13 @@ export function registerPdfProjectTools(server, env) {
         pageCountSource: (opened.payload.complexity && opened.payload.complexity.pageCountSource) || "paginated",
         report: layout.payload.layout,
         findings: layout.payload.lint ? layout.payload.lint.findings : [],
-        billing: "free",
+        billing: "creds",
       },
       `Project ${projectId} opened. Iteration is free until you deliver.`,
     );
   });
 
-  register("check_pdf_layout", async (args) => {
-    const cfg = config();
+  register("check_pdf_layout", async (args, cfg) => {
     const projectId = String(args.projectId || "");
     const lookedUp = await lookupProject(cfg, projectId);
     if (!lookedUp.ok) return lookedUp.result;
@@ -313,14 +303,14 @@ export function registerPdfProjectTools(server, env) {
     // A higher `budget` on this call raises the project's work limit.
     if (Number.isFinite(Number(args.budget)) && Number(args.budget) > 0) {
       const raised = await callService(
-        cfg.billingUrl,
-        `/projects/${encodeURIComponent(projectId)}/budget`,
+        cfg.deliverUrl,
+        `/v1/projects/${encodeURIComponent(projectId)}/budget`,
         { budgetAmount: Number(args.budget) },
-        cfg.apiKey ? { "X-Api-Key": cfg.apiKey } : {},
+        deliverHeaders(cfg),
       );
       if (raised.status >= 400) {
         const payload = raised.payload || {};
-        return errorResult(payload.code || "BUDGET_FAILED", payload.error || "the budget could not be raised");
+        return deliverErrorResult(payload);
       }
     }
 
@@ -336,10 +326,10 @@ export function registerPdfProjectTools(server, env) {
     }
 
     const passed = await callService(
-      cfg.billingUrl,
-      `/projects/${encodeURIComponent(projectId)}/passes`,
+      cfg.deliverUrl,
+      `/v1/projects/${encodeURIComponent(projectId)}/passes`,
       { kind, markdown, pages: layout.payload.pageCount, style: stylePatchFromArgs(args) },
-      cfg.apiKey ? { "X-Api-Key": cfg.apiKey } : {},
+      deliverHeaders(cfg),
     );
     if (passed.status >= 400) {
       const payload = passed.payload || {};
@@ -356,7 +346,7 @@ export function registerPdfProjectTools(server, env) {
         projectId,
         report: layout.payload.layout,
         findings: layout.payload.lint ? layout.payload.lint.findings : [],
-        runningTotal: { units: pending.units, amount: pending.amount, currency: pending.currency },
+        runningTotal: { units: pending.units, micros: pending.micros, formatted: pending.formatted },
         passCount: pending.passes,
         budget: passed.payload.budget,
         billed: false,
@@ -366,8 +356,7 @@ export function registerPdfProjectTools(server, env) {
     );
   });
 
-  register("render_pdf", async (args) => {
-    const cfg = config();
+  register("render_pdf", async (args, cfg) => {
     const projectId = String(args.projectId || "");
     const lookedUp = await lookupProject(cfg, projectId);
     if (!lookedUp.ok) return lookedUp.result;
@@ -387,50 +376,26 @@ export function registerPdfProjectTools(server, env) {
     }
 
     const delivered = await callService(
-      cfg.billingUrl,
-      `/projects/${encodeURIComponent(projectId)}/deliver`,
+      cfg.deliverUrl,
+      `/v1/projects/${encodeURIComponent(projectId)}/deliver`,
       {
         bytesBase64: rendered.payload.pdfBase64,
         sha256: rendered.payload.sha256,
         pageCount: rendered.payload.pageCount,
         pages: rendered.payload.pageCount,
-        // The exact rendered revision: billing meters replacement
+        // The exact rendered revision: deliver meters replacement
         // markdown / style overrides as a pass before pricing, so a
         // concurrent project change cannot rebind this delivery.
         markdown: replacement !== undefined ? replacement : currentMarkdown,
         style: effectiveStylePatch(current.style, args),
-        payment: args.payment || undefined,
         filename: args.filename || undefined,
       },
-      cfg.apiKey ? { "X-Api-Key": cfg.apiKey } : {},
+      deliverHeaders(cfg),
     );
-
-    if (delivered.status === 402) {
-      const challenge = delivered.payload.x402 || {};
-      return {
-        isError: true,
-        content: [
-          {
-            type: "text",
-            text: `Payment required: ${JSON.stringify(challenge.accepts || [])} [PAYMENT_REQUIRED]`,
-          },
-        ],
-        structuredContent: {
-          ok: false,
-          error: {
-            code: "PAYMENT_REQUIRED",
-            message: "pay the challenge and call render_pdf again with the proof in `payment`",
-            retryable: true,
-          },
-          price: delivered.payload.price,
-          x402: challenge,
-        },
-      };
-    }
 
     if (delivered.status >= 400) {
       const payload = delivered.payload || {};
-      return errorResult(payload.code || "DELIVERY_FAILED", payload.error || "the document could not be delivered");
+      return deliverErrorResult(payload);
     }
 
     const receipt = delivered.payload.receipt || {};
@@ -447,30 +412,45 @@ export function registerPdfProjectTools(server, env) {
         findings: rendered.payload.lint ? rendered.payload.lint.findings : [],
         receipt: {
           eventId: receipt.eventId,
-          amount: receipt.amount,
-          currency: receipt.currency,
+          micros: receipt.micros,
           formatted: receipt.formatted,
           rail: delivered.payload.rail,
         },
       },
-      `Delivered ${rendered.payload.pageCount} page(s). ${receipt.billingPending ? `Billed ${receipt.formatted || receipt.amount} — usage recording pending.` : `Charged ${receipt.formatted || receipt.amount}.`}`,
+      `Delivered ${rendered.payload.pageCount} page(s). Charged ${receipt.formatted || ""}.`,
     );
   });
 
-  register("abandon_project", async (args) => {
-    const cfg = config();
+  register("abandon_project", async (args, cfg) => {
     const projectId = String(args.projectId || "");
     const abandoned = await callService(
-      cfg.billingUrl,
-      `/projects/${encodeURIComponent(projectId)}/abandon`,
+      cfg.deliverUrl,
+      `/v1/projects/${encodeURIComponent(projectId)}/abandon`,
       {},
-      cfg.apiKey ? { "X-Api-Key": cfg.apiKey } : {},
+      deliverHeaders(cfg),
     );
     if (abandoned.status === 404) return errorResult("PROJECT_NOT_FOUND", `no project ${projectId}`);
     if (abandoned.status >= 400) {
       const payload = abandoned.payload || {};
-      return errorResult(payload.code || "ABANDON_FAILED", payload.error || "the project could not be abandoned");
+      return deliverErrorResult(payload);
     }
     return okResult({ projectId, voided: true, charged: false, billed: false }, "Project abandoned. Nothing was charged.");
   });
+}
+
+/**
+ * Map a flatwrite-deliver error payload onto a tool error. The wallet's
+ * 402 (insufficient_credits) gets the top-up pointer; everything else
+ * passes its code and message through.
+ */
+function deliverErrorResult(payload) {
+  const code = payload.code || "DELIVERY_FAILED";
+  if (code === "INSUFFICIENT_CREDITS" || payload.code === "insufficient_credits") {
+    return errorResult(
+      "INSUFFICIENT_CREDITS",
+      `${payload.error || "not enough creds.im credit"} — top up at ${TOP_UP_URL}`,
+      payload.available_micros !== undefined ? { available_micros: payload.available_micros } : undefined,
+    );
+  }
+  return errorResult(code, payload.error || "the project request failed");
 }

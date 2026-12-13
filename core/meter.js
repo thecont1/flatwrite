@@ -43,15 +43,16 @@
  *      metering, it is gambling with someone else's money.
  *
  * Money model:
- *   - All amounts are INTEGER MINOR UNITS (cents for USD). No floats in
- *     the money path: `amount` is the integer that gets billed.
- *   - `ratePerUnit` is minor units per complexity unit. The same rate
- *     applies on both rails (Metronome accounts and Stripe x402
- *     anonymous agents) so the price of a project never depends on which
- *     door the agent came through.
+ *   - The billed amount is integer MICRO-USD on the caller's shared
+ *     creds.im prepaid wallet (<https://billing.creds.im>). No floats in
+ *     the money path: `quoteMicros` returns the integer that gets billed,
+ *     priced by the creds-billing rate card (`floor(units*rate + 0.5)`).
  *   - `units` is a float, because weights are fractional (0.25, 0.5).
  *     It is rounded to 6 decimal places at every step, so the breakdown
  *     always sums exactly to the total.
+ *   - The legacy minor-unit helpers (`quote`, `formatMinorAmount`,
+ *     `MIN_BILLABLE_MINOR_UNITS`) remain for the meter's own tests; the
+ *     delivery path bills micros only.
  */
 
 /**
@@ -101,9 +102,17 @@ const TERMS = Object.freeze([
 const DEFAULT_CURRENCY = 'USD';
 
 /**
- * Minimum billable amount, in minor units. A delivery that costs anything
- * at all costs at least one minor unit — the same floor x402 imposes
- * (0.01 USDC), so the two rails agree on the smallest possible charge.
+ * Micro-USD, the creds.im wallet's unit: 1 USD = 1,000,000 micros and
+ * 1 minor unit (cent) = 10,000 micros. The wallet ledger is integer
+ * micros; these helpers keep the money path float-free there too.
+ */
+const MICROS_PER_USD = 1_000_000;
+const MICROS_PER_MINOR = 10_000;
+
+/**
+ * Minimum billable amount, in minor units (legacy `quote` path only —
+ * the wallet bills integer micro-USD via `quoteMicros`, which has no
+ * floor: a nonzero charge is simply `floor(units*rate + 0.5)` micros).
  * A zero-complexity project is free.
  */
 const MIN_BILLABLE_MINOR_UNITS = 1;
@@ -205,6 +214,57 @@ function computeComplexity(input, weights) {
     .join(' + ') || '0';
 
   return { units, breakdown, formula };
+}
+
+/**
+ * Format an integer micro-USD amount as a human-readable string.
+ * Deterministic like formatMinorAmount: six decimal places of a
+ * dollar, trailing zeros trimmed but never below two places, so a
+ * cent-aligned charge still reads "$0.02" while a fractional-unit
+ * charge keeps its precision ("$0.012345").
+ */
+function formatMicrosAmount(micros, currency) {
+  const m = Math.round(toNonNegative(micros));
+  const dollars = Math.floor(m / MICROS_PER_USD);
+  const frac = m % MICROS_PER_USD;
+  const symbol = CURRENCY_SYMBOLS[currency] || `${currency} `;
+  if (frac === 0) return `${symbol}${groupThousands(dollars)}.00`;
+  let digits = String(frac).padStart(6, '0').replace(/0+$/, '');
+  if (digits.length < 2) digits = digits.padEnd(2, '0');
+  return `${symbol}${groupThousands(dollars)}.${digits}`;
+}
+
+/**
+ * Price a number of complexity units in integer micro-USD.
+ *
+ * Mirrors creds-billing's priceFor exactly — `floor(units * rate + 0.5)`
+ * — so the estimate a project shows is the charge the wallet commits.
+ *
+ * @param {number} units            - complexity units
+ * @param {number} microsPerUnit    - MICROS per complexity unit
+ * @param {object} [options]
+ * @param {string} [options.currency='USD']
+ * @returns {{ units: number, microsPerUnit: number, micros: number, currency: string, formatted: string }}
+ */
+function quoteMicros(units, microsPerUnit, options) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const currency = typeof opts.currency === 'string' && opts.currency
+    ? opts.currency
+    : DEFAULT_CURRENCY;
+
+  const unitCount = toNonNegative(units);
+  const rate = toNonNegative(microsPerUnit);
+
+  const raw = unitCount * rate;
+  const micros = raw > 0 ? Math.floor(raw + 0.5) : 0;
+
+  return {
+    units: unitCount,
+    microsPerUnit: rate,
+    micros,
+    currency,
+    formatted: formatMicrosAmount(micros, currency),
+  };
 }
 
 /**
@@ -446,12 +506,16 @@ module.exports = {
   TERMS,
   DEFAULT_CURRENCY,
   MIN_BILLABLE_MINOR_UNITS,
+  MICROS_PER_USD,
+  MICROS_PER_MINOR,
   UNIT_PRECISION,
   WORDS_PER_PAGE,
   LINES_PER_PAGE,
   computeComplexity,
   quote,
+  quoteMicros,
   formatMinorAmount,
+  formatMicrosAmount,
   estimatePages,
   countDocumentComplexity,
   roundUnits,

@@ -29,8 +29,9 @@ script:pre-request {
     const nowSeconds = Math.floor(Date.now() / 1000);
   
     if (!cached || nowSeconds >= expSeconds - 10) {
+      const tokenPath = { render: '/v1/render/token', assist: '/v1/assist/token', extract: '/v1/extract/token' }[prefix];
       const tokenRes = await bru.sendRequest({
-        url: issuerBaseUrl + '/mcp-token',
+        url: issuerBaseUrl + tokenPath,
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',

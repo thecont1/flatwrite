@@ -16,30 +16,140 @@
  */
 
 /**
- * billing-service — the billing Worker as a local HTTP service.
+ * deliver-service — the flatwrite-deliver Worker as a local HTTP service.
  *
  * The Worker is written for the Cloudflare runtime: a Durable Object per
- * project, an R2 bucket for the bytes. This adapter serves the same
- * fetch handler over plain HTTP with stand-ins for both bindings, so the
- * whole metered stack runs on a laptop:
+ * project, an R2 bucket for the bytes, and a BILLING service binding to
+ * creds-billing. This adapter serves the same fetch handler over plain
+ * HTTP with stand-ins for all three, so the whole metered stack runs on
+ * a laptop:
  *
  *   node scripts/billing-service.mjs [--port 8789]
  *
- * In production this is `wrangler deploy` in workers/flatwrite-billing;
- * the request and response shapes are identical.
+ * The BILLING stand-in is an in-memory wallet implementing the
+ * BillingRPC contract (identify/quote/authorize/commit/release) with a
+ * fixed balance — the real wallet is creds-billing, and the scripted
+ * integration test (scripts/creds-integration.mjs) runs both workers
+ * under `wrangler dev` for the authoritative check. Prices here mirror
+ * the creds-billing rate card for `flatwrite.pdf_delivery` only; they
+ * exist so the flow tests can run without the sibling repo.
  */
 
 import { createServer } from 'node:http';
-import { ProjectDO, CustomerDO, isDryRun } from '../workers/flatwrite-billing/src/project-do.js';
-import worker from '../workers/flatwrite-billing/src/index.js';
+import { ProjectDO } from '../workers/flatwrite-deliver/src/project-do.js';
+import worker from '../workers/flatwrite-deliver/src/index.js';
 
 const DEFAULT_PORT = 8789;
+
+/* Mirror of creds-billing src/pricing.js → flatwrite.pdf_delivery.
+ * Local stand-in only: production prices live exclusively in
+ * creds-billing. */
+const PDF_DELIVERY_MICROS_PER_UNIT = 20000;
+const DEFAULT_BALANCE_MICROS = 1_000_000_000; // $1,000 of test credit
+
+function pricePdfDelivery(units) {
+  const qty = Number(units);
+  if (!Number.isFinite(qty) || qty <= 0) return null;
+  return Math.floor(qty * PDF_DELIVERY_MICROS_PER_UNIT + 0.5);
+}
+
+/**
+ * An in-memory BillingRPC stand-in. Same method names and result
+ * shapes as the creds-billing WorkerEntrypoint; state is per-service
+ * instance so each test run starts funded and empty.
+ */
+function fakeBilling(env) {
+  const balanceMicros = Number(env.BILLING_BALANCE_MICROS) > 0
+    ? Number(env.BILLING_BALANCE_MICROS)
+    : DEFAULT_BALANCE_MICROS;
+  let availableMicros = balanceMicros;
+  const reservations = new Map(); // reservationId -> {accountId, estimateMicros, committed}
+  let seq = 0;
+
+  const ok = (extra = {}) => ({ ok: true, ...extra });
+  const fail = (status, code, extra = {}) => ({ ok: false, status, code, ...extra });
+
+  return {
+    /** Test hook: current spendable balance. */
+    _balance: () => availableMicros,
+
+    async identify(presentedKey) {
+      if (typeof presentedKey !== 'string' || !presentedKey.startsWith('creds_live_')) {
+        return fail(401, 'unauthorized');
+      }
+      return ok({ accountId: 'acct_local_dev', keyId: 'key_local_dev' });
+    },
+
+    async quote(service, op, quantity = 1) {
+      if (service !== 'flatwrite' || op !== 'pdf_delivery') {
+        return fail(400, 'unknown_op');
+      }
+      const micros = pricePdfDelivery(quantity);
+      if (micros === null) return fail(400, 'invalid_quantity');
+      return ok({ micros });
+    },
+
+    async authorize(presentedKey, request) {
+      if (typeof presentedKey !== 'string' || !presentedKey.startsWith('creds_live_')) {
+        return fail(401, 'unauthorized');
+      }
+      const { service, op, quantity = 1 } = request || {};
+      if (service !== 'flatwrite' || op !== 'pdf_delivery') {
+        return fail(400, 'unknown_op');
+      }
+      const estimateMicros = pricePdfDelivery(quantity);
+      if (estimateMicros === null) return fail(400, 'invalid_quantity');
+      if (estimateMicros > availableMicros) {
+        return fail(402, 'insufficient_credits', { availableMicros });
+      }
+      const reservationId = `res_local_${++seq}`;
+      reservations.set(reservationId, {
+        accountId: 'acct_local_dev',
+        estimateMicros,
+        committed: false,
+      });
+      return ok({
+        accountId: 'acct_local_dev',
+        keyId: 'key_local_dev',
+        reservationId,
+        estimateMicros,
+      });
+    },
+
+    async commit(reservationId, accountId, request) {
+      const hold = reservations.get(reservationId);
+      if (!hold || hold.accountId !== accountId) {
+        return fail(404, 'unknown_reservation');
+      }
+      if (hold.committed) {
+        return ok({ chargedMicros: hold.chargedMicros, availableMicros, duplicate: true });
+      }
+      const { service, op, quantity = 1 } = request || {};
+      if (service !== 'flatwrite' || op !== 'pdf_delivery') {
+        return fail(400, 'unknown_op');
+      }
+      const chargedMicros = pricePdfDelivery(quantity);
+      if (chargedMicros === null) return fail(400, 'invalid_quantity');
+      availableMicros = Math.max(0, availableMicros - chargedMicros);
+      hold.committed = true;
+      hold.chargedMicros = chargedMicros;
+      return ok({ chargedMicros, availableMicros, duplicate: false });
+    },
+
+    async release(reservationId, accountId) {
+      const hold = reservations.get(reservationId);
+      if (!hold || hold.accountId !== accountId) return ok({});
+      reservations.delete(reservationId);
+      return ok({});
+    },
+  };
+}
 
 /** A Durable Object storage stand-in. Alarms are real timers: one
  * replaceable timer per storage (setAlarm replaces, deleteAlarm
  * cancels), dispatched to the owning instance's alarm() — without
- * this the local adapter never expires projects, retries the
- * outbox, or purges retained PDFs. */
+ * this the local adapter never expires projects or purges retained
+ * PDFs. */
 function fakeStorage(alarmTimers) {
   const map = new Map();
   let alarm = null;
@@ -70,7 +180,7 @@ function fakeStorage(alarmTimers) {
           Promise.resolve()
             .then(() => storage._onAlarm())
             .catch((err) => {
-              process.stderr.write(`[billing] alarm failed: ${err && err.message ? err.message : err}\n`);
+              process.stderr.write(`[deliver] alarm failed: ${err && err.message ? err.message : err}\n`);
             });
         }
       }, delay);
@@ -97,7 +207,7 @@ export function createBillingService(env = {}) {
   const bucket = fakeBucket();
   const alarmTimers = new Set();
 
-  /** A Durable Object namespace stand-in for either DO class. */
+  /** A Durable Object namespace stand-in. */
   function fakeNamespace(DOClass) {
     const instances = new Map();
     return {
@@ -116,33 +226,22 @@ export function createBillingService(env = {}) {
   }
 
   const binding = fakeNamespace(ProjectDO);
-  const customerBinding = fakeNamespace(CustomerDO);
+  const billing = fakeBilling({
+    BILLING_BALANCE_MICROS: env.BILLING_BALANCE_MICROS ?? process.env.FLATWRITE_BILLING_BALANCE_MICROS,
+  });
 
-  /* Live configuration comes from the environment, so the same adapter
-   * runs the demo against a real Stripe sandbox and the tests against
-   * nothing. DRY_RUN defaults to true: a misconfigured start must not
-   * move money. */
+  /* Local configuration comes from the environment; the BILLING
+   * stand-in is always present so the metered path runs without the
+   * sibling creds-billing repo. `env` may still override BILLING with
+   * a different fake. */
   const runtimeEnv = {
-    DRY_RUN: process.env.FLATWRITE_DRY_RUN ?? "true",
-    METRONOME_API_TOKEN: process.env.METRONOME_API_TOKEN,
-    METRONOME_BASE_URL: process.env.METRONOME_BASE_URL,
-    METRONOME_BILLABLE_METRIC_ID: process.env.METRONOME_BILLABLE_METRIC_ID,
-    METRONOME_EVENT_TYPE: process.env.METRONOME_EVENT_TYPE,
-    METRONOME_CUSTOMERS: process.env.METRONOME_CUSTOMERS,
-    STRIPE_SECRET_KEY: process.env.STRIPE_SECRET_KEY,
-    STRIPE_WEBHOOK_SECRET: process.env.STRIPE_WEBHOOK_SECRET,
-    STRIPE_CHECKOUT_SUCCESS_URL: process.env.STRIPE_CHECKOUT_SUCCESS_URL,
-    STRIPE_CHECKOUT_CANCEL_URL: process.env.STRIPE_CHECKOUT_CANCEL_URL,
-    ALLOW_OPEN_API: process.env.FLATWRITE_ALLOW_OPEN_API,
-    ALLOW_UNSIGNED_WEBHOOKS: process.env.FLATWRITE_ALLOW_UNSIGNED_WEBHOOKS,
-    DOWNLOAD_TOKEN_SECRET: process.env.FLATWRITE_DOWNLOAD_TOKEN_SECRET,
-    X402_DEPOSIT_ADDRESS: process.env.X402_DEPOSIT_ADDRESS,
-    RATE_PER_UNIT_MINOR: process.env.RATE_PER_UNIT_MINOR,
     CURRENCY: process.env.CURRENCY,
-    API_KEY: process.env.FLATWRITE_BILLING_API_KEY,
+    DOWNLOAD_TOKEN_SECRET: process.env.FLATWRITE_DOWNLOAD_TOKEN_SECRET,
+    API_KEY: process.env.FLATWRITE_API_KEY,
+    PDF_RETENTION_MS: process.env.PDF_RETENTION_MS,
     PDF_BUCKET: bucket,
     PROJECT_DO: binding,
-    CUSTOMER_DO: customerBinding,
+    BILLING: billing,
     ...env,
   };
 
@@ -163,15 +262,10 @@ export function createBillingService(env = {}) {
     try {
       const response = await worker.fetch(request, runtimeEnv, {});
       const payload = Buffer.from(await response.arrayBuffer());
-      // The money paths log here so the presenter (and a judge reading
-      // over their shoulder) can SEE the webhook land and the balance
-      // move, not just trust that it did.
-      if (
-        url.pathname.startsWith('/webhooks/')
-        || url.pathname.startsWith('/checkout')
-        || url.pathname.startsWith('/customers/')
-      ) {
-        process.stdout.write(`[billing] ${req.method} ${url.pathname} -> ${response.status}\n`);
+      // The money paths log here so a presenter can SEE the charge
+      // land, not just trust that it did.
+      if (url.pathname.includes('/deliver')) {
+        process.stdout.write(`[deliver] ${req.method} ${url.pathname} -> ${response.status}\n`);
       }
       const headers = {};
       response.headers.forEach((value, key) => { headers[key] = value; });
@@ -197,35 +291,13 @@ if (invokedDirectly) {
   const portArg = process.argv.indexOf('--port');
   const port = portArg !== -1 ? Number(process.argv[portArg + 1]) : DEFAULT_PORT;
   const server = createBillingService();
-  // Fail closed at startup, not per request: a live local service with
-  // no API key is an unauthenticated billing endpoint on whatever
-  // network this machine is on (conference Wi-Fi, say). Dry-run or an
-  // explicit FLATWRITE_ALLOW_OPEN_API=true opt-in may start open.
-  const live = !isDryRun(server.runtimeEnv);
-  if (live && !server.runtimeEnv.API_KEY && server.runtimeEnv.ALLOW_OPEN_API !== 'true') {
-    process.stderr.write(
-      'refusing to start live without FLATWRITE_BILLING_API_KEY '
-      + '(set it, or set FLATWRITE_ALLOW_OPEN_API=true for an explicitly open local run)\n',
-    );
-    process.exit(1);
-  }
-  // Live without a Metronome token would deliver PDFs whose usage
-  // events can never be ingested: receipts would read "Charged" while
-  // nothing is billed. Refuse to start instead.
-  if (live && !server.runtimeEnv.METRONOME_API_TOKEN) {
-    process.stderr.write(
-      'refusing to start live without METRONOME_API_TOKEN '
-      + '(the account rail meters every delivery; set it, or run DRY_RUN for the local demo)\n',
-    );
-    process.exit(1);
-  }
   // Loopback only: the MCP tools and the presenter are on this machine.
   server.listen(port, '127.0.0.1', () => {
     // The artifact URL the MCP tool hands back points here unless the
     // deployment publishes one of its own.
     server.runtimeEnv.PUBLIC_BASE_URL = process.env.PUBLIC_BASE_URL || `http://127.0.0.1:${port}`;
     process.stdout.write(
-      `flatwrite billing service listening on http://127.0.0.1:${port} (${live ? 'LIVE — Stripe/Metronome' : 'DRY_RUN'})\n`,
+      `flatwrite deliver service listening on http://127.0.0.1:${port} (local wallet stand-in)\n`,
     );
   });
 }

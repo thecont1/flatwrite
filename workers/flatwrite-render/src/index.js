@@ -21,9 +21,16 @@ import {
   constantTimeEqual,
   sign,
 } from '../../../public/webmcp-shared.js';
+import {
+  presentedCredsKey,
+  authorizeOp,
+  commitOp,
+  releaseHold,
+  BillingError,
+} from '../../creds-billing.js';
 
 /**
- * Cloudflare Worker: render.flatwrite.md
+ * Cloudflare Worker: render.flatwrite.md / flatwrite.creds.im/v1/render
  *
  * JSON-first façade in front of the canonical /api/render handler on
  * flatwrite.md. Optional YAML mode preserved for backward compatibility.
@@ -31,26 +38,30 @@ import {
  *   - POST application/json  → forwards body to /api/render, returns { head, body }
  *   - POST text/yaml         → parses YAML, fetches `url`, builds JSON, forwards
  *   - POST /mcp-token        → mints a short-lived HMAC-signed token for
- *                               browser-side WebMCP clients. Validates Origin
- *                               against a trusted-origin allowlist and
- *                               rate-limits per IP.
+ *                               browser-side WebMCP clients (legacy host).
+ *                               On flatwrite.creds.im the same mint lives at
+ *                               POST /v1/render/token.
  *   - OPTIONS                → 204 with CORS headers (only when Origin
  *                               is on the trusted-origin allowlist)
  *
  * Auth model:
- *   - X-Api-Key  — long-lived key, server-to-server only. Rejected if
- *                   the request carries an Origin header. Used by the
- *                   README curl examples, the MCP stdio server, the
- *                   MCP Streamable HTTP server, and the WebMCP Worker
- *                   when called via the MCP tools. Set via
- *                   `wrangler secret put API_KEY`.
+ *   - creds_live_ key (Bearer or X-Api-Key) — creds.im surface only;
+ *     metered through the BILLING service binding (authorize → work →
+ *     commit on success / release on failure).
+ *   - X-Api-Key  — long-lived operator key, server-to-server only.
+ *                   Rejected if the request carries an Origin header.
+ *                   Used by the README curl examples, the MCP stdio
+ *                   server, the MCP Streamable HTTP server, and the
+ *                   WebMCP Worker when called via the MCP tools. Set
+ *                   via `wrangler secret put API_KEY`.
  *   - X-Mcp-Token — short-lived HMAC token (60s default). Browser-safe.
  *                    Used by the WebMCP page-side script (public/webmcp.js)
  *                    which cannot safely embed the long-lived key. The
  *                    Worker validates the token and replaces it with
  *                    the upstream X-Api-Key before forwarding to
  *                    /api/render. Tokens are minted by POST /mcp-token
- *                    and scoped to "mcp".
+ *                    (or /v1/render/token on the creds.im host) and
+ *                    scoped to "mcp".
  *
  * CORS:
  *   - Allowlisted origins get a single-value Access-Control-Allow-Origin
@@ -174,15 +185,20 @@ function isBrowserRequest(req) {
 }
 
 /**
- * Authenticate a request. Two paths:
+ * Authenticate a request. Three paths on the creds.im surface, two on
+ * the legacy flatwrite.md surface:
  *   - X-Mcp-Token — short-lived HMAC, accepted from any caller
  *     (browser or server). The Worker validates the signature
  *     against env.API_KEY.
- *   - X-Api-Key — long-lived key, accepted only from non-browser
- *     callers (no Origin header). Browser callers must use
- *     X-Mcp-Token.
+ *   - creds_live_ key — `Authorization: Bearer` or `X-Api-Key`,
+ *     metered through the BILLING service binding. Origin is not
+ *     policed for it (no ACAO is emitted, so browsers cannot read
+ *     the response anyway).
+ *   - X-Api-Key — the operator's long-lived key, accepted only from
+ *     non-browser callers (no Origin header). Server-to-server only.
+ * `opts.creds` enables the creds_live_ path (the /v1/* surface).
  */
-async function authenticateRequest(req, env) {
+async function authenticateRequest(req, env, opts = {}) {
   if (!env.API_KEY) {
     return { ok: false, status: 500, body: { error: 'Worker misconfigured', code: 'MISCONFIGURED' } };
   }
@@ -196,6 +212,13 @@ async function authenticateRequest(req, env) {
       status: 401,
       body: { error: 'Invalid or expired token', code: 'INVALID_TOKEN', detail: v.reason },
     };
+  }
+  // Creds.im key — metered through creds-billing. Checked before the
+  // browser-Origin gate: creds keys are server-side credentials and
+  // Origin is deliberately not policed for them.
+  if (opts.creds) {
+    const credsKey = presentedCredsKey(req);
+    if (credsKey) return { ok: true, kind: 'creds', key: credsKey };
   }
   // Long-lived key — server-to-server only.
   if (isBrowserRequest(req)) {
@@ -234,14 +257,32 @@ function preflightHeaders(cors, requested) {
   };
 }
 
-async function handleRender(req, env) {
+// Map a BillingError onto this worker's flat { error, code } shape.
+function billingErrorResponse(err, cors = {}) {
+  const status = err instanceof BillingError ? err.status : 503;
+  const code = err instanceof BillingError ? err.code : 'billing_unavailable';
+  const body = {
+    error: err instanceof BillingError ? err.detail : 'creds.im billing is unavailable — retry shortly.',
+    code: code === 'unauthorized' ? 'UNAUTHORIZED' : code === 'forbidden' ? 'FORBIDDEN' : code === 'insufficient_credits' ? 'INSUFFICIENT_CREDITS' : 'BILLING_UNAVAILABLE',
+  };
+  if (err instanceof BillingError && err.extra && err.extra.available_micros !== undefined) {
+    body.available_micros = err.extra.available_micros;
+  }
+  return jsonResponse(status, body, cors);
+}
+
+async function handleRender(req, env, opts = {}) {
   const method = req.method.toUpperCase();
   if (method !== 'POST') {
     return jsonResponse(405, { error: 'POST only', code: 'METHOD_NOT_ALLOWED' });
   }
 
-  const cors = corsFor(req);
-  const auth = await authenticateRequest(req, env);
+  // CORS is offered only to the browser token path. Creds keys are
+  // server-side credentials: no ACAO is emitted for them, so a browser
+  // cannot read a creds-keyed response even from a trusted origin.
+  const credsAttempt = Boolean(presentedCredsKey(req));
+  const cors = credsAttempt ? {} : corsFor(req);
+  const auth = await authenticateRequest(req, env, opts);
   if (!auth.ok) return jsonResponse(auth.status, auth.body, cors);
 
   if (!env.INTERNAL_RENDER_KEY) {
@@ -333,15 +374,30 @@ async function handleRender(req, env) {
     }, cors);
   }
 
+  // Metered path: a creds_live_ key reserves its estimate before the
+  // work and settles it after. Token and operator callers never touch
+  // BILLING.
+  let hold = null;
+  if (auth.kind === 'creds') {
+    try {
+      hold = await authorizeOp(env, auth.key, 'render', 1);
+    } catch (e) {
+      return billingErrorResponse(e, cors);
+    }
+  }
+
   // Sign request with HMAC and delegate to /api/render. The Worker is
   // the single auth gate — we always sign with the internal HMAC key,
   // and the upstream never sees the caller's X-Api-Key or X-Mcp-Token.
+  // UPSTREAM_RENDER_URL exists for local integration runs; production
+  // leaves it unset and always reaches the canonical flatwrite.md host.
+  const upstreamUrl = env.UPSTREAM_RENDER_URL || 'https://flatwrite.md/api/render';
   const timestamp = Math.floor(Date.now() / 1000);
   const signature = await sign(env.INTERNAL_RENDER_KEY, timestamp + '.POST./api/render');
 
   let upstream;
   try {
-    upstream = await fetch('https://flatwrite.md/api/render', {
+    upstream = await fetch(upstreamUrl, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -351,11 +407,25 @@ async function handleRender(req, env) {
       body: JSON.stringify(forwardBody),
     });
   } catch (e) {
+    if (hold) await releaseHold(env, hold);
     return jsonResponse(502, {
       error: 'Failed to reach upstream render service',
       code: 'UPSTREAM_UNREACHABLE',
       detail: e.message,
     }, cors);
+  }
+
+  // Settle the hold: commit on a successful render, release on any
+  // failure. The commit is awaited before any release for the same
+  // hold; a commit that did not land releases the reservation so the
+  // estimate is not held for its TTL.
+  if (hold) {
+    if (upstream.ok) {
+      const committed = await commitOp(env, hold, 'render', 1);
+      if (!committed || committed.ok !== true) await releaseHold(env, hold);
+    } else {
+      await releaseHold(env, hold);
+    }
   }
 
   const forwardedHeaders = pickForwardedHeaders(upstream);
@@ -421,10 +491,24 @@ async function handleMintToken(req, env) {
   return jsonResponse(200, { token, expiresAt: exp, scope: 'mcp' }, cors);
 }
 
+/**
+ * Which public surface a request arrived on. The worker answers its
+ * legacy paths on *.flatwrite.md hosts and the creds.im paths on
+ * flatwrite.creds.im; dev hosts (localhost, workers.dev, previews)
+ * serve both so local tooling can exercise either.
+ */
+function surfaceFor(url) {
+  const host = url.hostname.toLowerCase();
+  if (host === 'flatwrite.creds.im') return 'creds';
+  if (host === 'render.flatwrite.md' || host.endsWith('.flatwrite.md')) return 'legacy';
+  return 'dev';
+}
+
 export default {
   async fetch(req, env) {
     const url = new URL(req.url);
     const method = req.method.toUpperCase();
+    const surface = surfaceFor(url);
 
     // CORS preflight — only emit headers for trusted origins, and
     // never advertise X-Api-Key to browsers.
@@ -434,10 +518,34 @@ export default {
       return new Response(null, { status: 204, headers: preflightHeaders(cors, requested) });
     }
 
-    if (url.pathname === '/mcp-token') {
-      return handleMintToken(req, env);
+    if (surface === 'creds') {
+      if (url.pathname === '/v1/render/token') {
+        return handleMintToken(req, env);
+      }
+      if (url.pathname === '/v1/render') {
+        return handleRender(req, env, { creds: true });
+      }
+      return jsonResponse(404, { error: 'Not Found', code: 'NOT_FOUND' });
     }
 
+    if (surface === 'legacy') {
+      if (url.pathname === '/mcp-token') {
+        return handleMintToken(req, env);
+      }
+      if (url.pathname === '/render' || url.pathname === '/' || url.pathname === '') {
+        return handleRender(req, env);
+      }
+      return jsonResponse(404, { error: 'Not Found', code: 'NOT_FOUND' });
+    }
+
+    // Dev surface: both path families, so wrangler dev and the local
+    // integration harness can reach the creds paths on localhost.
+    if (url.pathname === '/v1/render/token' || url.pathname === '/mcp-token') {
+      return handleMintToken(req, env);
+    }
+    if (url.pathname === '/v1/render') {
+      return handleRender(req, env, { creds: true });
+    }
     if (url.pathname === '/render' || url.pathname === '/' || url.pathname === '') {
       return handleRender(req, env);
     }

@@ -1,0 +1,32 @@
+meta {
+  name: Download delivered PDF (GET /v1/projects/{projectId}/document.pdf)
+  type: http
+  seq: 7
+  tags: [projects]
+}
+
+get {
+  url: {{deliverBaseUrl}}/v1/projects/{projectId}/document.pdf
+  body: none
+  auth: none
+}
+
+headers {
+  X-Api-Key: {{apiKey}}
+}
+
+tests {
+  test("returns PDF bytes or a structured error", function() {
+    expect([200, 401, 404]).to.include(res.getStatus());
+    if (res.getStatus() === 200) {
+      expect(res.getHeader('content-type') || '').to.include('application/pdf');
+    }
+  });
+}
+
+docs {
+  The artifact URL handed back by delivery. Authorised by the owning
+  creds.im key or by the expiring token/expires query params baked into the
+  signed URL — replace {projectId} and add ?expires=…&token=… for the
+  browser path.
+}

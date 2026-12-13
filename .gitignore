@@ -34,3 +34,6 @@ bruno/*/environments/Local.bru
 bruno/.openapi-import/
 bruno/results/
 bruno/*/results.xml
+
+# verification logs (bun test, integration runs, screenshots)
+.logs/

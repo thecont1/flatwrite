@@ -217,13 +217,14 @@ const call = async (name, args) => (await tools.get(name).handler(args)).structu
 
 beforeAll(async () => {
   renderServer = createRenderService();
-  billingServer = createBillingService({ API_KEY: "", DRY_RUN: "true" });
+  billingServer = createBillingService({});
   await new Promise((r) => renderServer.listen(0, r));
   await new Promise((r) => billingServer.listen(0, r));
   const server = fakeServer();
   registerPdfProjectTools(server, {
     renderUrl: `http://127.0.0.1:${renderServer.address().port}`,
-    billingUrl: `http://127.0.0.1:${billingServer.address().port}`,
+    deliverUrl: `http://127.0.0.1:${billingServer.address().port}`,
+    credsKey: "creds_live_eval",
   });
   tools = server.tools;
 });
@@ -265,7 +266,7 @@ async function runArm({ raw, mode }) {
     findings: lastCheck.findings || [],
     codes: [...new Set((lastCheck.findings || []).map((f) => f.code))],
     initialCodes: [...new Set((first.findings || []).map((f) => f.code))],
-    amount: delivered.receipt.amount,
+    micros: delivered.receipt.micros,
     pages: delivered.artifact.pages,
     passes: lastCheck.passCount ?? 0,
     params,
@@ -280,10 +281,10 @@ function record(name, naive, skill) {
     `[skill-eval] ${name}\n` +
     `  naive: score=${score(naive)} lintErrors=${naive.findings.filter((f) => f.severity === "error").length} ` +
     `warnings=${naive.findings.filter((f) => f.severity !== "error").length} structural=[${naive.structural.found.join(", ")}] ` +
-    `pages=${naive.pages} amount=${naive.amount} codes=[${naive.codes.join(",")}] initial=[${naive.initialCodes.join(",")}]\n` +
+    `pages=${naive.pages} micros=${naive.micros} codes=[${naive.codes.join(",")}] initial=[${naive.initialCodes.join(",")}]\n` +
     `  skill: score=${score(skill)} lintErrors=${skill.findings.filter((f) => f.severity === "error").length} ` +
     `warnings=${skill.findings.filter((f) => f.severity !== "error").length} structural=[${skill.structural.found.join(", ")}] ` +
-    `pages=${skill.pages} amount=${skill.amount} passes=${skill.passes} codes=[${skill.codes.join(",")}] initial=[${skill.initialCodes.join(",")}]`
+    `pages=${skill.pages} micros=${skill.micros} passes=${skill.passes} codes=[${skill.codes.join(",")}] initial=[${skill.initialCodes.join(",")}]`
   );
 }
 
@@ -313,7 +314,9 @@ describe("skill eval: naive vs SKILL.md loop", () => {
     record("letter", naive, skill);
     expect(skill.structural.defects).toBe(0);
     expect(score(skill)).toBeLessThan(score(naive));
-    expect(skill.amount).toBeLessThanOrEqual(naive.amount + 8);
+    // Tolerances were 8 minor units under the old rail; the wallet is
+    // micros, so the same bound is 80,000 micros.
+    expect(skill.micros).toBeLessThanOrEqual(naive.micros + 80000);
   }, 60000);
 
   test("ledger: tab pseudo-table over two pages", async () => {
@@ -341,6 +344,6 @@ describe("skill eval: naive vs SKILL.md loop", () => {
     const skill = await runArm({ raw, mode: "skill" });
     record("control", naive, skill);
     expect(score(naive)).toBe(score(skill));
-    expect(Math.abs(skill.amount - naive.amount)).toBeLessThanOrEqual(8);
+    expect(Math.abs(skill.micros - naive.micros)).toBeLessThanOrEqual(80000);
   }, 60000);
 });

@@ -1,5 +1,7 @@
 # Make it Count demo — runbook and one-pager
 
+> **Superseded (creds.unification):** the Stripe sandbox + Metronome setup below describes the pre-unification rails. Billing now runs on the shared creds.im wallet (`flatwrite-deliver` + creds-billing); see `AGENT-PDF-CONTRACT.md` for the current contract. Kept as the historical demo record.
+
 FlatWrite metered agent PDF. Localhost demo: Playwright render service +
 billing service on the presenter's machine, MCP over stdio, Stripe
 sandbox + Metronome workspace as the only remote dependencies.

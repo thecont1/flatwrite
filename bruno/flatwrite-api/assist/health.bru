@@ -1,12 +1,12 @@
 meta {
-  name: Assist health (GET /health)
+  name: Assist health (GET /v1/assist/health)
   type: http
   seq: 3
   tags: [assist, health]
 }
 
 get {
-  url: {{assistBaseUrl}}/health
+  url: {{assistBaseUrl}}/v1/assist/health
   body: none
   auth: none
 }

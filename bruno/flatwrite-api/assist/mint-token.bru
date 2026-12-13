@@ -1,12 +1,12 @@
 meta {
-  name: Mint Assist browser token (POST /mcp-token)
+  name: Mint Assist browser token (POST /v1/assist/token)
   type: http
   seq: 2
   tags: [assist, auth]
 }
 
 post {
-  url: {{assistBaseUrl}}/mcp-token
+  url: {{assistBaseUrl}}/v1/assist/token
   body: none
   auth: none
 }

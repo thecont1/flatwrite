@@ -6,13 +6,13 @@
   "status": "ready",
   "handlers": [
     {
-      "url": "https://render.flatwrite.md/render?surface=app",
+      "url": "https://flatwrite.creds.im/v1/render?surface=app",
       "transport": "http",
       "method": "POST",
       "headers": {
         "Content-Type": "application/json"
       },
-      "authNote": "Browser clients mint a short-lived X-Mcp-Token from https://render.flatwrite.md/mcp-token first. Server-to-server clients may use X-Api-Key directly."
+      "authNote": "Browser clients mint a short-lived X-Mcp-Token from https://flatwrite.creds.im/v1/render/token first. Server-to-server clients use `Authorization: Bearer creds_live_…` from https://billing.creds.im."
     }
   ],
   "tools": [

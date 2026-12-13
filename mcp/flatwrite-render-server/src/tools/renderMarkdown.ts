@@ -18,7 +18,7 @@
  * MCP tool: render_markdown
  *
  * Renders raw markdown into FlatWrite-styled HTML <head> and <body>
- * fragments by POSTing to the public `https://render.flatwrite.md/render`
+ * fragments by POSTing to the public `https://flatwrite.creds.im/v1/render`
  * endpoint.
  *
  * The input schema mirrors the editor's design controls — same field

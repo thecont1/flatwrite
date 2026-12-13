@@ -14,7 +14,7 @@
  * a valid Commercial License Agreement is required. Contact: sales@flatwrite.md
  */
 // Auto-generated from mcpShared.ts by build-manifest.mjs — do not edit.
-// @version 1784569877
+// @version 1797191410
 // Tool definitions for WebMCP registerTool() calls. webmcp.js imports
 // these and binds execute handlers to each tool by name.
 
@@ -988,7 +988,9 @@ export const DOC_TOOLS = [
           "description": "Optional selection text (defaults to markdown.slice(start, end))."
         }
       },
-      "required": ["markdown"]
+      "required": [
+        "markdown"
+      ]
     },
     "outputSchema": {
       "type": "object",

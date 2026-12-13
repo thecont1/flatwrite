@@ -19,7 +19,7 @@
 // Cloudflare Worker that exposes the FlatWrite render tools over MCP's
 // Streamable HTTP transport. Same set of tools as the stdio server
 // (mcp/flatwrite-render-server): render_markdown and
-// render_markdown_from_url. Fronts the public render.flatwrite.md
+// render_markdown_from_url. Fronts the public flatwrite.creds.im
 // Worker, so a tool call here produces byte-identical output to the
 // stdio server, the public HTTP API, and the WebMCP page-side tool.
 //
@@ -32,7 +32,7 @@
 //     "mcpServers": {
 //       "flatwrite-render": {
 //         "type": "streamable-http",
-//         "url": "https://mcp.flatwrite.md/mcp"
+//         "url": "https://flatwrite.creds.im/mcp"
 //       }
 //     }
 //   }
@@ -57,6 +57,7 @@ import {
   ALLOWED_SURFACE_MODES,
 } from "../../../public/webmcp-shared.js";
 import { registerPdfProjectTools } from "./pdfProject.js";
+import { presentedCredsKey } from "../../creds-billing.js";
 
 // Origins allowed to call this Worker over the browser-side path
 // (Streamable HTTP from a browser tab, not a server-to-server MCP
@@ -67,6 +68,7 @@ import { registerPdfProjectTools } from "./pdfProject.js";
 const TRUSTED_ORIGINS = new Set([
   "https://flatwrite.md",
   "https://www.flatwrite.md",
+  "https://flatwrite.creds.im",
   // *.flatwrite.md via suffix match (Cloudflare Workers lack native
   // wildcard support; we check the suffix in corsFor()).
 ]);
@@ -138,8 +140,8 @@ function corsFor(req) {
  * Preflight headers. The Allow-Headers list is restricted to
  * browser-safe headers — X-Api-Key is intentionally absent since
  * the long-lived key is server-to-server only. Browser callers use
- * X-Mcp-Token (the public Worker at render.flatwrite.md mints those
- * via /mcp-token; the token is bound to a short TTL and an Origin
+ * X-Mcp-Token (the public Worker at flatwrite.creds.im mints those
+ * via /v1/render/token; the token is bound to a short TTL and an Origin
  * check, then verified by HMAC).
  */
 function preflightHeaders(cors, requested) {
@@ -166,14 +168,20 @@ function isBrowserRequest(req) {
   return Boolean(req.headers.get("Origin"));
 }
 
-// Outbound call to render.flatwrite.md — Workers fetch supports this.
-async function callUpstream(upstreamUrl, apiKey, body) {
+// Outbound call to the render worker. A creds_live_ caller's key is
+// forwarded verbatim as `Authorization: Bearer` so the render worker
+// meters THAT key — this worker never bills for render calls itself.
+// Token and operator callers keep the shared operator key upstream.
+async function callUpstream(upstreamUrl, auth, body) {
+  const headers = { "Content-Type": "application/json" };
+  if (auth && auth.kind === "creds" && auth.key) {
+    headers["Authorization"] = `Bearer ${auth.key}`;
+  } else {
+    headers["X-Api-Key"] = auth && auth.apiKey ? auth.apiKey : "";
+  }
   const resp = await fetch(upstreamUrl, {
     method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "X-Api-Key": apiKey,
-    },
+    headers,
     body: JSON.stringify(body),
   });
   const text = await resp.text();
@@ -208,8 +216,12 @@ function isErrorResult(message) {
  */
 function createMcpServer(requestEnv) {
   const env = requestEnv || {};
-  const upstreamRenderUrl = env.UPSTREAM_RENDER_URL || "https://render.flatwrite.md/render";
-  const upstreamApiKey = env.API_KEY || "";
+  const upstreamRenderUrl = env.UPSTREAM_RENDER_URL || "https://flatwrite.creds.im/v1/render";
+  // Upstream auth: a creds caller's own key is forwarded so render
+  // meters it; everyone else rides the operator key (unmetered).
+  const upstreamAuth = env.authKind === "creds" && env.credsKey
+    ? { kind: "creds", key: env.credsKey }
+    : { kind: env.authKind || "key", apiKey: env.API_KEY || "" };
   const server = new McpServer({ name: "flatwrite-render", version: "0.2.0" });
 
   server.registerTool(
@@ -227,7 +239,7 @@ function createMcpServer(requestEnv) {
       }
       const body = buildRawMarkdownBody(markdown, { fontFamily, ...style });
       try {
-        const result = await callUpstream(upstreamRenderUrl, upstreamApiKey, body);
+        const result = await callUpstream(upstreamRenderUrl, upstreamAuth, body);
         return { structuredContent: result };
       } catch (e) {
         return isErrorResult(sanitizeDetail(e.message || e));
@@ -254,7 +266,7 @@ function createMcpServer(requestEnv) {
       }
       const body = buildRemoteMarkdownBody(urlCheck.url, { fontFamily, ...style });
       try {
-        const result = await callUpstream(upstreamRenderUrl, upstreamApiKey, body);
+        const result = await callUpstream(upstreamRenderUrl, upstreamAuth, body);
         return { structuredContent: result };
       } catch (e) {
         return isErrorResult(sanitizeDetail(e.message || e));
@@ -279,12 +291,17 @@ function createMcpServer(requestEnv) {
  *     (Both Workers share env.API_KEY; either can mint, either can
  *     verify. The token is bound to scope "mcp" so a token minted
  *     for a different scope — if we add one later — won't work here.)
- *   - X-Api-Key — long-lived key, server-to-server only. Rejected
+ *   - X-Api-Key — long-lived operator key, server-to-server only. Rejected
  *     from any caller that carries an Origin header.
+ *   - creds_live_ key — `Authorization: Bearer` or `X-Api-Key`, a
+ *     creds.im account key. NOT metered here: the worker forwards it
+ *     to the render upstream, which does the billing. It also unlocks
+ *     the metered PDF project tools (flatwrite-deliver bills them).
  *
  * Browser callers (those with an Origin header) MUST use X-Mcp-Token.
  * The page-side script (public/webmcp.js) gets a fresh token by
- * calling the public render Worker's /mcp-token endpoint.
+ * calling the render Worker's /v1/render/token (or /mcp-token on the
+ * legacy host).
  */
 async function authenticateRequest(req, env) {
   if (!env.API_KEY) {
@@ -301,6 +318,10 @@ async function authenticateRequest(req, env) {
       body: { error: "Invalid or expired token", code: "INVALID_TOKEN", detail: v.reason },
     };
   }
+  // Creds.im key — server-side credential; Origin is not policed and
+  // no ACAO is emitted for it (see the fetch handler).
+  const credsKey = presentedCredsKey(req);
+  if (credsKey) return { ok: true, kind: "creds", key: credsKey };
   // Long-lived key — server-to-server only.
   if (isBrowserRequest(req)) {
     return {
@@ -338,8 +359,12 @@ export default {
       );
     }
 
-    // Auth — rejects X-Api-Key from browser callers.
-    const cors = corsFor(req);
+    // Auth — rejects X-Api-Key from browser callers. A presented
+    // creds_live_ key suppresses CORS entirely: creds keys are
+    // server-side credentials and browsers must not read their
+    // responses (same rule as the render/assist/extract workers).
+    const credsAttempt = Boolean(presentedCredsKey(req));
+    const cors = credsAttempt ? {} : corsFor(req);
     const auth = await authenticateRequest(req, env);
     if (!auth.ok) {
       return new Response(
@@ -366,7 +391,7 @@ export default {
     // the metered PDF tools must not be reachable with the short-lived,
     // origin-minted browser token. A browser session is the free tier,
     // and the free tier is for humans.
-    const mcp = createMcpServer({ ...env, authKind: auth.kind });
+    const mcp = createMcpServer({ ...env, authKind: auth.kind, credsKey: auth.key });
 
     try {
       await mcp.connect(transport);

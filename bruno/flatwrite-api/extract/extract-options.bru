@@ -1,12 +1,12 @@
 meta {
-  name: Extract CORS preflight (OPTIONS /extract)
+  name: Extract CORS preflight (OPTIONS /v1/extract)
   type: http
   seq: 2
   tags: [extract, cors]
 }
 
 options {
-  url: {{extractBaseUrl}}/extract
+  url: {{extractBaseUrl}}/v1/extract
   body: none
   auth: none
 }

@@ -1,0 +1,43 @@
+meta {
+  name: Estimate delivery price (POST /v1/projects/{id}/estimate)
+  type: http
+  seq: 2
+  tags: [projects]
+}
+
+post {
+  url: {{deliverBaseUrl}}/v1/projects/{projectId}/estimate
+  body: json
+  auth: none
+}
+
+headers {
+  Content-Type: application/json
+  X-Api-Key: {{apiKey}}
+}
+
+body:json {
+  {
+    "markdown": "# Estimate demo\n\nA short document used to price delivery.",
+    "pages": 2
+  }
+}
+
+tests {
+  test("status is 200", function() {
+    expect(res.getStatus()).to.equal(200);
+  });
+  test("response carries a non-binding quote", function() {
+    const body = res.getBody();
+    expect(body).to.have.property('estimate').that.is.an('object');
+    expect(body.estimate).to.have.property('micros').that.is.a('number');
+    expect(body).to.have.property('rate').that.is.an('object');
+    expect(body).to.have.property('pageCountSource');
+  });
+}
+
+docs {
+  Cheap non-binding quote for a document — identify only, nothing is
+  reserved or charged. The price comes from the creds-billing rate card.
+  Replace {projectId} with any id-shaped string; no project is opened.
+}

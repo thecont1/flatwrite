@@ -29,8 +29,9 @@ script:pre-request {
     const nowSeconds = Math.floor(Date.now() / 1000);
   
     if (!cached || nowSeconds >= expSeconds - 10) {
+      const tokenPath = { render: '/v1/render/token', assist: '/v1/assist/token', extract: '/v1/extract/token' }[prefix];
       const tokenRes = await bru.sendRequest({
-        url: issuerBaseUrl + '/mcp-token',
+        url: issuerBaseUrl + tokenPath,
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -71,8 +72,11 @@ script:pre-request {
 }
 
 docs {
-  FlatWrite's HTTP surface. Server-to-server requests use X-Api-Key.
-  Browser-auth examples mint host-specific short-lived X-Mcp-Token values
-  in the collection-level pre-request script because Assist tokens use scope
-  `assist`, while Render and Extract tokens use scope `mcp`.
+  FlatWrite's HTTP surface on flatwrite.creds.im. Metered endpoints take a
+  creds_live_ key (accepted in X-Api-Key or Authorization: Bearer) and spend
+  the account's prepaid wallet; the operator key and minted X-Mcp-Token
+  browser tokens are unmetered. Browser-auth examples mint host-specific
+  short-lived X-Mcp-Token values in the collection-level pre-request script
+  because Assist tokens use scope `assist`, while Render and Extract tokens
+  use scope `mcp`.
 }

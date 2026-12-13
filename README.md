@@ -60,11 +60,16 @@ FlatWrite also exposes renderer, conversion, sharing, assist, and MCP interfaces
 - [docs/MORPH-ASSIST.md](./docs/MORPH-ASSIST.md) — AI-assist service
 
 ```bash
-curl -X POST https://render.flatwrite.md/render \
+curl -X POST https://flatwrite.creds.im/v1/render \
   -H 'Content-Type: application/json' \
-  -H 'X-Api-Key: ***' \
+  -H 'Authorization: Bearer creds_live_***' \
   -d '{"markdown":"# Hello, FlatWrite"}'
 ```
+
+Metered endpoints bill the caller's prepaid [creds.im](https://billing.creds.im)
+wallet — get a `creds_live_…` key there. Browser clients on flatwrite.md use a
+short-lived `X-Mcp-Token` minted by each service's `/v1/*/token` endpoint
+instead; those calls are free.
 
 ### Producing a PDF from an agent
 

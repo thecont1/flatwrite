@@ -1,12 +1,12 @@
 meta {
-  name: Render CORS preflight (OPTIONS /render)
+  name: Render CORS preflight (OPTIONS /v1/render)
   type: http
   seq: 2
   tags: [render, cors]
 }
 
 options {
-  url: {{renderBaseUrl}}/render
+  url: {{renderBaseUrl}}/v1/render
   body: none
   auth: none
 }

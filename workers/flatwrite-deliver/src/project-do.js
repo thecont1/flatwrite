@@ -1,0 +1,1199 @@
+/**
+ * flatwrite.md - Minimalist Markdown Editor
+ *
+ * Copyright (C) 2026 Mahesh Shantaram
+ * Sole Proprietary Owner. All Rights Reserved.
+ *
+ * This file is part of flatwrite.md.
+ * flatwrite.md is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as published
+ * by the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * For commercial, closed-source embedding, and SaaS deployment exemptions,
+ * a valid Commercial License Agreement is required. Contact: sales@flatwrite.md
+ */
+
+/**
+ * flatwrite-deliver — project Durable Objects.
+ *
+ * Why a Durable Object and not KV or D1:
+ *
+ *   A project's ledger is read-modify-write: open, record a pass, deliver,
+ *   abandon. KV's eventual consistency makes a lost update possible, and
+ *   D1 has no per-project single writer. The object id IS the project id,
+ *   so there is exactly one writer for a project's ledger at a time.
+ *
+ * The rules of the ledger live in core/project.js as pure functions.
+ * This file is the storage, the single writer, and the creds.im wallet
+ * boundary.
+ *
+ * Billing model: there is exactly one billable moment — delivery. The
+ * price comes from the creds-billing rate card (never local math), the
+ * wallet is debited through the BILLING service binding
+ * (authorize → store → commit, release on any failure), and an
+ * abandoned or expired project is charged nothing.
+ */
+
+import projectCore from '../../../core/project.js';
+import meter from '../../../core/meter.js';
+import {
+  quoteOp,
+  authorizeOp,
+  commitOp,
+  releaseHold,
+  BillingError,
+} from '../../creds-billing.js';
+
+const {
+  STATES,
+  DEFAULT_TTL_MS,
+  DEFAULT_RENDERER_VERSION,
+  ProjectError,
+  openProject,
+  recordPass,
+  raiseBudget,
+  deliverProject,
+  abandonProject,
+  expireProject,
+  isExpired,
+  pendingUsage,
+  getBillableEvent,
+  billableEventId,
+} = projectCore;
+
+const { computeComplexity, countDocumentComplexity, estimatePages, roundUnits, WEIGHTS } = meter;
+const { quoteMicros, formatMicrosAmount } = meter;
+
+/** Storage keys. */
+const KEY_PROJECT = 'project';
+const KEY_PDF = 'pdf';
+
+/** The creds-billing op every delivery settles under. */
+const BILLING_OP = 'pdf_delivery';
+
+/**
+ * One Durable Object per project. The object id is the project id, so
+ * there is exactly one writer for a project's ledger.
+ */
+export class ProjectDO {
+  constructor(state, env) {
+    this.state = state;
+    this.env = env || {};
+    // Mutations are serialized through this queue. Cloudflare's input
+    // gates do not serialize awaits on external I/O (the wallet RPC, R2),
+    // so without this an in-flight delivery can overwrite a concurrent
+    // abandonment (and vice versa) with a stale snapshot. In the local
+    // stand-in there are no gates at all. One instance serves one
+    // project, so an in-object queue is the whole lock.
+    this._queue = Promise.resolve();
+  }
+
+  /** Run `fn` after every previously queued mutation has settled. */
+  _serialized(fn) {
+    const run = this._queue.then(() => fn());
+    this._queue = run.then(() => undefined, () => undefined);
+    return run;
+  }
+
+  /** Delivered-PDF retention: purge bytes (and markdown) after this long. */
+  retentionMs() {
+    const n = Number(this.env.PDF_RETENTION_MS);
+    return Number.isFinite(n) && n > 0 ? n : 24 * 60 * 60 * 1000;
+  }
+
+  /**
+   * Arm the single DO alarm at the earliest moment anything is due:
+   * project expiry (OPEN), delivered-PDF retention (DELIVERED), or a
+   * failed PDF cleanup on a terminal project. One alarm slot, several
+   * deadlines — always the minimum.
+   */
+  async scheduleNextAlarm(project) {
+    const candidates = [];
+    const now = Date.now();
+    if (project.state === STATES.OPEN) {
+      candidates.push(Number(project.expiresAt));
+    }
+    if (project.state === STATES.DELIVERED && project.deliveredAt) {
+      // Only arm retention while there is something to purge; after
+      // the purge the deadline is in the past and would loop forever.
+      if (project.markdown || (await this.state.storage.get(KEY_PDF))) {
+        candidates.push(Number(project.deliveredAt) + this.retentionMs());
+      }
+    }
+    if (
+      (project.state === STATES.ABANDONED || project.state === STATES.EXPIRED)
+      && (await this.state.storage.get(KEY_PDF))
+    ) {
+      candidates.push(now + 60000);
+    }
+    if (candidates.length) {
+      await this.state.storage.setAlarm(Math.min(...candidates));
+    }
+  }
+
+  /**
+   * Release a crashed delivery's wallet hold, if one is recorded on
+   * the project. Best-effort: an unreleased reservation expires on its
+   * own TTL, so a billing outage here must never block a state change.
+   */
+  async releaseDeliveryHold(project) {
+    const hold = project && project.deliveryHold;
+    if (!hold || !hold.reservationId || !hold.accountId) return;
+    await releaseHold(this.env, hold);
+  }
+
+  /**
+   * Projects opened before the shared-wallet cutover carry minor-unit
+   * rates and no micros budget — every money comparison against them
+   * would silently pass. Fail closed on any mutation; reads still work.
+   */
+  walletEraGuard(project) {
+    if (
+      project
+      && (!Number.isFinite(project.rate && project.rate.microsPerUnit)
+        || !Number.isFinite(project.budget && project.budget.micros))
+    ) {
+      return jsonResponse(409, {
+        error: 'project predates the shared wallet — open a new project',
+        code: 'ILLEGAL_TRANSITION',
+      });
+    }
+    return null;
+  }
+
+  /**
+   * Validate and decode the PDF bytes a delivery must carry. Returns
+   * the decoded bytes, or a ready-to-return error Response. A delivery
+   * must never commit a wallet charge for bytes nobody can open, and
+   * must never store bytes that are not a readable PDF.
+   */
+  decodePdfBody(body) {
+    if (!this.env.PDF_BUCKET) {
+      return jsonResponse(503, {
+        error: 'PDF_BUCKET is not configured',
+        code: 'NOT_CONFIGURED',
+      });
+    }
+    if (typeof (body && body.bytesBase64) !== 'string' || !body.bytesBase64.length) {
+      return jsonResponse(400, {
+        error: 'deliver requires PDF bytes (bytesBase64)',
+        code: 'INVALID_INPUT',
+      });
+    }
+    let bytes;
+    try {
+      bytes = base64ToBytes(body.bytesBase64);
+    } catch {
+      return jsonResponse(400, {
+        error: 'bytesBase64 is not valid base64',
+        code: 'INVALID_INPUT',
+      });
+    }
+    // Structure, not just magic: a versioned header plus the end
+    // markers in the tail. A truncated stream that merely begins
+    // with %PDF must not settle payment or be stored as the artifact.
+    const head = bytes && bytes.byteLength >= 8
+      ? String.fromCharCode(...bytes.slice(0, 8))
+      : '';
+    if (!bytes || !/^%PDF-\d\.\d/.test(head)) {
+      return jsonResponse(400, {
+        error: 'deliver requires a nonempty PDF (%PDF-x.y header)',
+        code: 'INVALID_INPUT',
+      });
+    }
+    const tailStart = Math.max(0, bytes.byteLength - 2048);
+    const tail = new TextDecoder().decode(bytes.subarray(tailStart));
+    if (!tail.includes('%%EOF') || !tail.includes('startxref')) {
+      return jsonResponse(400, {
+        error: 'deliver requires a complete PDF (missing %%EOF/startxref end marker)',
+        code: 'INVALID_INPUT',
+      });
+    }
+    // Structure, not just markers: a readable page tree must be
+    // present (/Type/Page dicts or a /Count). End markers alone
+    // qualify a file no reader can open, and an unmeasurable page
+    // count would force the bill back onto caller-declared pages.
+    // Supported PDFs are those exposing page structure uncompressed
+    // — every pipeline-rendered PDF does.
+    if (countPdfPages(bytes) === 0) {
+      return jsonResponse(400, {
+        error: 'deliver requires a readable PDF (no readable page structure; page dicts must be present uncompressed)',
+        code: 'INVALID_INPUT',
+      });
+    }
+    return bytes;
+  }
+
+  /* ── storage helpers ─────────────────────────────────────────────── */
+
+  async load() {
+    return (await this.state.storage.get(KEY_PROJECT)) || null;
+  }
+
+  async save(project) {
+    await this.state.storage.put(KEY_PROJECT, project);
+  }
+
+  /** The R2 key of a project's delivered bytes. */
+  r2Key(projectId) {
+    return `projects/${projectId}/document.pdf`;
+  }
+
+  /* ── HTTP surface (called by the worker, and by tests) ───────────── */
+
+  async fetch(request) {
+    const url = new URL(request.url);
+    const action = url.pathname.replace(/^\/+|\/+$/g, '') || 'status';
+
+    // Every action runs inside the mutation queue: reads included,
+    // because a read that races a delivery (status during abandon)
+    // is exactly the stale-snapshot class this lock exists to kill.
+    return this._serialized(async () => {
+      try {
+        switch (action) {
+          case 'open':
+            return await this.handleOpen(request);
+          case 'pass':
+            return await this.handlePass(request);
+          case 'budget':
+            return await this.handleBudget(request);
+          case 'deliver':
+            return await this.handleDeliver(request);
+          case 'abandon':
+            return await this.handleAbandon(request);
+          case 'status':
+            return await this.handleStatus(request);
+          case 'document':
+            return await this.handleDocument();
+          default:
+            return jsonResponse(404, { error: 'unknown action', code: 'NOT_FOUND' });
+        }
+      } catch (err) {
+        if (err instanceof BillingError) {
+          const body = {
+            error: err.detail,
+            code: billingWireCode(err.code),
+          };
+          if (err.extra && err.extra.available_micros !== undefined && err.extra.available_micros !== null) {
+            body.available_micros = err.extra.available_micros;
+          }
+          return jsonResponse(err.status, body);
+        }
+        if (err instanceof ProjectError) {
+          return jsonResponse(statusForCode(err.code), {
+            error: err.message,
+            code: err.code,
+          });
+        }
+        return jsonResponse(500, {
+          error: String((err && err.message) || err),
+          code: 'INTERNAL_ERROR',
+        });
+      }
+    });
+  }
+
+  /* ── actions ─────────────────────────────────────────────────────── */
+
+  async handleOpen(request) {
+    const body = await readJson(request);
+    const projectId = String(body.id || '').trim();
+    if (!projectId) {
+      return jsonResponse(400, { error: 'id is required', code: 'INVALID_INPUT' });
+    }
+    // The id becomes a DO name, an R2 key and a Content-Disposition
+    // filename. Restricting it to a portable ASCII charset at open
+    // keeps every downstream sink safe by construction (a CR/LF or
+    // non-ASCII id previously 500'd the paid document route).
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(projectId)) {
+      return jsonResponse(400, {
+        error: 'id must be 1-128 chars of letters, digits, dot, underscore or hyphen, starting with a letter or digit',
+        code: 'INVALID_INPUT',
+      });
+    }
+    const callerAccountId = typeof body.accountId === 'string' && body.accountId.trim()
+      ? body.accountId.trim()
+      : undefined;
+
+    const existing = await this.load();
+    if (existing) {
+      // Ownership is bound at open: an id created by one account can
+      // never be adopted by another. Without this check, re-opening
+      // an id returned the first account's project — markdown and
+      // all — and its delivery spent the first account's wallet.
+      if (ownershipConflict(existing.accountId, callerAccountId)) {
+        return jsonResponse(409, {
+          error: 'project id belongs to a different account',
+          code: 'PROJECT_OWNERSHIP_CONFLICT',
+        });
+      }
+      if (existing.state === STATES.OPEN) {
+        // Idempotent open: the same project id returns the same quote.
+        // Repair a missing expiry alarm first: if the original alarm
+        // write failed after the save, this retry is the only chance
+        // to re-arm it before the project outlives its TTL forever.
+        try {
+          await this.state.storage.setAlarm(existing.expiresAt);
+        } catch {
+          // Best-effort repair: the project is still readable, and the
+          // next idempotent open tries again.
+        }
+        return jsonResponse(200, { project: summarise(existing), created: false });
+      }
+      return jsonResponse(409, {
+        error: `project ${projectId} is ${existing.state}`,
+        code: 'ILLEGAL_TRANSITION',
+      });
+    }
+
+    const markdown = typeof body.markdown === 'string' ? body.markdown : '';
+    if (!markdown.trim()) {
+      // An empty document meters to $0.00: a free, legal delivery is
+      // a billing edge agents must not be able to drive. The MCP
+      // tools already refuse empty markdown; the HTTP API matches.
+      return jsonResponse(400, {
+        error: 'markdown is required (empty documents cannot be opened)',
+        code: 'INVALID_INPUT',
+      });
+    }
+    const currency = this.env.CURRENCY || 'USD';
+
+    const { counts, complexity, pageCountSource } = documentComplexityFor(markdown, body.pages);
+
+    // The price comes from the creds-billing rate card — never local
+    // math. quote(1 unit) yields the card's micros-per-unit rate; the
+    // project's own quote is then the same floor(units*rate+0.5)
+    // formula the wallet's priceFor applies, so the estimate shown
+    // here is the charge the commit will make.
+    const microsPerUnit = await quoteOp(this.env, BILLING_OP, 1);
+    const priced = quoteMicros(complexity.units, microsPerUnit, { currency });
+
+    // One canonical account id, trimmed once, used for the ledger
+    // lookup, the stored project, and every later spend — a raw
+    // " acct_x " must not gate against one ledger and spend from another.
+    const accountId = typeof body.accountId === 'string' && body.accountId.trim()
+      ? body.accountId.trim()
+      : 'anonymous';
+
+    const now = Number.isFinite(Number(body.now)) ? Number(body.now) : Date.now();
+    const ttlMs = Number.isFinite(Number(body.ttlMs)) ? Number(body.ttlMs) : undefined;
+
+    const project = {
+      ...openProject({
+        id: projectId,
+        markdown,
+        quote: priced,
+        now,
+        ttlMs,
+        accountId,
+        rail: 'creds',
+        rendererVersion: body.rendererVersion,
+        budgetAmount: body.budgetAmount,
+        style: body.style,
+      }),
+      pageCountSource,
+    };
+
+    // Arm the TTL before saving: the alarm IS the TTL, and an alarm
+    // for a project that failed to save is a harmless no-op on load,
+    // while a saved OPEN project with no alarm never expires.
+    try {
+      await this.state.storage.setAlarm(project.expiresAt);
+      await this.save(project);
+    } catch (err) {
+      throw err;
+    }
+
+    return jsonResponse(201, {
+      project: summarise(project),
+      created: true,
+      rate: project.rate,
+      estimate: project.estimate,
+      budget: project.budget,
+      complexity: {
+        units: complexity.units,
+        breakdown: complexity.breakdown,
+        formula: complexity.formula,
+        counts,
+        pageCountSource,
+      },
+    });
+  }
+
+  async handlePass(request) {
+    const body = await readJson(request);
+    const project = await this.load();
+    if (!project) {
+      return jsonResponse(404, { error: 'no such project', code: 'NOT_FOUND' });
+    }
+    const ownership = mutationOwnershipResponse(project, body);
+    if (ownership) return ownership;
+    const era = this.walletEraGuard(project);
+    if (era) return era;
+
+    const now = Number.isFinite(Number(body.now)) ? Number(body.now) : Date.now();
+    const markdown = typeof body.markdown === 'string' ? body.markdown : project.markdown;
+
+    // A CONTENT pass re-prices the document from its new complexity, so a
+    // document that grows during iteration costs what it now is rather
+    // than what it was when the project opened.
+    const { complexity } = documentComplexityFor(markdown, body.pages);
+    const result = recordPass(project, {
+      kind: body.kind,
+      now,
+      document: { units: complexity.units },
+      style: body.style,
+    });
+    const next = { ...result.project, markdown };
+    await this.save(next);
+
+    return jsonResponse(200, {
+      project: summarise(next),
+      pending: pendingUsage(next),
+      budget: result.project.budget,
+      // A pass is never a bill. This is here so the invariant is visible
+      // in the response, not just in the rules.
+      billed: false,
+    });
+  }
+
+  async handleBudget(request) {
+    const body = await readJson(request);
+    const project = await this.load();
+    if (!project) {
+      return jsonResponse(404, { error: 'no such project', code: 'NOT_FOUND' });
+    }
+    const ownership = mutationOwnershipResponse(project, body);
+    if (ownership) return ownership;
+    const era = this.walletEraGuard(project);
+    if (era) return era;
+    // Raising the budget is a customer-side cap change only — the
+    // wallet is never held for the project lifetime (creds reservations
+    // live minutes, projects live a day), so there is nothing to
+    // reserve here. The charge happens once, at delivery.
+    const now = Number.isFinite(Number(body.now)) ? Number(body.now) : Date.now();
+    const next = raiseBudget(project, { budgetAmount: body.budgetAmount, now });
+    await this.save(next);
+    return jsonResponse(200, { project: summarise(next), budget: next.budget });
+  }
+
+  async handleDeliver(request) {
+    const body = await readJson(request);
+    let project = await this.load();
+    if (!project) {
+      return jsonResponse(404, { error: 'no such project', code: 'NOT_FOUND' });
+    }
+
+    // State guard BEFORE any side effect. deliverProject() rejects a
+    // non-OPEN project, and checking here keeps a second delivery from
+    // reaching the wallet at all.
+    if (project.state !== STATES.OPEN) {
+      return jsonResponse(409, {
+        error: `project is ${project.state}`,
+        code: 'ILLEGAL_TRANSITION',
+      });
+    }
+    const ownership = mutationOwnershipResponse(project, body);
+    if (ownership) return ownership;
+    const era = this.walletEraGuard(project);
+    if (era) return era;
+
+    // Validate the transition inputs BEFORE any metering or storage:
+    // deliverProject would reject renderedAt=-1, but only after money
+    // moved. Same for the budget invariant below.
+    if (
+      body.renderedAt != null
+      && (!Number.isFinite(Number(body.renderedAt)) || Number(body.renderedAt) < 0)
+    ) {
+      return jsonResponse(400, {
+        error: 'renderedAt must be a non-negative epoch millisecond number',
+        code: 'INVALID_INPUT',
+      });
+    }
+
+    const now = Number.isFinite(Number(body.now)) ? Number(body.now) : Date.now();
+    if (isExpired(project, now)) {
+      return jsonResponse(410, { error: 'project has expired', code: 'PROJECT_EXPIRED' });
+    }
+
+    // ── validate and measure the artifact FIRST ──────────────────────
+    // Decoding precedes every delivery-time revision save: a rejected
+    // payload must not persist replacement markdown or a pass. The
+    // measured page count (always readable — decodePdfBody rejects
+    // PDFs without readable page structure) is the page term for the
+    // passes below and for the final price; declared pages are never
+    // the bill's basis.
+    const decoded = this.decodePdfBody(body);
+    if (decoded instanceof Response) return decoded;
+    const validatedBytes = decoded;
+    const measuredSha256 = await sha256Hex(decoded);
+    const measuredPages = countPdfPages(decoded);
+
+    // Replacement markdown is metered HERE, at the billing boundary,
+    // whatever the caller did: delivering different (e.g. larger)
+    // content than the last checked revision records a content pass
+    // and re-prices from the new document before any price or wallet
+    // call is made. Identical markdown adds no pass.
+    if (typeof body.markdown === 'string' && body.markdown !== project.markdown) {
+      const { complexity } = documentComplexityFor(body.markdown, measuredPages);
+      let passed;
+      try {
+        passed = recordPass(project, {
+          kind: 'content',
+          now,
+          document: { units: complexity.units },
+          style: body.style,
+        });
+      } catch (err) {
+        if (err instanceof ProjectError) {
+          return jsonResponse(statusForCode(err.code), {
+            error: err.message,
+            code: err.code,
+          });
+        }
+        throw err;
+      }
+      project = { ...passed.project, markdown: body.markdown };
+      await this.save(project);
+    } else if (
+      body.style
+      && typeof body.style === 'object'
+      && !Array.isArray(body.style)
+      && Object.entries(body.style).some(
+        ([key, value]) => value !== undefined && (!project.style || project.style[key] !== value),
+      )
+    ) {
+      // A style override at delivery with unchanged content: record a
+      // style pass re-priced from THIS layout (its authoritative page
+      // count), so the billed style is the delivered style. Repeating
+      // the already-effective style adds no pass.
+      const { complexity } = documentComplexityFor(project.markdown, measuredPages);
+      try {
+        const passed = recordPass(project, {
+          kind: 'style',
+          now,
+          document: { units: complexity.units },
+          style: body.style,
+        });
+        project = passed.project;
+        await this.save(project);
+      } catch (err) {
+        if (err instanceof ProjectError) {
+          return jsonResponse(statusForCode(err.code), {
+            error: err.message,
+            code: err.code,
+          });
+        }
+        throw err;
+      }
+    }
+    // ── measured re-price (safety net) ───────────────────────────────
+    // The passes above already priced from the measured count; this
+    // delta adjustment covers any path that did not (and keeps the
+    // base honest if the branches above change). It touches only the
+    // document base — passes keep their weights.
+    if (measuredPages > 0) {
+      const { complexity } = documentComplexityFor(project.markdown, measuredPages);
+      if (complexity.units !== project.baseUnits) {
+        const ledger = project.pendingLedger.slice();
+        if (ledger.length) {
+          const last = ledger.length - 1;
+          ledger[last] = { ...ledger[last], documentUnits: complexity.units };
+        }
+        project = {
+          ...project,
+          baseUnits: complexity.units,
+          units: roundUnits(project.units + (complexity.units - project.baseUnits)),
+          pages: measuredPages,
+          pageCountSource: 'measured',
+          pendingLedger: ledger,
+        };
+      }
+    }
+
+    const units = project.units;
+
+    // ── the budget cap, against the wallet's own price ───────────────
+    // The estimate is quoted fresh from the rate card: the cap must be
+    // checked against what the commit will actually charge, not the
+    // rate snapshot the project opened with (the card can be re-priced
+    // between open and deliver).
+    const authoritativeMicros = units > 0 ? await quoteOp(this.env, BILLING_OP, units) : 0;
+    if (authoritativeMicros > project.budget.micros) {
+      return jsonResponse(402, {
+        error: 'the metered total exceeds the budget',
+        code: 'BUDGET_EXCEEDED',
+        budget: project.budget,
+        micros: authoritativeMicros,
+        formatted: formatMicrosAmount(authoritativeMicros, project.rate.currency),
+      });
+    }
+    // Refresh the rate snapshot to the card's current rate so the
+    // billable transition below prices what the wallet will charge.
+    const currentMicrosPerUnit = await quoteOp(this.env, BILLING_OP, 1);
+    if (currentMicrosPerUnit !== project.rate.microsPerUnit) {
+      project = {
+        ...project,
+        rate: { microsPerUnit: currentMicrosPerUnit, currency: project.rate.currency },
+      };
+    }
+
+    // ── admit: reserve the estimate on the caller's wallet ───────────
+    // The worker injects the caller's creds_live_ key as billingKey.
+    // A hold surviving from a crashed earlier attempt is reused, so a
+    // retry commits the SAME reservation — creds commits are idempotent
+    // on reservationId, which is what makes a lost response safe. The
+    // hold lives on this project's own record, so it can only ever be
+    // this project's reservation.
+    const billingKey = typeof body.billingKey === 'string' ? body.billingKey : '';
+    if (!billingKey) {
+      return jsonResponse(400, {
+        error: 'deliver requires the caller billing key (billingKey)',
+        code: 'INVALID_INPUT',
+      });
+    }
+    let hold = project.deliveryHold || null;
+    if (!hold || !hold.reservationId || !hold.accountId) {
+      hold = await authorizeOp(this.env, billingKey, BILLING_OP, units);
+      project = {
+        ...project,
+        deliveryHold: {
+          reservationId: hold.reservationId,
+          accountId: hold.accountId,
+          units,
+          at: now,
+        },
+      };
+      await this.save(project);
+    }
+
+    // ── the bytes ────────────────────────────────────────────────────
+    const key = this.r2Key(project.id);
+    const bytes = validatedBytes;
+    const pdfMeta = {
+      key,
+      stored: false,
+      size: bytes.byteLength,
+      // Measured server-side over the stored bytes. A caller-supplied
+      // sha256/pageCount is never recorded: assertions are not
+      // measurements, and the receipt's determinism claim rests on
+      // this being computed here.
+      sha256: measuredSha256,
+      pageCount: measuredPages > 0
+        ? measuredPages
+        : (Number.isFinite(Number(body.pageCount)) ? Number(body.pageCount) : null),
+    };
+    // Cleanup intent BEFORE the bucket write: if this isolate dies
+    // between the two writes, the deterministic key is already
+    // recorded, so terminal cleanup can always find the object.
+    await this.state.storage.put(KEY_PDF, pdfMeta);
+    await this.env.PDF_BUCKET.put(key, bytes, {
+      httpMetadata: { contentType: 'application/pdf' },
+      customMetadata: {
+        projectId: project.id,
+        eventId: billableEventId(project.id, project.rendererVersion),
+        units: String(project.units),
+      },
+    });
+    pdfMeta.stored = true;
+    await this.state.storage.put(KEY_PDF, pdfMeta);
+
+    // ── the billable transition ──────────────────────────────────────
+    // Computed (pure) but NOT yet persisted: the wallet commit must
+    // land before the project may read DELIVERED, or a failed commit
+    // would hand out a free PDF.
+    const result = deliverProject(project, {
+      now,
+      renderedAt: Number.isFinite(Number(body.renderedAt)) ? Number(body.renderedAt) : undefined,
+    });
+
+    // ── settle: commit the reservation at the actual units ───────────
+    // Awaited before any release for the same hold. A commit that did
+    // not land releases the reservation and fails the delivery: the
+    // project stays OPEN (its passes stay recorded) and the stored
+    // bytes are removed, so nothing was delivered and nothing was
+    // charged. A retry reuses the same reservationId and commits
+    // idempotently.
+    const committed = await commitOp(this.env, hold, BILLING_OP, units);
+    if (!committed || committed.ok !== true) {
+      await releaseHold(this.env, hold);
+      try {
+        if (this.env.PDF_BUCKET) await this.env.PDF_BUCKET.delete(key);
+      } catch { /* best-effort */ }
+      await this.state.storage.delete(KEY_PDF).catch(() => {});
+      project = { ...project, deliveryHold: null };
+      await this.save(project);
+      return jsonResponse(503, {
+        error: 'creds.im billing commit failed — the document was not delivered; retry',
+        code: 'BILLING_UNAVAILABLE',
+      });
+    }
+
+    // The charge is the wallet's own number, not the local estimate:
+    // the rate card may have moved between open and deliver.
+    const chargedMicros = Number.isFinite(Number(committed.chargedMicros))
+      ? Number(committed.chargedMicros)
+      : authoritativeMicros;
+    result.event.micros = chargedMicros;
+
+    const next = { ...result.project, deliveryHold: null };
+    await this.save(next);
+
+    // Arm the alarm for whatever is due next: delivered-PDF retention.
+    await this.scheduleNextAlarm(next);
+
+    return jsonResponse(200, {
+      project: summarise(next),
+      event: result.event,
+      receipt: {
+        eventId: result.event.eventId,
+        micros: chargedMicros,
+        formatted: formatMicrosAmount(chargedMicros, project.rate.currency),
+        duplicate: committed.duplicate === true,
+      },
+      pdf: pdfMeta,
+      // The artifact URL, when the deployment publishes one. The MCP
+      // tool hands this to the agent, which is what makes the delivered
+      // PDF openable rather than a hash in a receipt.
+      url: this.env.PUBLIC_BASE_URL
+        ? `${String(this.env.PUBLIC_BASE_URL).replace(/\/+$/, '')}/v1/projects/${encodeURIComponent(project.id)}/document.pdf`
+        : null,
+      rail: 'creds',
+    });
+  }
+
+  async handleAbandon(request) {
+    const body = await readJson(request).catch(() => ({}));
+    const project = await this.load();
+    if (!project) {
+      return jsonResponse(404, { error: 'no such project', code: 'NOT_FOUND' });
+    }
+    const ownership = mutationOwnershipResponse(project, body);
+    if (ownership) return ownership;
+    const now = Number.isFinite(Number(body.now)) ? Number(body.now) : Date.now();
+    const result = abandonProject(project, { now });
+    const next = { ...result.project, deliveryHold: null };
+    await this.save(next);
+    // A crashed delivery may have left a wallet hold: release it.
+    // Best-effort — an unreleased reservation expires on its own TTL.
+    await this.releaseDeliveryHold(project);
+    const cleaned = await this.deletePdf();
+    if (!cleaned) {
+      // Bytes cleanup failed: the record is kept, and the alarm
+      // retries the delete. The abandonment itself still stands.
+      await this.state.storage.setAlarm(now + 60000);
+    }
+    return jsonResponse(200, {
+      project: summarise(next),
+      event: null,
+      billed: false,
+    });
+  }
+
+  /** The delivered bytes, for the artifact URL. Delivered projects only:
+   * an abandoned/expired project whose cleanup is still pending must
+   * not keep serving its bytes. A caller identified by accountId must
+   * own the project; the signed-token path arrives without one and is
+   * authorised by the token itself. */
+  async handleDocument(request) {
+    const project = await this.load();
+    const pdf = await this.state.storage.get(KEY_PDF);
+    if (!project || project.state !== STATES.DELIVERED || !pdf || !this.env.PDF_BUCKET) {
+      return jsonResponse(404, { error: 'no document', code: 'NOT_FOUND' });
+    }
+    const aid = request ? new URL(request.url).searchParams.get('accountId') : null;
+    if (namedAccountId(aid) && namedAccountId(project.accountId)
+      && namedAccountId(aid) !== namedAccountId(project.accountId)) {
+      return jsonResponse(404, { error: 'no document', code: 'NOT_FOUND' });
+    }
+    const object = await this.env.PDF_BUCKET.get(pdf.key);
+    if (!object) {
+      return jsonResponse(404, { error: 'the document has been deleted', code: 'NOT_FOUND' });
+    }
+    const bytes = typeof object?.arrayBuffer === 'function' ? await object.arrayBuffer() : object;
+    // RFC 5987: the ASCII fallback is sanitised even for legacy ids
+    // created before the open-time charset rule; filename* carries
+    // the exact name. A raw id in the header could otherwise break
+    // (or, on lenient runtimes, inject into) the response.
+    const safeId = String(project.id).replace(/[^A-Za-z0-9._-]/gu, '_');
+    return new Response(bytes, {
+      headers: {
+        'Content-Type': 'application/pdf',
+        'Content-Disposition': `inline; filename="${safeId}.pdf"; filename*=UTF-8''${encodeURIComponent(`${project.id}.pdf`)}`,
+        'Cache-Control': 'private, max-age=300',
+      },
+    });
+  }
+
+  async handleStatus(request) {
+    const project = await this.load();
+    if (!project) {
+      return jsonResponse(404, { error: 'no such project', code: 'NOT_FOUND' });
+    }
+    /* The document itself is not part of the public shape — but the caller
+     * that owns the project may need it back to render a delivery, and the
+     * same credential guards both. Ask for it explicitly. */
+    const include = request
+      ? new URL(request.url).searchParams.get('include')
+      : null;
+    // The markdown is the sensitive read: a project bound to an
+    // account only hands it to a caller naming that account.
+    if (include === 'markdown' && namedAccountId(project.accountId)) {
+      const aid = request ? new URL(request.url).searchParams.get('accountId') : null;
+      if (namedAccountId(aid) !== namedAccountId(project.accountId)) {
+        return jsonResponse(409, {
+          error: 'accountId does not own this project',
+          code: 'PROJECT_OWNERSHIP_CONFLICT',
+        });
+      }
+    }
+    const payload = {
+      project: summarise(project),
+      pending: pendingUsage(project),
+      event: getBillableEvent(project),
+    };
+    if (include === 'markdown') payload.markdown = project.markdown;
+    return jsonResponse(200, payload);
+  }
+
+  /* ── the alarm: TTL expiry ───────────────────────────────────────── */
+
+  /**
+   * The alarm is the single scheduled deadline. It fires for whichever
+   * is due first — project expiry, delivered-PDF retention, or a failed
+   * PDF cleanup — then re-arms itself for the next deadline. Serialized
+   * with fetch mutations so an alarm can never race a delivery.
+   *
+   * Expiry is treated as abandonment: the pending ledger is voided, no
+   * billable event is produced, any crashed delivery's wallet hold is
+   * released, and the delivered bytes are deleted. Delivery retention
+   * is the same purge, later: bytes and markdown go, the billing
+   * record (event, ledgers) stays.
+   */
+  async alarm() {
+    return this._serialized(async () => {
+      let project = await this.load();
+      if (!project) return;
+
+      const now = Date.now();
+
+      if (project.state === STATES.OPEN) {
+        if (isExpired(project, now)) {
+          const result = expireProject(project, { now });
+          const next = { ...result.project, deliveryHold: null };
+          await this.save(next);
+          await this.releaseDeliveryHold(project);
+          const cleaned = await this.deletePdf();
+          if (!cleaned) {
+            await this.state.storage.setAlarm(now + 60000);
+            return;
+          }
+          await this.scheduleNextAlarm(next);
+          return;
+        }
+        // Fired early (a cleanup retry): re-arm expiry.
+        await this.scheduleNextAlarm(project);
+        return;
+      }
+
+      if (project.state === STATES.DELIVERED) {
+        const due = Number(project.deliveredAt) + this.retentionMs();
+        if (now >= due) {
+          const cleaned = await this.deletePdf();
+          if (project.markdown) {
+            project = { ...project, markdown: '' };
+            await this.save(project);
+          }
+          if (!cleaned) {
+            await this.state.storage.setAlarm(now + 60000);
+            return;
+          }
+        }
+        await this.scheduleNextAlarm(project);
+        return;
+      }
+
+      // ABANDONED / EXPIRED: retry a failed bytes cleanup, if any, and
+      // make sure a crashed delivery's wallet hold was released.
+      await this.releaseDeliveryHold(project);
+      if (await this.state.storage.get(KEY_PDF)) {
+        const cleaned = await this.deletePdf();
+        if (!cleaned) {
+          await this.state.storage.setAlarm(now + 60000);
+          return;
+        }
+      }
+      await this.scheduleNextAlarm(project);
+    });
+  }
+
+  /**
+   * Delete the delivered bytes from R2. The KEY_PDF cleanup record is
+   * removed ONLY after the bucket delete succeeds: on failure the
+   * record stays (and the alarm retries), so a rejected delete can
+   * never orphan an object nobody remembers. If the record itself is
+   * missing, the deterministic per-project key is still deleted —
+   * the key is derivable from the project id alone. Returns true
+   * when there is nothing left to clean.
+   */
+  async deletePdf() {
+    const pdf = await this.state.storage.get(KEY_PDF);
+    let key = pdf && pdf.key;
+    if (!key) {
+      const project = await this.load().catch(() => null);
+      if (project) key = this.r2Key(project.id);
+    }
+    if (!key) return true;
+    if (!this.env.PDF_BUCKET) {
+      if (pdf) await this.state.storage.delete(KEY_PDF);
+      return true;
+    }
+    try {
+      await this.env.PDF_BUCKET.delete(key);
+    } catch {
+      return false;
+    }
+    if (pdf) await this.state.storage.delete(KEY_PDF);
+    return true;
+  }
+}
+
+/**
+ * The complexity of a document, and where its page count came from.
+ *
+ * The page count MUST be the paginated count when the caller has one — a
+ * word-count estimate is a fallback for a preview, and the source is
+ * reported so a quote never quietly guesses. A quote that guesses the
+ * page count cannot price a lengthy document honestly.
+ *
+ * @param {string} markdown
+ * @param {number} [pages] the authoritative, paginated page count
+ */
+function documentComplexityFor(markdown, pages) {
+  const counts = countDocumentComplexity(markdown);
+  const authoritative = Number(pages);
+  // Only a positive INTEGER is an authoritative page count. A fraction
+  // like 0.5 used to floor to a reported-as-paginated 0; invalid counts
+  // fall back to the estimate and say so.
+  const pageCountSource = Number.isInteger(authoritative) && authoritative > 0
+    ? 'paginated'
+    : 'estimated';
+  if (pageCountSource === 'paginated') {
+    counts.pages = authoritative;
+  }
+  return { counts, complexity: computeComplexity(counts), pageCountSource };
+}
+
+/* ── helpers ──────────────────────────────────────────────────────────── */
+
+function jsonResponse(status, payload) {
+  return new Response(JSON.stringify(payload), {
+    status,
+    headers: { 'Content-Type': 'application/json; charset=utf-8' },
+  });
+}
+
+async function readJson(request) {
+  try {
+    const text = await readCappedText(request);
+    if (!text) return {};
+    const parsed = JSON.parse(text);
+    // A JSON null/array/string body parses fine and then throws on
+    // property reads in the handlers. Treat non-object bodies as an
+    // empty body so dispatch returns a typed 400, not a 500.
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    return parsed;
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * Project ownership: the creds.im account bound at open. Two
+ * present-but-different identities always conflict; a named project
+ * also cannot be re-opened anonymously. (The presented key is already
+ * authenticated by the worker — accountId is tenancy binding, not
+ * authentication.)
+ */
+function namedAccountId(value) {
+  return typeof value === 'string' && value.trim() && value.trim() !== 'anonymous'
+    ? value.trim()
+    : undefined;
+}
+
+function ownershipConflict(ownerAccountId, callerAccountId) {
+  const owner = namedAccountId(ownerAccountId);
+  const caller = namedAccountId(callerAccountId);
+  return Boolean(owner || caller) && owner !== caller;
+}
+
+/**
+ * Mutation guard: the worker always injects the identified accountId,
+ * so a mutation against a project owned by a different account is a
+ * conflict. (Direct DO calls in tests may omit it — those keep working
+ * for the anonymous/unowned case.)
+ */
+function mutationOwnershipResponse(project, body) {
+  const caller = namedAccountId(body && body.accountId);
+  if (caller === undefined || caller === namedAccountId(project.accountId)) return null;
+  return jsonResponse(409, {
+    error: 'accountId does not own this project',
+    code: 'PROJECT_OWNERSHIP_CONFLICT',
+  });
+}
+
+/**
+ * Map a BillingError code onto this worker's error-code vocabulary.
+ */
+function billingWireCode(code) {
+  switch (code) {
+    case 'unauthorized':
+      return 'UNAUTHORIZED';
+    case 'forbidden':
+      return 'FORBIDDEN';
+    case 'insufficient_credits':
+      return 'INSUFFICIENT_CREDITS';
+    case 'billing_unavailable':
+      return 'BILLING_UNAVAILABLE';
+    default:
+      return 'BILLING_ERROR';
+  }
+}
+
+/**
+ * Page count measured from the delivered bytes themselves. Page
+ * objects are counted first (a crafted /Count cannot lie below the
+ * number of page dicts actually present); the root /Count is the
+ * fallback. Returns 0 when neither signal is readable (e.g. page
+ * dicts inside compressed object streams) — the caller then keeps
+ * the declared count and says so.
+ */
+function countPdfPages(bytes) {
+  let text;
+  try {
+    text = new TextDecoder('latin1').decode(bytes);
+  } catch {
+    text = '';
+    const CHUNK = 8192;
+    for (let i = 0; i < bytes.byteLength; i += CHUNK) {
+      text += String.fromCharCode(...bytes.subarray(i, i + CHUNK));
+    }
+  }
+  const pageObjects = (text.match(/\/Type\s*\/Page(?![A-Za-z])/g) || []).length;
+  if (pageObjects > 0) return pageObjects;
+  let max = 0;
+  for (const match of text.matchAll(/\/Count\s+(\d+)/g)) {
+    const n = Number(match[1]);
+    if (n > max) max = n;
+  }
+  return max;
+}
+
+/** SHA-256 hex over the delivered bytes — measured, never caller-supplied. */
+async function sha256Hex(bytes) {
+  const digest = await crypto.subtle.digest('SHA-256', bytes);
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+/* JSON bodies are capped while streaming: an unbounded read lets a
+ * caller exhaust the isolate before any handler validation runs. A
+ * body over the cap reads as empty, so handlers answer their typed
+ * 400s instead of a 500. 16 MB comfortably covers a base64 PDF. */
+const MAX_JSON_BODY_BYTES = 16 * 1024 * 1024;
+
+async function readCappedText(request) {
+  if (!request || !request.body || typeof request.body.getReader !== 'function') {
+    const text = await request.text();
+    return text.length > MAX_JSON_BODY_BYTES ? null : text;
+  }
+  const reader = request.body.getReader();
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > MAX_JSON_BODY_BYTES) {
+      try { await reader.cancel(); } catch { /* already closed */ }
+      return null;
+    }
+    chunks.push(value);
+  }
+  const all = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    all.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(all);
+}
+
+function statusForCode(code) {
+  switch (code) {
+    case 'INVALID_INPUT':
+      return 400;
+    case 'ILLEGAL_TRANSITION':
+      return 409;
+    case 'PROJECT_OWNERSHIP_CONFLICT':
+      return 409;
+    case 'PROJECT_EXPIRED':
+      return 410;
+    case 'BUDGET_EXCEEDED':
+      return 402;
+    case 'CEILING_EXCEEDED':
+      return 500;
+    default:
+      return 400;
+  }
+}
+
+/** The public shape of a project — no markdown, no internals. */
+function summarise(project) {
+  return {
+    id: project.id,
+    state: project.state,
+    accountId: project.accountId,
+    rail: project.rail,
+    style: project.style || {},
+    rendererVersion: project.rendererVersion,
+    rate: project.rate,
+    estimate: project.estimate,
+    budget: project.budget,
+    pageCountSource: project.pageCountSource || 'estimated',
+    units: project.units,
+    baseUnits: project.baseUnits,
+    counters: project.counters,
+    passes: project.passes,
+    pendingReQuote: project.pendingReQuote,
+    openedAt: project.openedAt,
+    expiresAt: project.expiresAt,
+    deliveredAt: project.deliveredAt,
+    endedAt: project.endedAt,
+  };
+}
+
+function base64ToBytes(b64) {
+  const raw = String(b64 || '');
+  if (typeof atob === 'function') {
+    try {
+      const binary = atob(raw);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+      return bytes;
+    } catch {
+      return new Uint8Array(0);
+    }
+  }
+  try {
+    return new Uint8Array(Buffer.from(raw, 'base64'));
+  } catch {
+    return new Uint8Array(0);
+  }
+}
+
+export {
+  WEIGHTS,
+  estimatePages,
+  documentComplexityFor,
+};

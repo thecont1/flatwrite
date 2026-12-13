@@ -1,0 +1,39 @@
+meta {
+  name: Mint Render browser token (POST /v1/render/token)
+  type: http
+  seq: 4
+  tags: [render, auth]
+}
+
+post {
+  url: {{renderBaseUrl}}/v1/render/token
+  body: none
+  auth: none
+}
+
+headers {
+  Origin: {{browserOrigin}}
+}
+
+script:post-response {
+  if (res.getStatus() === 200) {
+    const body = res.getBody();
+    bru.setVar('renderMcpToken', body.token);
+    bru.setVar('renderMcpTokenExp', String(body.expiresAt));
+  }
+}
+
+tests {
+  test("token minted", function() {
+    expect(res.getStatus()).to.equal(200);
+    const body = res.getBody();
+    expect(body.token).to.be.a('string').and.not.empty;
+    expect(body.expiresAt).to.be.a('number');
+    expect(body.scope).to.equal('mcp');
+  });
+}
+
+docs {
+  Requires an allowed Origin. expiresAt is Unix epoch seconds. The token is
+  sent as X-Mcp-Token and spends nothing — it is not a creds.im key.
+}

@@ -13,7 +13,7 @@ import { z } from 'zod';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { sanitizeDetail } from '../shared/mcpShared.js';
 
-const ASSIST_URL_DEFAULT = 'https://assist.flatwrite.md/assist';
+const ASSIST_URL_DEFAULT = 'https://flatwrite.creds.im/v1/assist';
 
 const AssistModeSchema = z.enum(['custom', 'rewrite', 'shorten', 'fix_grammar']);
 

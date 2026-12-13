@@ -6,16 +6,21 @@
  *
  * This file is part of flatwrite.md under the GNU AGPL v3.0.
  *
- * Cloudflare Worker: assist.flatwrite.md
+ * Cloudflare Worker: assist.flatwrite.md / flatwrite.creds.im/v1/assist
  *
  * Morph-powered document assist:
- *   POST /assist       — JSON assist pipeline
- *   POST /mcp-token    — short-lived browser token (scope: assist)
- *   GET  /health       — liveness
+ *   POST /assist            — JSON assist pipeline (legacy host)
+ *   POST /v1/assist         — same, creds.im host (creds_live_ metered)
+ *   POST /mcp-token         — short-lived browser token (scope: assist)
+ *   POST /v1/assist/token   — same, creds.im host
+ *   GET  /health            — liveness (legacy host)
+ *   GET  /v1/assist/health  — liveness (creds.im host)
  *
- * Auth mirrors workers/flatwrite-render:
- *   X-Mcp-Token  — short-lived HMAC (browser-safe)
- *   X-Api-Key    — long-lived key, rejected when Origin is present
+ * Auth:
+ *   X-Mcp-Token  — short-lived HMAC (browser-safe, free)
+ *   X-Api-Key    — long-lived operator key, rejected when Origin is present
+ *   creds_live_  — creds.im key (Bearer or X-Api-Key), metered via the
+ *                  BILLING service binding on the /v1/* surface
  */
 
 import {
@@ -23,6 +28,13 @@ import {
   verifyToken,
   constantTimeEqual,
 } from '../../../public/webmcp-shared.js';
+import {
+  presentedCredsKey,
+  authorizeOp,
+  commitOp,
+  releaseHold,
+  BillingError,
+} from '../../creds-billing.js';
 import { parseAssistRequest } from './schema.js';
 import { createMorphClient } from './morph.js';
 import { runAssistPipeline } from './pipeline.js';
@@ -103,7 +115,16 @@ function isRateLimited(map, ip, max) {
   return false;
 }
 
-async function authenticateRequest(req, env) {
+/**
+ * Authenticate. Three paths on the creds.im surface, two on the legacy
+ * flatwrite.md surface:
+ *   - X-Mcp-Token — short-lived HMAC, browser-safe
+ *   - creds_live_ key (Bearer or X-Api-Key) — metered via BILLING;
+ *     Origin is not policed for it (no ACAO is emitted anyway)
+ *   - X-Api-Key — operator key, rejected when Origin is present
+ * `opts.creds` enables the creds_live_ path (the /v1/* surface).
+ */
+async function authenticateRequest(req, env, opts = {}) {
   if (!env.API_KEY) {
     return {
       ok: false,
@@ -128,6 +149,10 @@ async function authenticateRequest(req, env) {
         },
       },
     };
+  }
+  if (opts.creds) {
+    const credsKey = presentedCredsKey(req);
+    if (credsKey) return { ok: true, kind: 'creds', key: credsKey };
   }
   if (isBrowserRequest(req)) {
     return {
@@ -198,9 +223,59 @@ async function handleMintToken(req, env) {
   return jsonResponse(200, { token, expiresAt: exp, scope: TOKEN_SCOPE }, cors);
 }
 
-async function handleAssist(req, env) {
-  const cors = corsFor(req);
-  const auth = await authenticateRequest(req, env);
+// Map a BillingError onto this worker's { ok:false, error:{...} } shape.
+function billingErrorResponse(err, cors = {}) {
+  const status = err instanceof BillingError ? err.status : 503;
+  const code = err instanceof BillingError ? err.code : 'billing_unavailable';
+  const wireCode = {
+    unauthorized: 'UNAUTHORIZED',
+    forbidden: 'FORBIDDEN',
+    insufficient_credits: 'INSUFFICIENT_CREDITS',
+    billing_unavailable: 'BILLING_UNAVAILABLE',
+  }[code] || 'BILLING_UNAVAILABLE';
+  return jsonResponse(status, {
+    ok: false,
+    error: {
+      code: wireCode,
+      message: err instanceof BillingError ? err.detail : 'creds.im billing is unavailable — retry shortly.',
+      retryable: status === 503,
+      ...(err instanceof BillingError && err.extra && err.extra.available_micros !== undefined
+        ? { available_micros: err.extra.available_micros }
+        : {}),
+    },
+  }, cors);
+}
+
+/**
+ * The token quantity an assist call commits: the response's total
+ * tokens, else prompt+completion, else the 500-token fallback.
+ * Nullish fields must not coerce — Number(null) is 0, which is finite
+ * and would silently commit a zero-token charge.
+ */
+function assistTokenQuantity(body) {
+  const usage = body && body.usage;
+  if (!usage) return 500;
+  const total = usage.totalTokens;
+  if (total !== null && total !== undefined && Number.isFinite(Number(total))) {
+    return Number(total);
+  }
+  const input = usage.inputTokens;
+  const output = usage.outputTokens;
+  if (
+    input !== null && input !== undefined &&
+    output !== null && output !== undefined &&
+    Number.isFinite(Number(input)) && Number.isFinite(Number(output))
+  ) {
+    return Number(input) + Number(output);
+  }
+  return 500;
+}
+
+async function handleAssist(req, env, opts = {}) {
+  // CORS is offered only to the browser token path — creds keys get no ACAO.
+  const credsAttempt = Boolean(presentedCredsKey(req));
+  const cors = credsAttempt ? {} : corsFor(req);
+  const auth = await authenticateRequest(req, env, opts);
   if (!auth.ok) return jsonResponse(auth.status, auth.body, cors);
 
   if (!env.MORPH_API_KEY) {
@@ -262,10 +337,33 @@ async function handleAssist(req, env) {
     );
   }
 
+  // Metered path: a creds_live_ key reserves its token estimate before
+  // the work and settles it after. Token and operator callers never
+  // touch BILLING.
+  let hold = null;
+  if (auth.kind === 'creds') {
+    try {
+      hold = await authorizeOp(env, auth.key, 'assist');
+    } catch (e) {
+      return billingErrorResponse(e, cors);
+    }
+  }
+
   try {
     const result = await runAssistPipeline(parsed.value, morph);
+    // Success is a 2xx body; anything else releases the hold.
+    if (hold) {
+      if (result.status >= 200 && result.status < 300) {
+        const quantity = assistTokenQuantity(result.body);
+        const committed = await commitOp(env, hold, 'assist', quantity);
+        if (!committed || committed.ok !== true) await releaseHold(env, hold);
+      } else {
+        await releaseHold(env, hold);
+      }
+    }
     return jsonResponse(result.status, result.body, cors);
   } catch (e) {
+    if (hold) await releaseHold(env, hold);
     return jsonResponse(
       502,
       {
@@ -281,10 +379,37 @@ async function handleAssist(req, env) {
   }
 }
 
+/**
+ * Which public surface a request arrived on — same rule as the other
+ * flatwrite workers: creds paths on flatwrite.creds.im, legacy paths
+ * on *.flatwrite.md, both on dev hosts.
+ */
+function surfaceFor(url) {
+  const host = url.hostname.toLowerCase();
+  if (host === 'flatwrite.creds.im') return 'creds';
+  if (host === 'assist.flatwrite.md' || host.endsWith('.flatwrite.md')) return 'legacy';
+  return 'dev';
+}
+
+function methodNotAllowed() {
+  return jsonResponse(405, {
+    ok: false,
+    error: { code: 'METHOD_NOT_ALLOWED', message: 'POST only', retryable: false },
+  });
+}
+
+function notFound() {
+  return jsonResponse(404, {
+    ok: false,
+    error: { code: 'NOT_FOUND', message: 'Not Found', retryable: false },
+  });
+}
+
 export default {
   async fetch(req, env) {
     const url = new URL(req.url);
     const method = req.method.toUpperCase();
+    const surface = surfaceFor(url);
 
     if (method === 'OPTIONS') {
       const cors = corsFor(req);
@@ -292,40 +417,58 @@ export default {
       return new Response(null, { status: 204, headers: preflightHeaders(cors, requested) });
     }
 
-    if (url.pathname === '/health' && method === 'GET') {
-      return jsonResponse(200, {
+    const health = () =>
+      jsonResponse(200, {
         ok: true,
         service: 'flatwrite-assist',
         morphConfigured: Boolean(env.MORPH_API_KEY),
       });
+
+    if (surface === 'creds') {
+      if (url.pathname === '/v1/assist/token' && method === 'POST') {
+        return handleMintToken(req, env);
+      }
+      if (url.pathname === '/v1/assist/health' && method === 'GET') {
+        return health();
+      }
+      if (url.pathname === '/v1/assist' && method === 'POST') {
+        return handleAssist(req, env, { creds: true });
+      }
+      return notFound();
     }
 
-    if (url.pathname === '/mcp-token' && method === 'POST') {
+    if (surface === 'legacy') {
+      if (url.pathname === '/health' && method === 'GET') {
+        return health();
+      }
+      if (url.pathname === '/mcp-token' && method === 'POST') {
+        return handleMintToken(req, env);
+      }
+      if ((url.pathname === '/assist' || url.pathname === '/' || url.pathname === '') && method === 'POST') {
+        return handleAssist(req, env);
+      }
+      if (method !== 'POST' && (url.pathname === '/assist' || url.pathname === '/')) {
+        return methodNotAllowed();
+      }
+      return notFound();
+    }
+
+    // Dev surface: both path families.
+    if ((url.pathname === '/v1/assist/token' || url.pathname === '/mcp-token') && method === 'POST') {
       return handleMintToken(req, env);
     }
-
+    if ((url.pathname === '/health' || url.pathname === '/v1/assist/health') && method === 'GET') {
+      return health();
+    }
+    if (url.pathname === '/v1/assist' && method === 'POST') {
+      return handleAssist(req, env, { creds: true });
+    }
     if ((url.pathname === '/assist' || url.pathname === '/' || url.pathname === '') && method === 'POST') {
       return handleAssist(req, env);
     }
-
-    if (method !== 'POST' && (url.pathname === '/assist' || url.pathname === '/')) {
-      return jsonResponse(405, {
-        ok: false,
-        error: { code: 'METHOD_NOT_ALLOWED', message: 'POST only', retryable: false },
-      });
+    if (method !== 'POST' && (url.pathname === '/assist' || url.pathname === '/v1/assist' || url.pathname === '/')) {
+      return methodNotAllowed();
     }
-
-    return jsonResponse(404, {
-      ok: false,
-      error: { code: 'NOT_FOUND', message: 'Not Found', retryable: false },
-    });
+    return notFound();
   },
-};
-
-// Test helpers (not used in production path)
-export {
-  authenticateRequest,
-  isTrustedOrigin,
-  isRateLimited,
-  TOKEN_SCOPE,
 };

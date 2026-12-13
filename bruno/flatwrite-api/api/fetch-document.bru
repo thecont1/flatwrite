@@ -1,0 +1,39 @@
+meta {
+  name: Fetch document for local conversion (POST /api/fetch-document)
+  type: http
+  seq: 10
+  tags: [extract, api]
+}
+
+post {
+  url: {{webBaseUrl}}/api/fetch-document
+  body: json
+  auth: none
+}
+
+headers {
+  Content-Type: application/json
+}
+
+body:json {
+  {
+    "url": "https://example.com/files/report.pdf"
+  }
+}
+
+tests {
+  test("returns document bytes or a structured error", function() {
+    expect([200, 400, 404, 405, 413, 415, 429, 502, 504]).to.include(res.getStatus());
+    if (res.getStatus() !== 200) {
+      const body = res.getBody();
+      expect(body).to.have.property('ok').that.equals(false);
+    }
+  });
+}
+
+docs {
+  Unauthenticated, rate-limited (20/min/IP). Fetches a public document URL
+  server-side with SSRF guards and returns raw bytes for browser-local
+  conversion — the server never converts. Served on flatwrite.md, not the
+  creds.im API host.
+}

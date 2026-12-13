@@ -1,12 +1,12 @@
 meta {
-  name: Extract file (POST /extract)
+  name: Extract file (POST /v1/extract)
   type: http
   seq: 1
   tags: [extract]
 }
 
 post {
-  url: {{extractBaseUrl}}/extract
+  url: {{extractBaseUrl}}/v1/extract
   body: multipartForm
   auth: none
 }

@@ -1,0 +1,48 @@
+meta {
+  name: Deliver PDF — billable (POST /v1/projects/{projectId}/deliver)
+  type: http
+  seq: 6
+  tags: [projects, billing]
+}
+
+post {
+  url: {{deliverBaseUrl}}/v1/projects/{projectId}/deliver
+  body: json
+  auth: none
+}
+
+headers {
+  Content-Type: application/json
+  X-Api-Key: {{apiKey}}
+}
+
+body:json {
+  {
+    "bytesBase64": "JVBERi0xLjQKMSAwIG9iago8PC9UeXBlL0NhdGFsb2cvUGFnZXMgMiAwIFI+PgplbmRvYmoKMiAwIG9iago8PC9UeXBlL1BhZ2VzL0tpZHNbMyAwIFJdL0NvdW50IDE+PgplbmRvYmoKMyAwIG9iago8PC9UeXBlL1BhZ2UvUGFyZW50IDIgMCBSL01lZGlhQm94WzAgMCA2MTIgNzkyXS9Db250ZW50cyA0IDAgUi9SZXNvdXJjZXM8PC9Gb250PDwvRjEgNSAwIFI+Pj4+Pj4KZW5kb2JqCjQgMCBvYmoKPDwvTGVuZ3RoIDUzPj4Kc3RyZWFtCkJUIC9GMSAyNCBUZiAxMDAgNzAwIFRkIChCcnVubyBkZWxpdmVyIGZpeHR1cmUpIFRqIEVUCmVuZHN0cmVhbQplbmRvYmoKNSAwIG9iago8PC9UeXBlL0ZvbnQvU3VidHlwZS9UeXBlMS9CYXNlRm9udC9IZWx2ZXRpY2E+PgplbmRvYmoKeHJlZgowIDYKMDAwMDAwMDAwMCA2NTUzNSBmIAowMDAwMDAwMDA5IDAwMDAwIG4gCjAwMDAwMDAwNTQgMDAwMDAgbiAKMDAwMDAwMDEwNSAwMDAwMCBuIAowMDAwMDAwMjE3IDAwMDAwIG4gCjAwMDAwMDAzMTggMDAwMDAgbiAKdHJhaWxlcgo8PC9TaXplIDYvUm9vdCAxIDAgUj4+CnN0YXJ0eHJlZgozODEKJSVFT0YK",
+    "markdown": "# Bruno demo\n\nA delivery project opened from the Bruno collection.",
+    "renderedAt": {{$timestamp}}
+  }
+}
+
+tests {
+  test("returns a delivery receipt or a structured error", function() {
+    expect([200, 400, 401, 402, 404, 409, 410, 503]).to.include(res.getStatus());
+    const body = res.getBody();
+    if (res.getStatus() === 200) {
+      expect(body).to.have.property('receipt').that.is.an('object');
+      expect(body.receipt).to.have.property('micros').that.is.a('number');
+    } else {
+      expect(body).to.have.property('code').that.is.a('string');
+    }
+  });
+}
+
+docs {
+  THE billable event: authorize → store → commit against the caller's
+  creds.im wallet in one request. bytesBase64 must be a complete readable
+  PDF (%PDF header, %%EOF/startxref tail, uncompressed page tree) — the
+  embedded fixture is a minimal one-page PDF. 402 means the wallet or the
+  project budget cannot cover the charge; a failed commit releases the
+  reservation and the project stays OPEN. Replace {projectId} with a real
+  OPEN project id.
+}
