@@ -1143,7 +1143,12 @@ export class ProjectDO {
    * an abandoned/expired project whose cleanup is still pending must
    * not keep serving its bytes. A caller identified by accountId must
    * own the project; the signed-token path arrives without one and is
-   * authorised by the token itself. */
+   * authorised by the token itself. The guard therefore compares only
+   * when BOTH sides are named — tightening it to `owner !== caller`
+   * would 404 every legitimate token-path read, and an ownerless
+   * ('anonymous') project is unreachable in practice anyway: Durable
+   * Objects are not internet-facing and the worker injects an account
+   * on every open. */
   async handleDocument(request) {
     const project = await this.load();
     const pdf = await this.state.storage.get(KEY_PDF);

@@ -8,7 +8,9 @@
 // Agents calling the worker directly still need their own key.
 //
 // Env: FLATWRITE_CREDS_KEY (required), FLATWRITE_API_BASE (optional
-// override, default https://flatwrite.creds.im), TRUST_PROXY (optional).
+// override, default https://flatwrite.creds.im), TRUST_PROXY (optional —
+// X-Forwarded-For is also trusted automatically on Vercel, where the
+// socket address is never the real client).
 'use strict';
 
 const { readBody } = require('../core/io');
@@ -22,7 +24,13 @@ const UPSTREAM_TIMEOUT_MS = 100_000;
 // of the site's wallet.
 const limiter = createRateLimiter({ windowMs: 60_000, max: 30 });
 
-const TRUST_PROXY = process.env.TRUST_PROXY === '1' || process.env.TRUST_PROXY === 'true';
+// Only trust X-Forwarded-For when the deployment is genuinely behind a
+// proxy: explicit TRUST_PROXY configuration, or the Vercel platform itself
+// (which always edge-proxies — there remoteAddress is never the real
+// client, so failing closed would collapse every caller into one bucket).
+// Matches api/fetch-document.js.
+const TRUST_PROXY = process.env.TRUST_PROXY === '1' || process.env.TRUST_PROXY === 'true'
+  || process.env.VERCEL === '1';
 
 function getClientIp(req) {
   if (TRUST_PROXY) {

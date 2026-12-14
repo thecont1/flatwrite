@@ -127,13 +127,9 @@ function isRateLimited(map, ip, max) {
  * `opts.creds` enables the creds_live_ path (the /v1/* surface).
  */
 async function authenticateRequest(req, env, opts = {}) {
-  if (!env.API_KEY) {
-    return {
-      ok: false,
-      status: 500,
-      body: { ok: false, error: { code: 'MISCONFIGURED', message: 'Worker misconfigured', retryable: false } },
-    };
-  }
+  // Creds.im key first — metered and fully independent of the operator
+  // key: the creds surface must not fail closed when a deployment
+  // rotates API_KEY away, because it never uses it.
   if (opts.creds) {
     const credsKey = presentedCredsKey(req);
     if (credsKey) return { ok: true, kind: 'creds', key: credsKey };
@@ -152,8 +148,11 @@ async function authenticateRequest(req, env, opts = {}) {
       },
     };
   }
+  // Both sides must be non-empty before comparing: an absent env key
+  // means the operator credential does not exist on this deployment,
+  // and constantTimeEqual must never see two empty strings.
   const apiKey = req.headers.get('X-Api-Key');
-  if (constantTimeEqual(apiKey || '', env.API_KEY || '')) return { ok: true, kind: 'key' };
+  if (apiKey && env.API_KEY && constantTimeEqual(apiKey, env.API_KEY)) return { ok: true, kind: 'key' };
   return {
     ok: false,
     status: 401,
@@ -249,8 +248,16 @@ async function handleAssist(req, env, devOrigins, opts = {}) {
     );
   }
 
+  /* The per-IP budget applies only to unmetered traffic. A creds call
+   * pays for itself through the wallet — throttling it by connecting IP
+   * is not just unnecessary, it is wrong behind the site's own proxy:
+   * every proxied human shares the proxy's egress address, so one fixed
+   * per-IP budget would silently become the whole site's budget. The
+   * per-client ceiling for human traffic lives at the proxy instead
+   * (api/agent-assist.js), keyed on the real client IP. Operator-key
+   * traffic is unmetered, so it keeps the brake as defence in depth. */
   const ip = req.headers.get('CF-Connecting-IP') || req.headers.get('X-Forwarded-For') || 'unknown';
-  if (isRateLimited(assistRequestLog, ip, RATE_LIMIT_MAX_PER_IP)) {
+  if (auth.kind !== 'creds' && isRateLimited(assistRequestLog, ip, RATE_LIMIT_MAX_PER_IP)) {
     return jsonResponse(
       429,
       {

@@ -21,29 +21,13 @@
 const { renderToDocument } = require('../core/render');
 const { verify } = require('../core/auth');
 const { readBody } = require('../core/io');
-const { createRateLimiter } = require('../core/rate-limit');
-
 const MAX_BYTES = 512 * 1024;
 const MAX_URL_BYTES = 1 * 1024 * 1024;
-
-// 60 requests per minute per caller IP
-const limiter = createRateLimiter({ windowMs: 60_000, max: 60 });
 
 function json(res, status, obj) {
   res.statusCode = status;
   res.setHeader('Content-Type', 'application/json');
   res.end(JSON.stringify(obj));
-}
-
-// Only trust X-Forwarded-For when explicitly configured — see import-url.js.
-const TRUST_PROXY = process.env.TRUST_PROXY === '1' || process.env.TRUST_PROXY === 'true';
-
-function getClientIp(req) {
-  if (TRUST_PROXY) {
-    const fwd = req.headers['x-forwarded-for'];
-    if (fwd) return String(fwd).split(',')[0].trim();
-  }
-  return req.socket && req.socket.remoteAddress || 'unknown';
 }
 
 const ALLOWED_MARKDOWN_HOSTS = new Set([
@@ -106,18 +90,14 @@ module.exports = async function handleRender(req, res) {
   const auth = verify(secret, 'POST', '/api/render', ts, sig);
   if (!auth.ok) return json(res, 401, { error: 'Unauthorized' });
 
-  /* Rate limit: sliding window per IP */
-  const ip = getClientIp(req);
-  const { allowed, remaining, resetMs } = limiter.check(ip);
-  if (!allowed) {
-    const retryAfter = Math.ceil(resetMs / 1000);
-    res.setHeader('Retry-After', String(retryAfter));
-    res.setHeader('X-RateLimit-Limit', '60');
-    res.setHeader('X-RateLimit-Remaining', '0');
-    return json(res, 429, { error: 'Rate limit exceeded', retryAfter });
-  }
-  res.setHeader('X-RateLimit-Limit', '60');
-  res.setHeader('X-RateLimit-Remaining', String(remaining));
+  /* No per-IP rate limit here, deliberately: HMAC auth means the ONLY
+   * caller that can ever reach this handler is the render Worker itself,
+   * so a per-IP bucket can only ever key on that worker's egress
+   * address — a hidden aggregate ceiling on every metered render and
+   * every proxied human visitor at once, with no per-client meaning.
+   * Throttling lives where the client identity exists: the metered
+   * caller's wallet upstream, and api/agent-render.js for the site's
+   * human traffic. */
 
   /* Read body with size limit */
   let body;

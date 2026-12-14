@@ -270,7 +270,9 @@ paths:
               schema:
                 $ref: '#/components/schemas/AssistErrorResponse'
         '429':
-          description: Rate limited
+          description: Rate limited — unmetered operator-key traffic only. Metered creds.im
+            calls are bounded by the wallet, never by per-IP throttling, so proxied
+            human traffic cannot collapse into one site-wide bucket.
           headers:
             Retry-After:
               schema: { type: integer }

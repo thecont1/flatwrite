@@ -161,12 +161,10 @@ function isBrowserRequest(req) {
  * `opts.creds` enables the creds_live_ path (the /v1/* surface).
  */
 async function authenticateRequest(req, env, opts = {}) {
-  if (!env.API_KEY) {
-    return { ok: false, status: 500, body: { error: 'Worker misconfigured', code: 'MISCONFIGURED' } };
-  }
   // Creds.im key — metered through creds-billing. Checked before the
-  // browser-Origin gate: creds keys are server-side credentials and
-  // Origin is deliberately not policed for them.
+  // browser-Origin gate and independent of the operator key entirely:
+  // the creds surface must not fail closed when a deployment rotates
+  // API_KEY away — it never uses it.
   if (opts.creds) {
     const credsKey = presentedCredsKey(req);
     if (credsKey) return { ok: true, kind: 'creds', key: credsKey };
@@ -182,8 +180,12 @@ async function authenticateRequest(req, env, opts = {}) {
       },
     };
   }
+  // Both sides must be non-empty before comparing: an absent env key
+  // means the operator credential simply does not exist on this
+  // deployment (401, not a misconfiguration), and constantTimeEqual
+  // must never see two empty strings.
   const apiKey = req.headers.get('X-Api-Key');
-  if (constantTimeEqual(apiKey || '', env.API_KEY || '')) return { ok: true, kind: 'key' };
+  if (apiKey && env.API_KEY && constantTimeEqual(apiKey, env.API_KEY)) return { ok: true, kind: 'key' };
   return { ok: false, status: 401, body: { error: 'Unauthorized', code: 'UNAUTHORIZED' } };
 }
 

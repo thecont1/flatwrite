@@ -83,8 +83,13 @@ Errors use `{ ok: false, error: { code, message, retryable } }` — billing
 failures add `available_micros` on 402s and map to `UNAUTHORIZED` /
 `FORBIDDEN` / `INSUFFICIENT_CREDITS` / `BILLING_UNAVAILABLE`.
 
-Rate limit: 10 req/min/IP on the assist endpoint (the former token-mint
-limiter went away with the token endpoints).
+Rate limit: 10 req/min/IP on unmetered (operator-key) traffic only.
+Metered creds.im calls are bounded by the wallet rather than per-IP
+throttling — behind the site's same-origin proxy every human shares the
+proxy's egress address, so a per-IP ceiling on paid calls would silently
+become the whole site's budget. The per-client ceiling for human traffic
+lives at the proxy (`api/agent-assist.js`), keyed on the real client IP.
+(The former token-mint limiter went away with the token endpoints.)
 
 ## Editor UI
 

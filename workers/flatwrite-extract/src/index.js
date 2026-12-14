@@ -167,10 +167,9 @@ function isBrowserRequest(req) {
 }
 
 async function authenticateRequest(req, env, opts = {}) {
-  if (!env.API_KEY) {
-    return { ok: false, status: 500, body: { error: 'Worker misconfigured', code: 'MISCONFIGURED' } };
-  }
-  // Creds.im key — metered via BILLING on the /v1/* surface. Origin is
+  // Creds.im key — metered via BILLING on the /v1/* surface, independent
+  // of the operator key entirely: the creds surface must not fail closed
+  // when a deployment rotates API_KEY away — it never uses it. Origin is
   // not policed for it and no ACAO is emitted, so browsers cannot read
   // creds-keyed responses.
   if (opts.creds) {
@@ -188,8 +187,11 @@ async function authenticateRequest(req, env, opts = {}) {
       },
     };
   }
+  // Both sides must be non-empty before comparing: an absent env key
+  // means the operator credential simply does not exist on this
+  // deployment, and constantTimeEqual must never see two empty strings.
   const apiKey = req.headers.get('X-Api-Key');
-  if (constantTimeEqual(apiKey || '', env.API_KEY || '')) return { ok: true, kind: 'key' };
+  if (apiKey && env.API_KEY && constantTimeEqual(apiKey, env.API_KEY)) return { ok: true, kind: 'key' };
   return { ok: false, status: 401, body: { error: 'Unauthorized', code: 'UNAUTHORIZED' } };
 }
 

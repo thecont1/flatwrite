@@ -96,15 +96,36 @@ describe("extract Worker — auth + method", () => {
     expect(r.status).toBe(405);
   });
 
-  test("rejects missing API key config (500)", async () => {
+  test("missing operator key config is a plain 401, not a 500", async () => {
     const { default: worker } = await loadWorker();
     const r = await worker.fetch(
       req({ headers: { "X-Api-Key": KEY, "Content-Type": "multipart/form-data; boundary=abc" }, body: "ignored" }),
-      {}, // no API_KEY
+      {}, // no API_KEY — the operator credential does not exist on this deployment
     );
-    expect(r.status).toBe(500);
+    expect(r.status).toBe(401);
     const j = await r.json();
-    expect(j.code).toBe("MISCONFIGURED");
+    expect(j.code).toBe("UNAUTHORIZED");
+  });
+
+  test("a creds key authenticates with no operator key configured at all", async () => {
+    // The metered surface must not fail closed when a deployment rotates
+    // API_KEY away — it never uses it. The 402 answer is only reachable
+    // after creds authentication AND a valid multipart body, so it proves
+    // the creds path ran without any operator key in the environment.
+    const { default: worker } = await loadWorker();
+    const r = await worker.fetch(
+      await fileReq("doc.txt", new TextEncoder().encode("hello"), {
+        headers: { Authorization: "Bearer creds_live_testkey" },
+        url: "https://flatwrite.creds.im/v1/extract",
+      }),
+      { BILLING: {
+        async authorize() { return { ok: false, status: 402, code: "insufficient_credits", availableMicros: 0 }; },
+        async identify() { return { ok: true, accountId: "acct_1", keyId: "k1" }; },
+        async commit() { return { ok: true, chargedMicros: 0 }; },
+        async release() { return { ok: true }; },
+      } }, // no API_KEY
+    );
+    expect(r.status).toBe(402);
   });
 
   test("rejects bad API key (401)", async () => {

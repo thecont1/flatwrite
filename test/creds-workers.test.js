@@ -505,6 +505,38 @@ describe("assist worker — creds.im metering", () => {
     expect(billing.calls.release).toHaveLength(0);
   });
 
+  test("metered traffic is not throttled per-IP — the wallet is the brake", async () => {
+    // Behind the site's proxy every human shares the proxy egress IP.
+    // A per-IP ceiling on PAID calls would silently become the whole
+    // site's budget, so creds traffic bypasses it: 12 calls from one
+    // CF-Connecting-IP (limit is 10) all settle normally.
+    fetchHandler = chatOkHandler();
+    const billing = fakeBilling();
+    const worker = await loadWorker();
+    const headers = { ...CREDS_HEADERS, "CF-Connecting-IP": "203.0.113.7" };
+    for (let i = 0; i < 12; i += 1) {
+      const resp = await worker.fetch(assistReq(headers), env(billing));
+      expect(resp.status).toBe(200);
+    }
+    expect(billing.calls.commit).toHaveLength(12);
+  });
+
+  test("unmetered operator traffic keeps the per-IP brake", async () => {
+    fetchHandler = chatOkHandler();
+    const billing = fakeBilling();
+    const worker = await loadWorker();
+    const headers = { "X-Api-Key": KEY, "CF-Connecting-IP": "203.0.113.8" };
+    let last;
+    for (let i = 0; i < 11; i += 1) {
+      last = await worker.fetch(assistReq(headers), env(billing));
+    }
+    // The 11th unmetered call inside the window is 429 (limit is 10) —
+    // and the wallet was never involved.
+    expect(last.status).toBe(429);
+    expect(billing.calls.authorize).toHaveLength(0);
+    expect(billing.calls.commit).toHaveLength(0);
+  });
+
   test("commit quantity falls back to 500 when usage is absent", async () => {
     fetchHandler = chatOkHandler({}); // no usage at all
     const billing = fakeBilling();

@@ -143,7 +143,7 @@ After fetching, the browser constructs a `File` and runs the same local conversi
 Public Workers use two credential types:
 
 - **`creds_live_…` (creds.im key):** the metered credential, accepted as `Authorization: Bearer` or `X-Api-Key` on the `/v1/*` surfaces. Resolved through the `BILLING` service binding (`identify`/`authorize`/`commit`/`release`) against the shared prepaid wallet at billing.creds.im; top up there. On metered calls the worker authorizes before work and commits on success. Definitive rejections release the hold; unknown commit outcomes retry the same reservation and are never blind-released. Browser `Origin` is not policed for it and no CORS headers are emitted, so browsers cannot read creds-keyed responses.
-- **`X-Api-Key`:** long-lived operator secret (`env.API_KEY`), server-to-server only and unmetered. Any request carrying an `Origin` header is rejected with `API_KEY_NOT_ALLOWED_FROM_BROWSER`, and preflight responses do not advertise the header.
+- **`X-Api-Key`:** long-lived operator secret (`env.API_KEY`), server-to-server only and unmetered. Any request carrying an `Origin` header is rejected with `API_KEY_NOT_ALLOWED_FROM_BROWSER`, and preflight responses do not advertise the header. The metered creds path does not depend on it: a deployment may omit or rotate away `API_KEY` entirely and `/v1/*` keeps serving — a request that can only be operator-authenticated then gets a plain 401 rather than a 500, because the operator credential simply does not exist there.
 
 There is no anonymous browser credential. The former `X-Mcp-Token` path was removed: its mint endpoints trusted only the client-supplied `Origin` header, which any HTTP client can forge, letting anyone mint free tokens and spend upstream LLM/render costs uncharged. flatwrite.md's own pages reach the metered API through same-origin `/api/agent-render` and `/api/agent-assist` proxies (`api/agent-*.js`, routed in `index.js` and `vercel.json`) that attach the site's funded `creds_live_…` key server-side (`FLATWRITE_CREDS_KEY` env) with a per-IP rate limit — human usage on the site stays free and is metered to FlatWrite's wallet. The per-IP limit is abuse damping, not authentication: the proxies are unauthenticated by design, and a distributed client can still spend the site's wallet within those limits. A proof-of-human gate (e.g. Turnstile) or per-session quotas remain the hardening step if scripted burn ever materialises.
 
@@ -172,7 +172,7 @@ Canonical public errors:
 | Conversion engine failure | 500 | `CONVERT_FAILED` | wrapped conversion |
 | API key used from a browser | 401 | `API_KEY_NOT_ALLOWED_FROM_BROWSER` | flat |
 | Untrusted origin | 403 | `ORIGIN_NOT_ALLOWED` | flat |
-| Rate limit | 429 | `RATE_LIMIT` | flat |
+| Rate limit (unmetered traffic only — metered calls are bounded by the wallet, never per-IP) | 429 | `RATE_LIMIT` | flat |
 | Retired `/api/import-url` | 410 | `ENDPOINT_RETIRED` | flat |
 | Missing Worker secret | 500 | `MISCONFIGURED` | flat |
 | Unknown/revoked creds.im key | 401 | `UNAUTHORIZED` | flat (assist: `{ok:false,error:{…}}`) |

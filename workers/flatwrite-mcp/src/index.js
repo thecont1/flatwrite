@@ -289,11 +289,10 @@ function createMcpServer(requestEnv) {
  * X-Api-Key is rejected for them and there is no anonymous token.
  */
 async function authenticateRequest(req, env) {
-  if (!env.API_KEY) {
-    return { ok: false, status: 500, body: { error: "Worker misconfigured", code: "MISCONFIGURED" } };
-  }
-  // Creds.im key — server-side credential; Origin is not policed and
-  // no ACAO is emitted for it (see the fetch handler).
+  // Creds.im key first — server-side credential, fully independent of
+  // the operator key: the creds surface must not fail closed when a
+  // deployment rotates API_KEY away, because it never uses it. Origin
+  // is not policed and no ACAO is emitted for it (see the fetch handler).
   const credsKey = presentedCredsKey(req);
   if (credsKey) return { ok: true, kind: "creds", key: credsKey };
   // Long-lived key — server-to-server only.
@@ -307,8 +306,11 @@ async function authenticateRequest(req, env) {
       },
     };
   }
+  // Both sides must be non-empty before comparing: an absent env key
+  // means the operator credential does not exist on this deployment,
+  // and constantTimeEqual must never see two empty strings.
   const apiKey = req.headers.get("X-Api-Key");
-  if (constantTimeEqual(apiKey || "", env.API_KEY || "")) return { ok: true, kind: "key" };
+  if (apiKey && env.API_KEY && constantTimeEqual(apiKey, env.API_KEY)) return { ok: true, kind: "key" };
   return { ok: false, status: 401, body: { error: "Unauthorized", code: "UNAUTHORIZED" } };
 }
 
