@@ -1,0 +1,52 @@
+meta {
+  name: Deliver PDF — billable (POST /v1/projects/{projectId}/deliver)
+  type: http
+  seq: 6
+  tags: [projects, billing]
+}
+
+post {
+  url: {{deliverBaseUrl}}/v1/projects/{projectId}/deliver
+  body: json
+  auth: none
+}
+
+headers {
+  Content-Type: application/json
+  X-Api-Key: {{apiKey}}
+}
+
+script:pre-request {
+  bru.setVar("renderedAtMs", Date.now());
+}
+
+body:json {
+  {
+    "bytesBase64": "JVBERi0xLjcKJYGBgYEKCjYgMCBvYmoKPDwKL0ZpbHRlciAvRmxhdGVEZWNvZGUKL0xlbmd0aCAxMTQKPj4Kc3RyZWFtCnicHYqxCgIxEET7+YqtBXETNrMJyBXKiYWNsD8gcoqihSJ+vzkZZngP5oVNQGXO+4rVfnp8p8/tfFq6tmpVvTbJJnHBvAek/zVJUhXvjSfWlj174chdVhoLt2xOFs/d2bm6eTeWQeKOWGAMHPEDweYa3AplbmRzdHJlYW0KZW5kb2JqCgo3IDAgb2JqCjw8Ci9GaWx0ZXIgL0ZsYXRlRGVjb2RlCi9UeXBlIC9PYmpTdG0KL04gNQovRmlyc3QgMjYKL0xlbmd0aCAzNjEKPj4Kc3RyZWFtCnic1VJRS8MwEH7Pr7hHfZCkade0Mgbb2irIUDZBUXzI2jAqI5E2lfnvvWs7xx7EZ2k+krv7knzpfQEIkBBFEIJKIIJJKGECKghgOmX88evDAH/QO9MyfldXLbwiR8Aa3hhfus56CNhsxk7cpfZ673Zs2AQBkY+Mh8ZVXWkamBZ5UQihhBBxhIiFkBnOS0SKkBhjTSa4RqhoBOZUKEQ4x1oxIFbDHqr33Mm4P8cZuTFxsoEbJUP8cy/dlQ9nyL/0pDPGV67KtDdwkV1LIeNABiGOWCQvl/g7GqO9+7+P6/XXzv76wrM+U3upyY0hD/Rd5mvTuq4pse3EKxxWaHFr9p/G16W+UiJNUKdKUvTYaAz+fL99N2VPpTA/+JuNJw1DgnIrU9V64Q7oPoEfygKVSvLg3FrnyZW9H61HNRTFo0fPJJMgxjfd1vchJQPGF7o1vdSTThRhS1fVdgf8qbZz29bHBJ34DRzAxeoKZW5kc3RyZWFtCmVuZG9iagoKOCAwIG9iago8PAovU2l6ZSA5Ci9Sb290IDIgMCBSCi9JbmZvIDMgMCBSCi9GaWx0ZXIgL0ZsYXRlRGVjb2RlCi9UeXBlIC9YUmVmCi9MZW5ndGggNDAKL1cgWyAxIDIgMiBdCi9JbmRleCBbIDAgOSBdCj4+CnN0cmVhbQp4nBXEsREAIAwDsbfDHS3zsxJDJViFgG6zISk5VVrigHg/XxhhyAOwCmVuZHN0cmVhbQplbmRvYmoKCnN0YXJ0eHJlZgo2NjYKJSVFT0Y=",
+    "markdown": "# Bruno demo\n\nA delivery project opened from the Bruno collection.",
+    "renderedAt": {{renderedAtMs}}
+  }
+}
+
+tests {
+  test("returns a delivery receipt or a structured error", function() {
+    expect([200, 400, 401, 402, 404, 409, 410, 503]).to.include(res.getStatus());
+    const body = res.getBody();
+    if (res.getStatus() === 200) {
+      expect(body).to.have.property('receipt').that.is.an('object');
+      expect(body.receipt).to.have.property('micros').that.is.a('number');
+    } else {
+      expect(body).to.have.property('code').that.is.a('string');
+    }
+  });
+}
+
+docs {
+  THE billable event: authorize → store → commit against the caller's
+  creds.im wallet in one request. bytesBase64 must be a real PDF the
+  parser can measure — the embedded fixture is a one-page pdf-lib
+  document; fake %PDF wrappers are rejected before billing. 402 means
+  the wallet or the project budget cannot cover the charge; a failed
+  commit releases the reservation and the project stays OPEN. Replace
+  {projectId} with a real OPEN project id.
+}

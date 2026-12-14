@@ -1,7 +1,7 @@
 {
   "name": "flatwrite-mcp",
   "version": "0.1.0",
-  "description": "MCP server with Streamable HTTP transport, exposed at mcp.flatwrite.md/mcp. Fronts the same render.flatwrite.md Worker as the public HTTP API and the MCP stdio server.",
+  "description": "MCP server with Streamable HTTP transport, exposed at flatwrite.creds.im/mcp (legacy mcp.flatwrite.md/mcp for cutover). Forwards the caller's creds.im key upstream so metered calls bill the caller's wallet.",
   "license": "AGPL-3.0",
   "private": true,
   "type": "module",

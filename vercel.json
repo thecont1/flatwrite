@@ -1,6 +1,8 @@
 {
   "routes": [
     { "src": "/api/render", "dest": "/api/render.js" },
+    { "src": "/api/agent-render", "dest": "/api/agent-render.js" },
+    { "src": "/api/agent-assist", "dest": "/api/agent-assist.js" },
     { "src": "/api/fetch-document", "dest": "/api/fetch-document.js" },
     { "src": "/api/import-url", "dest": "/api/import-url.js" }
   ],

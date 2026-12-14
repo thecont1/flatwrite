@@ -14,8 +14,6 @@ export const MAX_MARKDOWN_CHARS = 200_000;
 export const MAX_SELECTION_CHARS = 100_000;
 export const MAX_HISTORY_TURNS = 8;
 export const MAX_HISTORY_TURN_CHARS = 8_000;
-/** Compact when target text exceeds this many characters. */
-export const COMPACT_THRESHOLD_CHARS = 12_000;
 export const DEFAULT_MAX_OUTPUT_TOKENS = 4_096;
 export const HARD_MAX_OUTPUT_TOKENS = 8_192;
 

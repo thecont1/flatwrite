@@ -1,36 +1,31 @@
 name = "flatwrite-mcp"
 main = "src/index.js"
 compatibility_date = "2024-12-01"
-
-route = { pattern = "mcp.flatwrite.md/*", zone_name = "flatwrite.md" }
+routes = [
+  { pattern = "mcp.flatwrite.md/*", zone_name = "flatwrite.md" },
+  { pattern = "flatwrite.creds.im/mcp*", zone_name = "creds.im" },
+]
 
 # Secrets (set via `wrangler secret put`):
-#   API_KEY              — public-facing key clients send in X-Api-Key.
-#                          Same value as the render.flatwrite.md Worker.
-#                          NEVER commit the actual value here — store it
-#                          via `wrangler secret put API_KEY` (interactive)
-#                          or `wrangler secret put API_KEY -- <file>` (CI).
-#   UPSTREAM_RENDER_URL  — optional override; defaults to
-#                          https://render.flatwrite.md/render.
+#   API_KEY              — operator key clients send in X-Api-Key.
+#                          Same value as the render Worker's.
+#                          NEVER commit the actual value here.
 #
 # Metered PDF tools (src/pdfProject.js) read these at request time;
 # unset values fall back to loopback defaults that only work under
 # `wrangler dev`, never at the edge. A real deployment MUST set:
-#   BILLING_URL      — e.g. https://billing.flatwrite.md
+#   DELIVER_URL      — e.g. https://flatwrite.creds.im (the flatwrite-deliver
+#                      Worker serving /v1/projects*)
 #   RENDER_PDF_URL   — e.g. https://render.flatwrite.md (the /layout
 #                      and /render-pdf service, not the asset Worker)
-#   CUSTOMER_ID      — the wallet account hosted projects bill
-#   RAIL             — "metronome" (default) or "x402"
-#   BILLING_API_KEY  — secret, via `wrangler secret put BILLING_API_KEY`;
-#                      the shared key of the billing Worker. Without
-#                      it every hosted metered call is unauthenticated.
+#
+# The PDF tools bill the CALLER's creds_live_ key against flatwrite-deliver;
+# there is no server-side billing credential anymore.
 
 [vars]
-UPSTREAM_RENDER_URL = "https://render.flatwrite.md/render"
-BILLING_URL = ""
+UPSTREAM_RENDER_URL = "https://flatwrite.creds.im/v1/render"
+DELIVER_URL = ""
 RENDER_PDF_URL = ""
-CUSTOMER_ID = ""
-RAIL = "metronome"
 
 # Workers Logs (free tier).
 [observability]

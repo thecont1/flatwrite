@@ -1,0 +1,9 @@
+{
+  "name": "flatwrite-deliver",
+  "version": "0.2.0",
+  "license": "AGPL-3.0",
+  "private": true,
+  "type": "module",
+  "description": "Metered PDF delivery worker for the FlatWrite agent PDF service — settles on the shared creds.im wallet",
+  "dependencies": {}
+}

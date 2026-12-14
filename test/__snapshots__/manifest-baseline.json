@@ -1,30 +1,30 @@
 {
   "docs": {
     "$schema": "https://webmcp.org/schemas/model-context-v1.json",
-    "name": "FlatWrite Render \u2014 Docs",
+    "name": "FlatWrite Render — Docs",
     "version": "1.0.0",
     "surfaceMode": "doc",
     "status": "ready",
     "handlers": [
       {
-        "url": "https://mcp.flatwrite.md/mcp",
+        "url": "https://flatwrite.creds.im/mcp",
         "transport": "streamable-http",
         "method": "POST",
         "headers": {
           "Content-Type": "application/json",
           "Accept": "application/json, text/event-stream"
         },
-        "authNote": "MCP Streamable HTTP transport. Server-to-server callers (no Origin header) can use X-Api-Key. Browser callers MUST mint a short-lived X-Mcp-Token from https://render.flatwrite.md/mcp-token first."
+        "authNote": "MCP Streamable HTTP transport. Authenticate with `Authorization: Bearer creds_live_…` from https://billing.creds.im. There is no anonymous token path; every call is metered to the caller's wallet."
       },
       {
-        "url": "https://render.flatwrite.md/render",
+        "url": "https://flatwrite.creds.im/v1/render",
         "transport": "http",
         "method": "POST",
         "headers": {
           "Content-Type": "application/json",
-          "X-Api-Key": "<server-to-server key \u2014 clients mint X-Mcp-Token instead>"
+          "Authorization": "Bearer <creds_live_… key>"
         },
-        "authNote": "Browser clients mint a short-lived X-Mcp-Token from https://render.flatwrite.md/mcp-token first. Server-to-server clients may use X-Api-Key directly."
+        "authNote": "Authenticate with `Authorization: Bearer creds_live_…` — get a key at https://billing.creds.im. There is no anonymous token path; every call is metered to the caller's wallet."
       }
     ],
     "tools": [
@@ -45,7 +45,7 @@
             },
             "font": {
               "type": "string",
-              "description": "Font family \u2014 must be a bundled family.",
+              "description": "Font family — must be a bundled family.",
               "enum": [
                 "Inter",
                 "JetBrains Mono",
@@ -171,7 +171,7 @@
             },
             "docEngine": {
               "type": "string",
-              "description": "Document engine \u2014 \"none\" emits plain CSS; \"pagedjs\"/\"vivliostyle\" wrap the output in @page rules.",
+              "description": "Document engine — \"none\" emits plain CSS; \"pagedjs\"/\"vivliostyle\" wrap the output in @page rules.",
               "enum": [
                 "none",
                 "pagedjs",
@@ -188,7 +188,7 @@
             },
             "theme": {
               "type": "string",
-              "description": "Theme identifier rendered as body[data-theme=\"...\"] so consumer CSS can theme via attribute selectors. Free-form (alphanumeric, dash, underscore) \u2014 common values are \"light\" and \"dark\"."
+              "description": "Theme identifier rendered as body[data-theme=\"...\"] so consumer CSS can theme via attribute selectors. Free-form (alphanumeric, dash, underscore) — common values are \"light\" and \"dark\"."
             }
           },
           "required": [],
@@ -218,7 +218,7 @@
               "enum": [
                 "html"
               ],
-              "description": "Output format \u2014 always \"html\" for render tools."
+              "description": "Output format — always \"html\" for render tools."
             },
             "document": {
               "type": "object",
@@ -749,7 +749,7 @@
       },
       {
         "name": "render_markdown_preview",
-        "description": "Triggers the editor's built-in preview pane. No HTML is returned \u2014 this tool produces a visual side-effect only. Agents that need HTML output must use render_markdown instead.",
+        "description": "Triggers the editor's built-in preview pane. No HTML is returned — this tool produces a visual side-effect only. Agents that need HTML output must use render_markdown instead.",
         "category": "render",
         "inputSchema": {
           "type": "object",
@@ -774,7 +774,7 @@
               "enum": [
                 "preview"
               ],
-              "description": "Result modality \u2014 always \"preview\"."
+              "description": "Result modality — always \"preview\"."
             },
             "documentId": {
               "description": "Stable identifier for the previewed document.",
@@ -828,7 +828,7 @@
               "enum": [
                 "html"
               ],
-              "description": "Export format \u2014 always \"html\"."
+              "description": "Export format — always \"html\"."
             },
             "downloadUrl": {
               "description": "Blob URL of the exported HTML (temporary, valid for the session).",
@@ -883,7 +883,7 @@
               "enum": [
                 "pdf"
               ],
-              "description": "Export format \u2014 always \"pdf\"."
+              "description": "Export format — always \"pdf\"."
             },
             "pageCount": {
               "description": "Number of pages in the rendered output, if known.",
@@ -959,7 +959,7 @@
       },
       {
         "name": "assist_document",
-        "description": "Rewrite, shorten, fix grammar, or apply a custom instruction to markdown via FlatWrite Assist (Morph: Reflex + Router + Compact + Fast Models). Returns full markdown plus the edited piece. Does not modify the editor \u2014 apply with update_document_content if desired. When selectionStart and selectionEnd are provided, only that span is rewritten.",
+        "description": "Rewrite, shorten, fix grammar, or apply a custom instruction to markdown via FlatWrite Assist. Returns full markdown plus the edited piece. Does not modify the editor — apply with update_document_content if desired. When selectionStart and selectionEnd are provided, only that span is rewritten.",
         "category": "assist",
         "inputSchema": {
           "type": "object",
@@ -997,12 +997,14 @@
               "description": "Optional selection text (defaults to markdown.slice(start, end))."
             }
           },
-          "required": ["markdown"]
+          "required": [
+            "markdown"
+          ]
         },
         "outputSchema": {
           "type": "object",
           "title": "AssistDocumentOutput",
-          "description": "Result of Morph-powered document assist. Returns full markdown with the edit applied, plus the edited piece for selection-scoped edits. Does not modify the editor automatically.",
+          "description": "Result of AI document assist. Returns full markdown with the edit applied, plus the edited piece for selection-scoped edits. Does not modify the editor automatically.",
           "required": [
             "ok",
             "markdown",
@@ -1037,37 +1039,7 @@
             },
             "model": {
               "type": "string",
-              "description": "Morph Fast Model id that produced the edit."
-            },
-            "routing": {
-              "type": "object",
-              "description": "Model Router outcome.",
-              "additionalProperties": false,
-              "properties": {
-                "tier": {
-                  "type": "string",
-                  "description": "easy | medium | hard"
-                },
-                "difficulty": {
-                  "type": "string"
-                },
-                "confidence": {
-                  "type": [
-                    "number",
-                    "null"
-                  ]
-                },
-                "domain": {
-                  "type": [
-                    "string",
-                    "null"
-                  ]
-                }
-              }
-            },
-            "compacted": {
-              "type": "boolean",
-              "description": "Whether Compact ran on the input before generation."
+              "description": "Model id that produced the edit."
             },
             "usage": {
               "type": [
@@ -1075,11 +1047,6 @@
                 "null"
               ],
               "description": "Token usage from the model call, when available.",
-              "additionalProperties": true
-            },
-            "reflex": {
-              "type": "object",
-              "description": "Reflex classifier labels for user and assistant turns.",
               "additionalProperties": true
             },
             "selection": {
@@ -1115,19 +1082,20 @@
   },
   "apps": {
     "$schema": "https://webmcp.org/schemas/model-context-v1.json",
-    "name": "FlatWrite Render \u2014 Apps",
+    "name": "FlatWrite Render — Apps",
     "version": "1.0.0",
     "surfaceMode": "app",
     "status": "ready",
     "handlers": [
       {
-        "url": "https://render.flatwrite.md/render?surface=app",
+        "url": "https://flatwrite.creds.im/v1/render?surface=app",
         "transport": "http",
         "method": "POST",
         "headers": {
-          "Content-Type": "application/json"
+          "Content-Type": "application/json",
+          "Authorization": "Bearer <creds_live_… key>"
         },
-        "authNote": "Browser clients mint a short-lived X-Mcp-Token from https://render.flatwrite.md/mcp-token first. Server-to-server clients may use X-Api-Key directly."
+        "authNote": "Authenticate with `Authorization: Bearer creds_live_…` from https://billing.creds.im. There is no anonymous token path; every call is metered to the caller's wallet."
       }
     ],
     "tools": [
@@ -1148,7 +1116,7 @@
             },
             "font": {
               "type": "string",
-              "description": "Font family \u2014 must be a bundled family.",
+              "description": "Font family — must be a bundled family.",
               "enum": [
                 "Inter",
                 "JetBrains Mono",
@@ -1274,7 +1242,7 @@
             },
             "docEngine": {
               "type": "string",
-              "description": "Document engine \u2014 \"none\" emits plain CSS; \"pagedjs\"/\"vivliostyle\" wrap the output in @page rules.",
+              "description": "Document engine — \"none\" emits plain CSS; \"pagedjs\"/\"vivliostyle\" wrap the output in @page rules.",
               "enum": [
                 "none",
                 "pagedjs",
@@ -1291,7 +1259,7 @@
             },
             "theme": {
               "type": "string",
-              "description": "Theme identifier rendered as body[data-theme=\"...\"] so consumer CSS can theme via attribute selectors. Free-form (alphanumeric, dash, underscore) \u2014 common values are \"light\" and \"dark\"."
+              "description": "Theme identifier rendered as body[data-theme=\"...\"] so consumer CSS can theme via attribute selectors. Free-form (alphanumeric, dash, underscore) — common values are \"light\" and \"dark\"."
             }
           },
           "required": [],
@@ -1321,7 +1289,7 @@
               "enum": [
                 "html"
               ],
-              "description": "Output format \u2014 always \"html\" for render tools."
+              "description": "Output format — always \"html\" for render tools."
             },
             "document": {
               "type": "object",

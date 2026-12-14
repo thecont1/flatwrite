@@ -1,12 +1,12 @@
 meta {
-  name: Assist health (GET /health)
+  name: Assist health (GET /v1/assist/health)
   type: http
   seq: 3
   tags: [assist, health]
 }
 
 get {
-  url: {{assistBaseUrl}}/health
+  url: {{assistBaseUrl}}/v1/assist/health
   body: none
   auth: none
 }
@@ -17,6 +17,6 @@ tests {
     const body = res.getBody();
     expect(body.ok).to.equal(true);
     expect(body.service).to.equal('flatwrite-assist');
-    expect(body.morphConfigured).to.be.a('boolean');
+    expect(body.llmConfigured).to.be.a('boolean');
   });
 }

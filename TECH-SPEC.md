@@ -9,7 +9,7 @@ FlatWrite has no always-on VM or container. The editor is a static browser appli
 | Plane | Responsibility | Implementation |
 |---|---|---|
 | Client | Editor, interactive conversion, OCR, tables, typography, pagination | Vanilla JS SPA, AnyDoc/pdf-inspector WASM, Tesseract.js, Paged.js, Vivliostyle |
-| Edge APIs | Render, extract, assist, MCP, token minting | Independent Cloudflare Workers on `*.flatwrite.md` |
+| Edge APIs | Render, extract, assist, MCP, token minting, metered PDF delivery | Independent Cloudflare Workers on `*.flatwrite.md` (legacy) and `flatwrite.creds.im/v1/*` (creds.im surface) |
 | Apex host | Static app and `/api/*` adapters | Vercel production deployment plus a Cloudflare Workers mirror |
 | Share backend | Paste storage for share links | External Dustebin service configured by `DUSTEBIN_BASE_URL` |
 
@@ -33,17 +33,24 @@ The browser app is framework-free vanilla JavaScript centered on `public/app.js`
 ```text
 flatwrite.md                    Cloudflare-proxied Vercel: static public/ app + serverless /api/* handlers
 *.thecontrarian.workers.dev     Cloudflare mirror of the static app and /api routing shim
-render.flatwrite.md             render API + /mcp-token
-extract.flatwrite.md            extract API + /mcp-token
-assist.flatwrite.md             Morph AI-assist API + /mcp-token
-mcp.flatwrite.md                MCP Streamable HTTP transport
+render.flatwrite.md             render API                            (legacy surface)
+extract.flatwrite.md            extract API                           (legacy surface)
+assist.flatwrite.md             AI-assist API                         (legacy surface)
+mcp.flatwrite.md                MCP Streamable HTTP transport          (legacy surface)
+flatwrite.creds.im              unified creds.im surface:
+  /v1/render*                   render API                             (creds_live_ metered)
+  /v1/assist*                   assist API, /v1/assist/health          (creds_live_ metered)
+  /v1/extract*                  extract API                            (creds_live_ metered)
+  /v1/projects*                 flatwrite-deliver: metered PDF projects
+  /mcp*                         MCP Streamable HTTP transport
+creds-billing                   shared prepaid wallet + BillingRPC (separate repo: websites/creds-billing)
 ```
 
 Operational facts:
 
 - Pushing `main` ships the production apex through Vercel's git integration.
 - The root `wrangler deploy` updates only the Workers mirror described by `wrangler.jsonc`; no production apex route is declared in that file.
-- Each subdomain Worker deploys independently from `workers/flatwrite-*/` with its own `wrangler.toml`.
+- Each edge Worker deploys independently from `workers/flatwrite-*/` with its own `wrangler.toml`; the metered workers bind `creds-billing` as the `BILLING` service binding (`BillingRPC` entrypoint).
 - `workers/flatwrite-extract/deploy.sh` forces the correct config/environment and stashes `public/_redirects` during upload so staging cannot steal the production route and Cloudflare's validator does not reject the SPA fallback.
 
 ### Secrets inventory
@@ -52,10 +59,12 @@ Operational facts:
 |---|---|---|
 | `flatwrite` mirror | `INTERNAL_RENDER_KEY`, `DUSTEBIN_BASE_URL` | Render forwarding and share paste access |
 | `flatwrite-render` | `API_KEY`, `INTERNAL_RENDER_KEY` | Public auth and HMAC-signed forwarding to `/api/render` |
-| `flatwrite-extract` | `API_KEY` | API-key verification and HMAC token minting |
-| `flatwrite-assist` | `API_KEY`, Morph credentials | Public auth and Morph access |
+| `flatwrite-extract` | `API_KEY` | API-key verification |
+| `flatwrite-assist` | `API_KEY`, OpenRouter credentials | Public auth and model access |
+| `flatwrite-deliver` | `API_KEY`, `DOWNLOAD_TOKEN_SECRET` (optional) | Public auth and delivered-PDF download-token signing |
+| `flatwrite-mcp` | `API_KEY` | Public auth; forwards the caller's `creds_live_` key upstream |
 
-`EXTRACT_SERVICE_URL` and `INTERNAL_EXTRACT_KEY` are retired; tests assert that they remain absent from live source.
+Every metered worker also carries the `BILLING` service binding to `creds-billing#BillingRPC` — `identify`/`quote`/`authorize`/`commit`/`release` against the shared wallet. `EXTRACT_SERVICE_URL` and `INTERNAL_EXTRACT_KEY` are retired; tests assert that they remain absent from live source.
 
 ## 3. Document conversion pipeline
 
@@ -92,11 +101,11 @@ app.js → local-extract.js → extract-worker.js → extract-core.js
 
 ## 4. Extract API Worker
 
-`workers/flatwrite-extract/` implements `POST https://extract.flatwrite.md/extract`:
+`workers/flatwrite-extract/` implements `POST https://flatwrite.creds.im/v1/extract` (legacy: `POST https://extract.flatwrite.md/extract`):
 
 ```text
 multipart/form-data upload (≤25 MiB)
-  → auth (X-Api-Key or X-Mcp-Token)
+  → auth (creds_live_ key or operator X-Api-Key)
   → extension/type validation
   → in-process WASM conversion
   → { markdown, metadata } or structured error
@@ -123,17 +132,22 @@ After fetching, the browser constructs a `File` and runs the same local conversi
 
 ## 6. Render, share, assist, and MCP
 
-- **Render:** `render.flatwrite.md` is a JSON-first facade over the canonical `/api/render` handler. `core/render.js` backs the HTTP API and MCP surfaces. The browser preview uses a parallel marked pipeline with matching task-list, math, sanitization, and document-CSS behavior; parity is pinned by tests rather than shared imports. Legacy YAML input is preserved.
+- **Render:** `flatwrite.creds.im/v1/render` (legacy `render.flatwrite.md/render`) is a JSON-first facade over the canonical `/api/render` handler. `core/render.js` backs the HTTP API and MCP surfaces. The browser preview uses a parallel marked pipeline with matching task-list, math, sanitization, and document-CSS behavior; parity is pinned by tests rather than shared imports. Legacy YAML input is preserved.
 - **Share:** `/api/share` posts markdown plus style frontmatter to Dustebin with `language: "markdown"`; `/api/s` resolves the paste id. The client enforces a 400,000-character share limit. The server currently requests `expiration: "30d"`, while the client toast says links are available for up to 7 days — a known copy/contract inconsistency that should be reconciled before documenting a precise lifetime.
-- **Assist:** `assist.flatwrite.md` implements the Morph pipeline documented in `docs/MORPH-ASSIST.md` (Reflex → Router → Compact → Fast model). The API and WebMCP bridge exist, but the visible editor toolbar is still deliberately gated behind the “coming soon” toast.
-- **MCP:** the same tool implementations back the stdio server, Streamable HTTP Worker, in-browser WebMCP tools, and HTTP API. See `mcp/MCP.md`.
+- **Assist:** `flatwrite.creds.im/v1/assist` (legacy `assist.flatwrite.md/assist`) implements the single-call model pipeline documented in `docs/ASSIST.md`. The API and WebMCP bridge exist, but the visible editor toolbar is still deliberately gated behind the “coming soon” toast.
+- **MCP:** the same tool implementations back the stdio server, Streamable HTTP Worker (`flatwrite.creds.im/mcp`, legacy `mcp.flatwrite.md/mcp`), in-browser WebMCP tools, and HTTP API. See `mcp/MCP.md`.
+- **PDF delivery:** `flatwrite.creds.im/v1/projects*` (`flatwrite-deliver`) owns the metered project ledger — open/passes/budget/estimate/status are free; `deliver` is the single billable event, settled authorize→commit against the caller's creds.im wallet. See `AGENT-PDF-CONTRACT.md`.
 
 ## 7. Authentication and security model
 
 Public Workers use two credential types:
 
-- **`X-Api-Key`:** long-lived server-to-server secret. Any request carrying an `Origin` header is rejected with `API_KEY_NOT_ALLOWED_FROM_BROWSER`, and preflight responses do not advertise the header.
-- **`X-Mcp-Token`:** 60-second HMAC-signed token minted by `POST /mcp-token` for trusted browser origins. Render/extract tokens use scope `mcp`; assist tokens use scope `assist`.
+- **`creds_live_…` (creds.im key):** the metered credential, accepted as `Authorization: Bearer` or `X-Api-Key` on the `/v1/*` surfaces. Resolved through the `BILLING` service binding (`identify`/`authorize`/`commit`/`release`) against the shared prepaid wallet at billing.creds.im; top up there. On metered calls the worker authorizes before work and commits on success. Definitive rejections release the hold; unknown commit outcomes retry the same reservation and are never blind-released. Browser `Origin` is not policed for it and no CORS headers are emitted, so browsers cannot read creds-keyed responses.
+- **`X-Api-Key`:** long-lived operator secret (`env.API_KEY`), server-to-server only and unmetered. Any request carrying an `Origin` header is rejected with `API_KEY_NOT_ALLOWED_FROM_BROWSER`, and preflight responses do not advertise the header. The metered creds path does not depend on it: a deployment may omit or rotate away `API_KEY` entirely and `/v1/*` keeps serving — a request that can only be operator-authenticated then gets a plain 401 rather than a 500, because the operator credential simply does not exist there.
+
+There is no anonymous browser credential. The former `X-Mcp-Token` path was removed: its mint endpoints trusted only the client-supplied `Origin` header, which any HTTP client can forge, letting anyone mint free tokens and spend upstream LLM/render costs uncharged. flatwrite.md's own pages reach the metered API through same-origin `/api/agent-render` and `/api/agent-assist` proxies (`api/agent-*.js`, routed in `index.js` and `vercel.json`) that attach the site's funded `creds_live_…` key server-side (`FLATWRITE_CREDS_KEY` env) with a per-IP rate limit — human usage on the site stays free and is metered to FlatWrite's wallet. The per-IP limit is abuse damping, not authentication: the proxies are unauthenticated by design, and a distributed client can still spend the site's wallet within those limits. A proof-of-human gate (e.g. Turnstile) or per-session quotas remain the hardening step if scripted burn ever materialises.
+
+Known settlement residual (stateless ops): render/assist/extract retry an unknown commit outcome inline on the same reservation and never blind-release, but they hold nothing durable. If every inline retry stays ambiguous, the caller receives 503 with no result while the first commit may in fact have landed — and a fresh caller-level retry authorizes a NEW reservation that cannot dedupe against the orphaned one, so it can double-charge. The honest recovery today is to reconcile `/v1/usage` at billing.creds.im before retrying; closing the gap properly needs a client-supplied idempotency key plumbed through `authorize`, which the PDF project flow already approximates with its Durable-Object hold. Metered PDF delivery does not share this residual: its hold is persisted in the DO and replayed byte-identically.
 
 HMAC comparison is constant-time. Trusted origins include the apex, single-label `*.flatwrite.md` subdomains such as `www`, and worker-specific local-development allowances. CORS is allowlist-only.
 
@@ -156,12 +170,16 @@ Canonical public errors:
 | Scanned/image-only PDF | 422 | `NEEDS_OCR` | wrapped conversion |
 | Encrypted file | 422 | `ENCRYPTED` | wrapped conversion |
 | Conversion engine failure | 500 | `CONVERT_FAILED` | wrapped conversion |
-| Invalid/expired token | 401 | `INVALID_TOKEN` | flat |
 | API key used from a browser | 401 | `API_KEY_NOT_ALLOWED_FROM_BROWSER` | flat |
 | Untrusted origin | 403 | `ORIGIN_NOT_ALLOWED` | flat |
-| Rate limit | 429 | `RATE_LIMIT` | flat |
+| Rate limit (unmetered traffic only — metered calls are bounded by the wallet, never per-IP) | 429 | `RATE_LIMIT` | flat |
 | Retired `/api/import-url` | 410 | `ENDPOINT_RETIRED` | flat |
 | Missing Worker secret | 500 | `MISCONFIGURED` | flat |
+| Unknown/revoked creds.im key | 401 | `UNAUTHORIZED` | flat (assist: `{ok:false,error:{…}}`) |
+| creds.im key not allowed for the op | 403 | `FORBIDDEN` | flat |
+| Wallet cannot cover the charge | 402 | `INSUFFICIENT_CREDITS` (+`available_micros`) | flat |
+| Budget cap exceeded | 402 | `BUDGET_EXCEEDED` | flat |
+| Billing service unreachable/refused | 503 | `BILLING_UNAVAILABLE` / `BILLING_ERROR` | flat — fail closed |
 
 Browser conversion maps the same codes into user-facing UI. Audio and blank-image metadata stubs are successful responses, not errors.
 
@@ -213,7 +231,8 @@ api/                        canonical serverless handlers shared by Vercel/Worke
   import-url.js             retired endpoint; returns 410
   render.js                 canonical render handler
   share.js, s.js            Dustebin share creation/resolution
-workers/                    independent render/extract/assist/MCP Workers
+workers/                    independent render/extract/assist/MCP/deliver Workers
+  creds-billing.js          shared BillingRPC client (identify/quote/authorize/commit/release)
 mcp/                        stdio MCP server and MCP manual
 core/                       shared render, typography, math, auth, and utility logic
 scripts/                    vendoring, measurement, fixtures, and e2e helpers

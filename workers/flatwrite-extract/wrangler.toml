@@ -35,26 +35,45 @@ compatibility_date = "2026-06-24"
 # against by always passing --env. Do not deploy this worker manually
 # without an environment.
 
+# creds-billing BillingRPC — meters creds_live_ keys on the /v1/* surface.
+# Declared at top level so `wrangler dev` (which reads the top-level
+# config) resolves it, and repeated per environment because named envs
+# do not reliably inherit service bindings.
+[[services]]
+binding = "BILLING"
+service = "creds-billing"
+entrypoint = "BillingRPC"
+
 [vars]
 # Comma-separated list of extra CORS origins to trust. Production leaves
 # this empty; the strict allowlist (https://flatwrite.md and
 # https://*.flatwrite.md) is the only thing that matters. Local dev and
 # CI can opt in to e.g. "http://127.0.0.1:8080,http://localhost:3000" so
 # the worker accepts requests from a local editor without a real DNS
-# hostname. Treat this like a secret — anyone in the list can call
-# /mcp-token and /extract.
+# hostname. Treat this like a secret — anyone in the list gets CORS
+# headers for /extract (auth is still required).
 ALLOWED_DEV_ORIGINS = ""
 
 # Workers Logs (free tier).
 [observability]
 enabled = true
 
-# Production: the real worker name and the public route. The explicit
+# Production: the real worker name and the public routes. The explicit
 # `name` keeps the worker identical to the pre-environments deployment
 # (without it wrangler would name it `flatwrite-extract-production`).
+# Both surfaces are routed: the legacy flatwrite.md paths and the
+# creds.im /v1/* paths (cutover — old paths keep working).
 [env.production]
 name = "flatwrite-extract"
-route = { pattern = "extract.flatwrite.md/*", zone_name = "flatwrite.md" }
+routes = [
+  { pattern = "extract.flatwrite.md/*", zone_name = "flatwrite.md" },
+  { pattern = "flatwrite.creds.im/v1/extract*", zone_name = "creds.im" },
+]
+
+[[env.production.services]]
+binding = "BILLING"
+service = "creds-billing"
+entrypoint = "BillingRPC"
 
 [env.production.vars]
 ALLOWED_DEV_ORIGINS = ""
@@ -65,6 +84,11 @@ ALLOWED_DEV_ORIGINS = ""
 [env.staging]
 name = "flatwrite-extract-staging"
 workers_dev = true
+
+[[env.staging.services]]
+binding = "BILLING"
+service = "creds-billing"
+entrypoint = "BillingRPC"
 
 [env.staging.vars]
 ALLOWED_DEV_ORIGINS = ""

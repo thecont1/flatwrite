@@ -1,19 +1,18 @@
 meta {
-  name: WebMCP assist_document (browser token)
+  name: WebMCP assist_document (site proxy)
   type: http
   seq: 4
-  tags: [webmcp, http-backed, assist, browser-auth]
+  tags: [webmcp, http-backed, assist, site-proxy]
 }
 
 post {
-  url: {{assistBaseUrl}}/assist
+  url: {{shareBaseUrl}}/api/agent-assist
   body: json
   auth: none
 }
 
 headers {
   Content-Type: application/json
-  X-Mcp-Token: {{assistMcpToken}}
 }
 
 body:json {
@@ -21,11 +20,6 @@ body:json {
     "markdown": "# Browser draft\n\nTeh sentence needs fixing.",
     "mode": "fix_grammar"
   }
-}
-
-script:pre-request {
-  // Token minting is collection-level; this request only opts in by declaring
-  // X-Mcp-Token. The collection script writes the current token to the header.
 }
 
 script:post-response {
@@ -39,12 +33,12 @@ script:post-response {
 }
 
 tests {
-  test("browser-auth response matches assist_document schema", function() {
+  test("site-proxy response matches assist_document schema", function() {
     expect(res.getStatus()).to.equal(200);
     const body = res.getBody();
     const allowedRootKeys = [
-      'ok', 'markdown', 'piece', 'scope', 'explanation', 'model', 'routing',
-      'compacted', 'usage', 'reflex', 'selection', 'nextSuggestedTool'
+      'ok', 'markdown', 'piece', 'scope', 'explanation', 'model',
+      'usage', 'selection', 'nextSuggestedTool'
     ];
     expect(Object.keys(body).filter((key) => !allowedRootKeys.includes(key))).to.deep.equal([]);
     expect(body.ok).to.equal(true);
@@ -53,22 +47,9 @@ tests {
     expect(['selection', 'document']).to.include(body.scope);
     if (body.explanation != null) expect(body.explanation).to.be.a('string');
     if (body.model != null) expect(body.model).to.be.a('string');
-    if (body.compacted != null) expect(body.compacted).to.be.a('boolean');
     if (body.nextSuggestedTool != null) expect(body.nextSuggestedTool).to.be.a('string');
-    if (body.routing != null) {
-      expect(body.routing).to.be.an('object').and.not.an('array');
-      const allowedRoutingKeys = ['tier', 'difficulty', 'confidence', 'domain'];
-      expect(Object.keys(body.routing).filter((key) => !allowedRoutingKeys.includes(key))).to.deep.equal([]);
-      if (body.routing.tier != null) expect(body.routing.tier).to.be.a('string');
-      if (body.routing.difficulty != null) expect(body.routing.difficulty).to.be.a('string');
-      if (body.routing.confidence != null) expect(body.routing.confidence).to.be.a('number');
-      if (body.routing.domain != null) expect(body.routing.domain).to.be.a('string');
-    }
     if (body.usage !== undefined) {
       expect(body.usage === null || (typeof body.usage === 'object' && body.usage !== null && !Array.isArray(body.usage))).to.equal(true);
-    }
-    if (body.reflex !== undefined) {
-      expect(typeof body.reflex === 'object' && body.reflex !== null && !Array.isArray(body.reflex)).to.equal(true);
     }
     if (body.selection !== undefined) {
       expect(body.selection === null || (typeof body.selection === 'object' && body.selection !== null && !Array.isArray(body.selection))).to.equal(true);
@@ -82,6 +63,8 @@ tests {
 }
 
 docs {
-  Assist tokens use scope `assist`, require an allowed Origin to mint, expire
-  after 60 seconds, and report expiresAt in Unix epoch seconds.
+  The human free path: flatwrite.md's same-origin /api/agent-assist proxy
+  holds the site's funded creds_live_ key server-side and forwards to the
+  metered /v1/assist upstream. Requires FLATWRITE_CREDS_KEY on the site
+  deployment; agents calling flatwrite.creds.im directly need their own key.
 }

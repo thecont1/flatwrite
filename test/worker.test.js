@@ -124,7 +124,7 @@ describe("Worker auth + method", () => {
     // The X-Api-Key header is intentionally NOT advertised to browsers.
     const allow = resp.headers.get("Access-Control-Allow-Headers") || "";
     expect(allow.toLowerCase()).not.toContain("x-api-key");
-    expect(allow.toLowerCase()).toContain("x-mcp-token");
+    expect(allow.toLowerCase()).not.toContain("x-mcp-token");
   });
 
   test("OPTIONS preflight returns 204 for *.flatwrite.md subdomain", async () => {
@@ -177,72 +177,38 @@ describe("Worker auth + method", () => {
   });
 });
 
-describe("/mcp-token", () => {
-  test("mints a token for a trusted origin", async () => {
+describe("removed token path", () => {
+  // The X-Mcp-Token mint endpoints were removed: their Origin-only check
+  // was forgeable by any HTTP client, which let anyone mint free tokens
+  // and spend upstream costs uncharged. These tests pin the removal.
+  test("/mcp-token and /v1/render/token are gone", async () => {
     const { default: worker } = await loadWorker();
-    const resp = await worker.fetch(
-      new Request("https://render.flatwrite.md/mcp-token", {
-        method: "POST",
-        headers: { Origin: "https://flatwrite.md" },
-      }),
-      { API_KEY: KEY, INTERNAL_RENDER_KEY: SECRET },
-    );
-    expect(resp.status).toBe(200);
-    const body = await resp.json();
-    expect(body.token).toMatch(/^[-_A-Za-z0-9]+\.[-_A-Za-z0-9]+$/);
-    expect(body.scope).toBe("mcp");
-    expect(typeof body.expiresAt).toBe("number");
-  });
-
-  test("rejects token minting from an untrusted origin", async () => {
-    const { default: worker } = await loadWorker();
-    const resp = await worker.fetch(
-      new Request("https://render.flatwrite.md/mcp-token", {
-        method: "POST",
-        headers: { Origin: "https://attacker.example" },
-      }),
-      { API_KEY: KEY, INTERNAL_RENDER_KEY: SECRET },
-    );
-    expect(resp.status).toBe(403);
-    expect((await resp.json()).code).toBe("ORIGIN_NOT_ALLOWED");
-  });
-
-  test("rate-limits /mcp-token per IP after the threshold", async () => {
-    const { default: worker } = await loadWorker();
-    const headers = {
-      Origin: "https://flatwrite.md",
-      "CF-Connecting-IP": "192.0.2.1",
-    };
-    let lastOk;
-    for (let i = 0; i < 10; i++) {
-      lastOk = await worker.fetch(
-        new Request("https://render.flatwrite.md/mcp-token", {
+    for (const path of ["/mcp-token", "/v1/render/token"]) {
+      const resp = await worker.fetch(
+        new Request(`https://render.flatwrite.md${path}`, {
           method: "POST",
-          headers,
+          headers: { Origin: "https://flatwrite.md" },
         }),
         { API_KEY: KEY, INTERNAL_RENDER_KEY: SECRET },
       );
-      expect(lastOk.status).toBe(200);
+      expect(resp.status).toBe(404);
     }
-    const blocked = await worker.fetch(
-      new Request("https://render.flatwrite.md/mcp-token", {
-        method: "POST",
-        headers,
-      }),
-      { API_KEY: KEY, INTERNAL_RENDER_KEY: SECRET },
-    );
-    expect(blocked.status).toBe(429);
-    expect((await blocked.json()).code).toBe("RATE_LIMIT");
+  });
 
-    // A different IP should still be allowed.
-    const other = await worker.fetch(
-      new Request("https://render.flatwrite.md/mcp-token", {
-        method: "POST",
-        headers: { Origin: "https://flatwrite.md", "CF-Connecting-IP": "192.0.2.2" },
+  test("a forged X-Mcp-Token does not authenticate", async () => {
+    const { default: worker } = await loadWorker();
+    const resp = await worker.fetch(
+      req({
+        headers: {
+          "Content-Type": "application/json",
+          "X-Mcp-Token": "forged.token.value",
+          Origin: "https://flatwrite.md",
+        },
+        body: { markdown: "# hi" },
       }),
       { API_KEY: KEY, INTERNAL_RENDER_KEY: SECRET },
     );
-    expect(other.status).toBe(200);
+    expect(resp.status).toBe(401);
   });
 });
 

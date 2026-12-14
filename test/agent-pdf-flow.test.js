@@ -22,7 +22,8 @@
  * drives one of them and pins the parity of the other.
  *
  * The stack under test is the real one: the render service produces the
- * pages, the billing worker owns the ledger and the meter.
+ * pages, the deliver worker owns the ledger and settles each delivery on
+ * the caller's creds.im wallet (here an in-memory BillingRPC stand-in).
  */
 
 import { describe, test, expect, beforeAll, afterAll } from "bun:test";
@@ -44,6 +45,9 @@ const MARKDOWN = [
   "| 20.04.2022 | Return filed |",
 ].join("\n");
 
+const CREDS_KEY = "creds_live_localtest";
+const CREDS_HEADERS = { Authorization: `Bearer ${CREDS_KEY}` };
+
 /** A stand-in for the MCP server that just records the registrations. */
 function fakeServer() {
   const tools = new Map();
@@ -63,10 +67,16 @@ let tools;
 
 beforeAll(async () => {
   renderServer = createRenderService();
-  // Explicit fixture env: inheriting the shell's FLATWRITE_BILLING_API_KEY
-  // (or a live-mode FLATWRITE_DRY_RUN=false) would authenticate-break or
-  // money-move a test that expects an open dry-run service.
-  billingServer = createBillingService({ API_KEY: "", DRY_RUN: "true" });
+  // Explicit fixture env: the local wallet stand-in is always bound, so
+  // the metered path runs without the sibling creds-billing repo. A
+  // download-token secret makes the delivered artifact URL openable
+  // without credentials, the way a signed URL works in production.
+  billingServer = createBillingService({
+    DOWNLOAD_TOKEN_SECRET: "test-download-secret",
+    // Pin the wallet: the factory also reads the developer's shell env,
+    // and an exported balance must never decide the flow's affordability.
+    BILLING_BALANCE_MICROS: 1_000_000_000,
+  });
 
   await new Promise((resolve) => renderServer.listen(0, resolve));
   await new Promise((resolve) => billingServer.listen(0, resolve));
@@ -77,7 +87,7 @@ beforeAll(async () => {
   billingServer.runtimeEnv.PUBLIC_BASE_URL = billingUrl;
 
   const server = fakeServer();
-  registerPdfProjectTools(server, { renderUrl, billingUrl });
+  registerPdfProjectTools(server, { renderUrl, deliverUrl: billingUrl, credsKey: CREDS_KEY });
   tools = server.tools;
 });
 
@@ -89,7 +99,11 @@ afterAll(async () => {
 describe("the metered PDF tools", () => {
   test("both surfaces register the same four tools with the same fields", () => {
     const stdioServer = fakeServer();
-    registerPdfProjectTools(stdioServer, { renderUrl: "http://127.0.0.1:1", billingUrl: "http://127.0.0.1:1" });
+    registerPdfProjectTools(stdioServer, {
+      renderUrl: "http://127.0.0.1:1",
+      deliverUrl: "http://127.0.0.1:1",
+      credsKey: CREDS_KEY,
+    });
 
     const workerServer = fakeServer();
     registerWorkerTools(workerServer, () => ({}));
@@ -119,20 +133,20 @@ describe("the metered PDF tools", () => {
     expect(data.projectId).toBeTruthy();
     // The rate is deterministic; the estimate prices the document alone
     // and is not a promise about the total.
-    expect(data.rate.perUnit).toBeGreaterThan(0);
-    expect(data.estimate.amount).toBeGreaterThan(0);
+    expect(data.rate.microsPerUnit).toBeGreaterThan(0);
+    expect(data.estimate.micros).toBeGreaterThan(0);
     expect(data.estimate.breakdown).toBeTruthy();
     // The budget is the work limit.
-    expect(data.budget.amount).toBeGreaterThan(data.estimate.amount);
+    expect(data.budget.micros).toBeGreaterThan(data.estimate.micros);
     expect(data.pageCount).toBeGreaterThan(0);
     expect(data.pageCountSource).toBe("paginated");
-    expect(data.billing).toBe("free");
+    expect(data.billing).toBe("creds");
   }, 30000);
 
   test("the budget bounds the work: a pass past it is refused", async () => {
     const opened = await tools.get("open_project").handler({ markdown: MARKDOWN, budget: 4 });
     const projectId = opened.structuredContent.projectId;
-    expect(opened.structuredContent.budget.amount).toBe(4);
+    expect(opened.structuredContent.budget.micros).toBe(40000);
 
     const refused = await tools.get("check_pdf_layout").handler({ projectId, markdown: MARKDOWN });
     expect(refused.structuredContent.ok).toBe(false);
@@ -166,12 +180,12 @@ describe("the metered PDF tools", () => {
     expect(data.report.pages.length).toBeGreaterThan(0);
     expect(data.runningTotal.units).toBeGreaterThanOrEqual(data.report.pages.length);
     expect(data.passCount).toBe(1);
-    expect(data.budget.amount).toBeGreaterThan(0);
+    expect(data.budget.micros).toBeGreaterThan(0);
 
     await tools.get("abandon_project").handler({ projectId });
   }, 30000);
 
-  test("render_pdf delivers a PDF and a receipt, and bills exactly once", async () => {
+  test("render_pdf delivers once, bills once, and recovers the settled artifact without rerendering", async () => {
     const opened = await tools.get("open_project").handler({ markdown: MARKDOWN });
     const projectId = opened.structuredContent.projectId;
 
@@ -189,17 +203,65 @@ describe("the metered PDF tools", () => {
     expect(fetched.headers.get("content-type")).toContain("application/pdf");
     const bytes = new Uint8Array(await fetched.arrayBuffer());
     expect(String.fromCharCode(bytes[0], bytes[1], bytes[2], bytes[3])).toBe("%PDF");
-    expect(data.receipt.amount).toBeGreaterThan(0);
+    expect(data.receipt.micros).toBeGreaterThan(0);
     expect(data.receipt.eventId).toMatch(/^evt_/);
+    expect(data.receipt.rail).toBe("creds");
 
-    // The ledger holds exactly one billable event, and a second delivery
-    // of the same project is refused.
-    const status = await fetch(`${billingUrl}/projects/${projectId}`).then((r) => r.json());
+    // The ledger holds exactly one billable event.
+    const status = await fetch(`${billingUrl}/v1/projects/${projectId}`, {
+      headers: CREDS_HEADERS,
+    }).then((r) => r.json());
     expect(status.event).toBeTruthy();
     expect(status.pending.billable).toBe(true);
 
-    const again = await tools.get("render_pdf").handler({ projectId });
-    expect(again.structuredContent.ok).toBe(false);
+    // A second render_pdf does not render at all: the project can never
+    // take a second delivery by design, so the tool recovers the settled
+    // artifact instead — the caller's way back from a lost delivery
+    // response. Even a markdown change cannot alter that (a new document
+    // means a new project), and the original artifact comes back
+    // byte-identical because nothing was re-rendered or re-delivered.
+    const again = await tools.get("render_pdf").handler({
+      projectId,
+      markdown: `${MARKDOWN}\n\nA late addition.`,
+    });
+    expect(again.structuredContent.ok).toBe(true);
+    expect(again.structuredContent.alreadyDelivered).toBe(true);
+    expect(again.structuredContent.receipt.duplicate).toBe(true);
+    expect(again.structuredContent.receipt.eventId).toBe(data.receipt.eventId);
+    expect(again.structuredContent.artifact.sha256).toBe(data.artifact.sha256);
+    expect(again.structuredContent.artifact.url).toContain("/document.pdf");
+  }, 30000);
+
+  test("render_pdf retries the byte-identical delivery when settlement is ambiguous", async () => {
+    const opened = await tools.get("open_project").handler({ markdown: MARKDOWN });
+    const projectId = opened.structuredContent.projectId;
+    const billing = billingServer.runtimeEnv.BILLING;
+    const realCommit = billing.commit.bind(billing);
+    let attempts = 0;
+    let failOnce = true;
+    billing.commit = async (reservationId, accountId, request) => {
+      attempts += 1;
+      const result = await realCommit(reservationId, accountId, request);
+      // The debit lands, then the response is lost. Retrying the exact
+      // bytes must recover the duplicate settlement, never charge again.
+      if (failOnce) { failOnce = false; throw new Error("rpc down"); }
+      return result;
+    };
+
+    try {
+      const delivered = await tools.get("render_pdf").handler({ projectId });
+      expect(delivered.structuredContent.ok).toBe(true);
+      expect(delivered.structuredContent.receipt.micros).toBeGreaterThan(0);
+      expect(attempts).toBe(2);
+    } finally {
+      billing.commit = realCommit;
+    }
+
+    const status = await fetch(`${billingUrl}/v1/projects/${projectId}`, {
+      headers: CREDS_HEADERS,
+    }).then((r) => r.json());
+    expect(status.project.state).toBe("DELIVERED");
+    expect(status.event).toBeTruthy();
   }, 30000);
 
   test("abandon_project charges nothing", async () => {
@@ -211,7 +273,9 @@ describe("the metered PDF tools", () => {
     expect(abandoned.structuredContent.ok).toBe(true);
     expect(abandoned.structuredContent.charged).toBe(false);
 
-    const status = await fetch(`${billingUrl}/projects/${projectId}`).then((r) => r.json());
+    const status = await fetch(`${billingUrl}/v1/projects/${projectId}`, {
+      headers: CREDS_HEADERS,
+    }).then((r) => r.json());
     expect(status.event).toBe(null);
     expect(status.pending.billable).toBe(false);
   }, 30000);
@@ -222,22 +286,28 @@ describe("the metered PDF tools", () => {
     expect(result.structuredContent.error.code).toBe("PROJECT_NOT_FOUND");
   });
 
-  test("the browser token cannot reach the metered tools", async () => {
-    // The 60-second, origin-minted token is the free tier, which is for
-    // humans. It must not become a free agent tier.
-    const tokenServer = fakeServer();
-    registerWorkerTools(tokenServer, () => ({ authKind: "token" }));
+  test("non-creds auth cannot reach the metered tools", async () => {
+    // Only a caller-held creds_live_ key may touch the metered tools.
+    // The operator key and any future non-wallet kind must not become
+    // a free agent tier — the anonymous X-Mcp-Token path was removed.
+    const keyServer = fakeServer();
+    registerWorkerTools(keyServer, () => ({ authKind: "key" }));
 
     for (const name of ["open_project", "check_pdf_layout", "render_pdf", "abandon_project"]) {
-      const result = await tokenServer.tools.get(name).handler({ projectId: "x", markdown: "# hi" });
+      const result = await keyServer.tools.get(name).handler({ projectId: "x", markdown: "# hi" });
       expect(result.structuredContent.ok).toBe(false);
       expect(result.structuredContent.error.code).toBe("ACCOUNT_REQUIRED");
     }
 
     // An account key reaches them.
-    const keyServer = fakeServer();
-    registerWorkerTools(keyServer, () => ({ authKind: "key", RENDER_PDF_URL: renderUrl, BILLING_URL: billingUrl }));
-    const allowed = await keyServer.tools.get("open_project").handler({ markdown: "# hi" });
+    const credsServer = fakeServer();
+    registerWorkerTools(credsServer, () => ({
+      authKind: "creds",
+      credsKey: CREDS_KEY,
+      RENDER_PDF_URL: renderUrl,
+      DELIVER_URL: billingUrl,
+    }));
+    const allowed = await credsServer.tools.get("open_project").handler({ markdown: "# hi" });
     expect(allowed.structuredContent.ok).toBe(true);
     expect(allowed.structuredContent.projectId).toBeTruthy();
   }, 30000);
@@ -245,9 +315,10 @@ describe("the metered PDF tools", () => {
   test("a service that is down is a typed error, not a crash", async () => {
     const brokenServer = fakeServer();
     registerWorkerTools(brokenServer, () => ({
-      authKind: "key",
+      authKind: "creds",
+      credsKey: CREDS_KEY,
       RENDER_PDF_URL: "http://127.0.0.1:1",
-      BILLING_URL: "http://127.0.0.1:1",
+      DELIVER_URL: "http://127.0.0.1:1",
     }));
     const result = await brokenServer.tools.get("open_project").handler({ markdown: "# hi" });
     expect(result.structuredContent.ok).toBe(false);

@@ -19,7 +19,7 @@
 
 const meter = require('./meter');
 
-const { WEIGHTS, quote: priceQuote, formatMinorAmount } = meter;
+const { WEIGHTS, quoteMicros, formatMicrosAmount, MICROS_PER_MINOR } = meter;
 
 /**
  * The project state machine.
@@ -37,7 +37,7 @@ const { WEIGHTS, quote: priceQuote, formatMinorAmount } = meter;
  * Every transition is a pure function: it takes a project and returns a
  * NEW project. No mutation, no clocks, no I/O, no I/O-dependent values.
  * Illegal transitions throw. The Durable Object in
- * workers/flatwrite-billing/src/project-do.js is the storage and the
+ * workers/flatwrite-deliver/src/project-do.js is the storage and the
  * single writer; this file is the rules, and nothing else.
  *
  * The rules that matter commercially:
@@ -83,24 +83,23 @@ const PASS_KINDS = Object.freeze({
 const DEFAULT_TTL_MS = 24 * 60 * 60 * 1000;
 
 /**
- * Default budget, in minor units, when the caller does not set one.
+ * Default budget, in minor units (the public `budgetAmount` input
+ * unit), when the caller does not set one. Internally the ledger
+ * carries MICROS — see DEFAULT_BUDGET_MICROS.
  *
  * The wallet balance is the natural default — the meter stops when the
- * money runs out — so the tools pass the caller's balance when they can.
- * This is the fallback for a caller with no balance to read: $2.00 of
- * work on one project. Deliberately BELOW the smallest credit pack
- * ($5.00): admission reserves the whole budget, so a $5 default would
- * lock a paying customer out of every second project until the hold
- * settles — and after a 2¢ delivery the remaining $4.98 could never
- * cover a fresh $5 reservation.
+ * money runs out — so the tools pass the caller's budget when they can.
+ * This is the fallback for a caller with no budget to set: $2.00 of
+ * work on one project. Deliberately small: a project that can never
+ * be paid for is worse than one that asks for a bigger budget.
  */
 const DEFAULT_BUDGET_MINOR_UNITS = 200;
 
+/** The same default in the ledger's micro-USD unit. */
+const DEFAULT_BUDGET_MICROS = DEFAULT_BUDGET_MINOR_UNITS * MICROS_PER_MINOR;
+
 /** Default renderer version, folded into the billable event id. */
 const DEFAULT_RENDERER_VERSION = '1';
-
-/** Default price: minor units (cents) per complexity unit. */
-const DEFAULT_RATE_PER_UNIT = 2;
 
 /** Default currency for the money model. */
 const DEFAULT_CURRENCY = 'USD';
@@ -156,18 +155,26 @@ function requireBudgetAmount(value) {
   if (!Number.isFinite(amount) || amount < 0) {
     throw new ProjectError('INVALID_INPUT', 'budgetAmount must be a non-negative integer (minor units)');
   }
+  // The ledger carries micros, so the budget must SURVIVE conversion:
+  // a finite-but-huge input (1e305 passes the check above) multiplies
+  // into Infinity and poisons the project — later mutations, including
+  // the budget correction itself, then reject on the wallet-era guard.
+  if (!Number.isSafeInteger(amount * MICROS_PER_MINOR)) {
+    throw new ProjectError('INVALID_INPUT', 'budgetAmount is too large to represent in micro-USD');
+  }
   return amount;
 }
 
-/** The two rails a project may settle on. Anything else is a typo, not a rail. */
-const RAILS = ['metronome', 'x402'];
+/**
+ * The only rail a project settles on: the shared creds.im prepaid
+ * wallet, billed through the flatwrite-deliver Worker's BILLING
+ * binding. Anything else is a typo, not a rail.
+ */
+const RAILS = ['creds'];
 
 function requireRail(value) {
-  if (value == null || value === '') return 'metronome';
-  if (!RAILS.includes(value)) {
-    throw new ProjectError('INVALID_INPUT', `rail must be one of: ${RAILS.join(', ')}`);
-  }
-  return value;
+  if (value == null || value === '' || value === 'creds') return 'creds';
+  throw new ProjectError('INVALID_INPUT', `rail must be one of: ${RAILS.join(', ')}`);
 }
 
 function plainStyle(value) {
@@ -184,10 +191,11 @@ function mergeStyle(base, patch) {
 }
 
 /**
- * Validate and normalise a quote. The quote comes from core/meter.js —
- * `units` is complexity, `amount` is integer minor units.
+ * Validate and normalise a quote. The quote comes from the creds-billing
+ * rate card via core/meter.js quoteMicros — `units` is complexity,
+ * `micros` is integer micro-USD, `microsPerUnit` the card's rate.
  */
-function normaliseQuote(input, fallbackRate) {
+function normaliseQuote(input) {
   if (!input || typeof input !== 'object') {
     throw new ProjectError('INVALID_INPUT', 'quote is required');
   }
@@ -195,15 +203,13 @@ function normaliseQuote(input, fallbackRate) {
   if (!Number.isFinite(units) || units < 0) {
     throw new ProjectError('INVALID_INPUT', 'quote.units must be a non-negative number');
   }
-  const amount = Number(input.amount);
-  if (!Number.isFinite(amount) || amount < 0 || !Number.isInteger(amount)) {
-    throw new ProjectError('INVALID_INPUT', 'quote.amount must be a non-negative integer (minor units)');
+  const micros = Number(input.micros);
+  if (!Number.isFinite(micros) || micros < 0 || !Number.isInteger(micros)) {
+    throw new ProjectError('INVALID_INPUT', 'quote.micros must be a non-negative integer (micro-USD)');
   }
-  const ratePerUnit = Number.isFinite(Number(input.ratePerUnit))
-    ? Number(input.ratePerUnit)
-    : Number(fallbackRate);
-  if (ratePerUnit < 0) {
-    throw new ProjectError('INVALID_INPUT', 'quote.ratePerUnit must be non-negative');
+  const microsPerUnit = Number(input.microsPerUnit);
+  if (!Number.isFinite(microsPerUnit) || microsPerUnit < 0) {
+    throw new ProjectError('INVALID_INPUT', 'quote.microsPerUnit must be non-negative');
   }
   const currency = typeof input.currency === 'string' && input.currency
     ? input.currency
@@ -211,12 +217,12 @@ function normaliseQuote(input, fallbackRate) {
 
   return {
     units: meter.roundUnits(units),
-    amount,
-    ratePerUnit,
+    micros,
+    microsPerUnit,
     currency,
     formatted: typeof input.formatted === 'string' && input.formatted
       ? input.formatted
-      : formatMinorAmount(amount, currency),
+      : formatMicrosAmount(micros, currency),
   };
 }
 
@@ -279,13 +285,13 @@ function getBillableEvent(project) {
  * @param {object} options
  * @param {string} options.id
  * @param {string} [options.markdown='']
- * @param {object} options.quote           - from meter.quote()
- * @param {number} [options.budgetAmount]  - minor units; the work limit
+ * @param {object} options.quote           - micros quote (quoteMicros)
+ * @param {number} [options.budgetAmount]  - MINOR units; the work limit
  * @param {number} options.now             - epoch ms
  * @param {number} [options.ttlMs=86400000]
- * @param {string} [options.customerId='anonymous']
+ * @param {string} [options.accountId='anonymous']
  * @param {string} [options.rendererVersion='1']
- * @param {string} [options.rail='metronome'] - 'metronome' or 'x402'
+ * @param {string} [options.rail='creds']
  * @param {object} [options.style] - initial effective style, merged
  *                                   with every later pass's style
  * @returns {object} the new project
@@ -297,19 +303,20 @@ function openProject(options) {
   const now = requireTimestamp(opts.now, 'now');
   const ttlMs = opts.ttlMs == null ? DEFAULT_TTL_MS : requirePositive(opts.ttlMs, 'ttlMs');
   const markdown = typeof opts.markdown === 'string' ? opts.markdown : '';
-  const estimate = normaliseQuote(opts.quote, DEFAULT_RATE_PER_UNIT);
+  const estimate = normaliseQuote(opts.quote);
 
-  const rate = estimate.ratePerUnit;
-  const budgetAmount = opts.budgetAmount == null
+  const microsPerUnit = estimate.microsPerUnit;
+  const budgetMinor = opts.budgetAmount == null
     ? DEFAULT_BUDGET_MINOR_UNITS
     : requireBudgetAmount(opts.budgetAmount);
+  const budgetMicros = budgetMinor * MICROS_PER_MINOR;
   // A free rate has no money limit, so the budget is unlimited in units.
-  const budgetUnits = rate > 0 ? meter.roundUnits(budgetAmount / rate) : null;
+  const budgetUnits = microsPerUnit > 0 ? meter.roundUnits(budgetMicros / microsPerUnit) : null;
 
-  if (estimate.amount > budgetAmount) {
+  if (estimate.micros > budgetMicros) {
     throw new ProjectError(
       'BUDGET_EXCEEDED',
-      `the document alone costs ${estimate.formatted}, above the ${formatMinorAmount(budgetAmount, estimate.currency)} budget`,
+      `the document alone costs ${estimate.formatted}, above the ${formatMicrosAmount(budgetMicros, estimate.currency)} budget`,
     );
   }
 
@@ -317,8 +324,8 @@ function openProject(options) {
     id,
     state: STATES.OPEN,
     markdown,
-    customerId: typeof opts.customerId === 'string' && opts.customerId.trim()
-      ? opts.customerId.trim()
+    accountId: typeof opts.accountId === 'string' && opts.accountId.trim()
+      ? opts.accountId.trim()
       : 'anonymous',
     rail: requireRail(opts.rail),
     // The style supplied at open, merged with every later pass's style.
@@ -329,24 +336,28 @@ function openProject(options) {
       ? opts.rendererVersion
       : DEFAULT_RENDERER_VERSION,
 
-    // The rate is fixed for the life of the project.
-    rate: { perUnit: rate, currency: estimate.currency },
+    // The rate is fixed for the life of the project — the snapshot of
+    // the creds-billing card taken at open.
+    rate: { microsPerUnit, currency: estimate.currency },
 
-    // What the document alone costs today. Not binding: a content pass
-    // re-prices it, and every pass adds to the meter.
+    // What the document alone costs today, in micro-USD. Not binding:
+    // a content pass re-prices it, and every pass adds to the meter.
     estimate: {
       units: estimate.units,
-      amount: estimate.amount,
+      micros: estimate.micros,
       currency: estimate.currency,
       formatted: estimate.formatted,
     },
 
-    // How much work this project may consume before it stops.
+    // How much work this project may consume before it stops. `micros`
+    // is the cap the wallet charge is checked against at delivery;
+    // `units` is the same cap expressed in complexity units for the
+    // pass-time guard.
     budget: {
-      amount: budgetAmount,
+      micros: budgetMicros,
       units: budgetUnits,
       currency: estimate.currency,
-      formatted: formatMinorAmount(budgetAmount, estimate.currency),
+      formatted: formatMicrosAmount(budgetMicros, estimate.currency),
     },
 
     baseUnits: estimate.units,
@@ -454,8 +465,13 @@ function recordPass(project, options) {
   // would take the running total past the budget is refused, the way a
   // cab stops when the card declines. There is no mid-ride
   // renegotiation — the caller raises the budget or delivers what it has.
-  if (project.budget.units !== null && units > project.budget.units) {
-    const priced = priceQuote(units, project.rate.perUnit, { currency: project.rate.currency });
+  // Admission is judged on the ROUNDED micro price — the amount the
+  // wallet would actually charge — not the raw derived unit cap: the two
+  // disagree by sub-micro rounding, and the unit comparison could refuse
+  // a total whose rounded price is exactly the budget, an error that
+  // would read "$0.01 exceeds a $0.01 budget".
+  const priced = quoteMicros(units, project.rate.microsPerUnit, { currency: project.rate.currency });
+  if (project.budget.units !== null && priced.micros > project.budget.micros) {
     throw new ProjectError(
       'BUDGET_EXCEEDED',
       `this pass would take the project to ${priced.formatted}, past its ${project.budget.formatted} budget; ` +
@@ -496,21 +512,22 @@ function raiseBudget(project, options) {
   }
 
   const amount = requireBudgetAmount(opts.budgetAmount);
-  if (amount < project.budget.amount) {
+  const micros = amount * MICROS_PER_MINOR;
+  if (micros < project.budget.micros) {
     throw new ProjectError(
       'INVALID_INPUT',
       `the budget can only be raised (it is ${project.budget.formatted})`,
     );
   }
 
-  const rate = project.rate.perUnit;
+  const microsPerUnit = project.rate.microsPerUnit;
   return {
     ...project,
     budget: {
-      amount,
-      units: rate > 0 ? meter.roundUnits(amount / rate) : null,
+      micros,
+      units: microsPerUnit > 0 ? meter.roundUnits(micros / microsPerUnit) : null,
       currency: project.budget.currency,
-      formatted: formatMinorAmount(amount, project.budget.currency),
+      formatted: formatMicrosAmount(micros, project.budget.currency),
     },
   };
 }
@@ -544,9 +561,9 @@ function deliverProject(project, options) {
   }
 
   const units = project.units;
-  const priced = priceQuote(units, project.rate.perUnit, { currency: project.rate.currency });
+  const priced = quoteMicros(units, project.rate.microsPerUnit, { currency: project.rate.currency });
 
-  if (priced.amount > project.budget.amount) {
+  if (priced.micros > project.budget.micros) {
     // Invariant: the bill can never exceed the budget the work was
     // allowed to consume. recordPass refuses to cross it, so reaching
     // here means the project was tampered with.
@@ -555,9 +572,9 @@ function deliverProject(project, options) {
 
   const event = {
     eventId: billableEventId(project.id, project.rendererVersion),
-    customerId: project.customerId,
+    accountId: project.accountId,
     units,
-    amount: priced.amount,
+    micros: priced.micros,
     projectId: project.id,
     occurredAt: now,
   };
@@ -650,19 +667,19 @@ function isExpired(project, now) {
  * The pending (not yet billable) usage of a project.
  *
  * @param {object} project
- * @returns {{ units: number, amount: number, formatted: string, passes: number,
+ * @returns {{ units: number, micros: number, formatted: string, passes: number,
  *             counters: object, billable: boolean }}
  */
 function pendingUsage(project) {
   if (!project || typeof project !== 'object') {
     throw new ProjectError('INVALID_INPUT', 'project is required');
   }
-  const priced = priceQuote(project.units, project.rate.perUnit, {
+  const priced = quoteMicros(project.units, project.rate.microsPerUnit, {
     currency: project.rate.currency,
   });
   return {
     units: project.units,
-    amount: priced.amount,
+    micros: priced.micros,
     formatted: priced.formatted,
     passes: project.passes,
     counters: { ...project.counters },
@@ -763,10 +780,11 @@ module.exports = {
   PASS_KINDS,
   DEFAULT_TTL_MS,
   DEFAULT_BUDGET_MINOR_UNITS,
+  DEFAULT_BUDGET_MICROS,
   DEFAULT_RENDERER_VERSION,
-  DEFAULT_RATE_PER_UNIT,
   DEFAULT_CURRENCY,
   EVENT_ID_PREFIX,
+  RAILS,
   ProjectError,
   openProject,
   recordPass,

@@ -544,7 +544,7 @@ export const LIST_RECENT_OUTPUT_SCHEMA = {
 export const ASSIST_DOCUMENT_OUTPUT_SCHEMA = {
     type: 'object',
     title: 'AssistDocumentOutput',
-    description: 'Result of Morph-powered document assist. Returns full markdown with the edit applied, ' +
+    description: 'Result of AI document assist. Returns full markdown with the edit applied, ' +
         'plus the edited piece for selection-scoped edits. Does not modify the editor automatically.',
     required: ['ok', 'markdown', 'piece', 'scope'],
     additionalProperties: false,
@@ -564,30 +564,10 @@ export const ASSIST_DOCUMENT_OUTPUT_SCHEMA = {
             description: 'Whether the edit targeted a selection or the whole document.',
         },
         explanation: { type: 'string', description: 'Short human-readable summary of what changed.' },
-        model: { type: 'string', description: 'Morph Fast Model id that produced the edit.' },
-        routing: {
-            type: 'object',
-            description: 'Model Router outcome.',
-            additionalProperties: false,
-            properties: {
-                tier: { type: 'string', description: 'easy | medium | hard' },
-                difficulty: { type: 'string' },
-                confidence: { type: ['number', 'null'] },
-                domain: { type: ['string', 'null'] },
-            },
-        },
-        compacted: {
-            type: 'boolean',
-            description: 'Whether Compact ran on the input before generation.',
-        },
+        model: { type: 'string', description: 'Model id that produced the edit.' },
         usage: {
             type: ['object', 'null'],
             description: 'Token usage from the model call, when available.',
-            additionalProperties: true,
-        },
-        reflex: {
-            type: 'object',
-            description: 'Reflex classifier labels for user and assistant turns.',
             additionalProperties: true,
         },
         selection: {
@@ -799,8 +779,8 @@ export const RENDER_TOOLS_DOCS = [
     },
     {
         name: 'assist_document',
-        description: 'Rewrite, shorten, fix grammar, or apply a custom instruction to markdown via FlatWrite Assist ' +
-            '(Morph: Reflex + Router + Compact + Fast Models). Returns full markdown plus the edited piece. ' +
+        description: 'Rewrite, shorten, fix grammar, or apply a custom instruction to markdown via FlatWrite Assist. ' +
+            'Returns full markdown plus the edited piece. ' +
             'Does not modify the editor — apply with update_document_content if desired. When selectionStart ' +
             'and selectionEnd are provided, only that span is rewritten.',
         surfaceMode: 'doc',
@@ -1015,9 +995,9 @@ export const PDF_PROJECT_TOOLS = [
         name: 'render_pdf',
         title: 'Render PDF',
         description: 'Deliver the finished PDF. This is the only billed call: the document\u2019s complexity is ' +
-            'charged once, on delivery. If you are not an account holder, the first call returns a ' +
-            'payment challenge — pay it and call again with the proof in `payment`. Call this once ' +
-            'the findings are clean; delivering a document you know is broken still costs money.',
+            'charged once, on delivery, to the caller\u2019s creds.im wallet — top up at ' +
+            'https://billing.creds.im. Call this once the findings are clean; delivering a document ' +
+            'you know is broken still costs money.',
         inputFields: [
             {
                 name: 'projectId',
@@ -1029,11 +1009,6 @@ export const PDF_PROJECT_TOOLS = [
                 name: 'markdown',
                 type: 'string',
                 description: 'Final markdown, if it changed since the last check.',
-            },
-            {
-                name: 'payment',
-                type: 'string',
-                description: 'The payment proof from a previous 402 challenge, if you are paying per request.',
             },
             {
                 name: 'filename',
@@ -1072,42 +1047,46 @@ export const REGISTERED_SURFACES = [
     { id: 'app', status: 'ready', manifestFile: '.well-known/model-context.apps.json' },
 ];
 export const HANDLER_DOCS = {
-    url: 'https://render.flatwrite.md/render',
+    url: 'https://flatwrite.creds.im/v1/render',
     transport: 'http',
     method: 'POST',
     headers: {
         'Content-Type': 'application/json',
-        'X-Api-Key': '<server-to-server key — clients mint X-Mcp-Token instead>',
+        'Authorization': 'Bearer <creds_live_… key>',
     },
-    authNote: 'Browser clients mint a short-lived X-Mcp-Token from ' +
-        'https://render.flatwrite.md/mcp-token first. Server-to-server clients ' +
-        'may use X-Api-Key directly.',
+    authNote: 'Authenticate with `Authorization: Bearer creds_live_…` — get a key at ' +
+        'https://billing.creds.im. There is no anonymous token path; every ' +
+        'call is metered to the caller\'s wallet.',
 };
 /**
  * Streamable HTTP MCP handler for the Docs surface. Exposed at
- * https://mcp.flatwrite.md/mcp and fronts the same render Worker
+ * https://flatwrite.creds.im/mcp and fronts the same render Worker
  * that the HTTP handler fronts, so a tool call here produces
  * byte-identical output to a call via the HTTP handler. Preferred
  * by MCP-aware clients (Claude, Hermes, MCP Inspector).
  */
 export const HANDLER_DOCS_MCP = {
-    url: 'https://mcp.flatwrite.md/mcp',
+    url: 'https://flatwrite.creds.im/mcp',
     transport: 'streamable-http',
     method: 'POST',
     headers: {
         'Content-Type': 'application/json',
         'Accept': 'application/json, text/event-stream',
     },
-    authNote: 'MCP Streamable HTTP transport. Server-to-server callers (no Origin ' +
-        'header) can use X-Api-Key. Browser callers MUST mint a short-lived ' +
-        'X-Mcp-Token from https://render.flatwrite.md/mcp-token first.',
+    authNote: 'MCP Streamable HTTP transport. Authenticate with ' +
+        '`Authorization: Bearer creds_live_…` from https://billing.creds.im. ' +
+        'There is no anonymous token path; every call is metered to the ' +
+        'caller\'s wallet.',
 };
 export const HANDLER_APPS = {
-    url: 'https://render.flatwrite.md/render?surface=app',
+    url: 'https://flatwrite.creds.im/v1/render?surface=app',
     transport: 'http',
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    authNote: 'Browser clients mint a short-lived X-Mcp-Token from https://render.flatwrite.md/mcp-token first. Server-to-server clients may use X-Api-Key directly.',
+    headers: {
+        'Content-Type': 'application/json',
+        'Authorization': 'Bearer <creds_live_… key>',
+    },
+    authNote: 'Authenticate with `Authorization: Bearer creds_live_…` from https://billing.creds.im. There is no anonymous token path; every call is metered to the caller\'s wallet.',
 };
 const MANIFEST_SCHEMA_URL = 'https://webmcp.org/schemas/model-context-v1.json';
 const MANIFEST_VERSION = '1.0.0';
@@ -1249,64 +1228,5 @@ export function constantTimeEqual(a, b) {
         diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
     }
     return diff === 0;
-}
-export async function sign(secret, payload) {
-    const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
-    const sig = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(payload));
-    return [...new Uint8Array(sig)].map((b) => b.toString(16).padStart(2, '0')).join('');
-}
-function b64url(input) {
-    const bytes = new TextEncoder().encode(input);
-    let bin = '';
-    for (const b of bytes)
-        bin += String.fromCharCode(b);
-    return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-}
-/**
- * Mint a short-lived token: base64url(exp).base64url(sig) where
- *   exp  = unix seconds at which the token expires
- *   sig  = hex(HMAC-SHA256(secret, exp + '.' + scope))
- */
-export async function mintToken(secret, ttlSeconds, scope) {
-    const exp = Math.floor(Date.now() / 1000) + ttlSeconds;
-    const sig = await sign(secret, exp + '.' + scope);
-    const expB64 = b64url(exp.toString());
-    const sigB64 = b64url(sig);
-    return { token: expB64 + '.' + sigB64, exp };
-}
-/**
- * Verify a token minted by mintToken(). Recomputes the expected HMAC and
- * compares it with constantTimeEqual() to avoid timing attacks.
- */
-export async function verifyToken(secret, token, scope) {
-    if (!token || typeof token !== 'string')
-        return { ok: false, reason: 'malformed' };
-    const parts = token.split('.');
-    if (parts.length !== 2)
-        return { ok: false, reason: 'malformed' };
-    const [expB64, sigB64] = parts;
-    let expStr;
-    try {
-        expStr = atob(expB64.replace(/-/g, '+').replace(/_/g, '/'));
-    }
-    catch {
-        return { ok: false, reason: 'malformed' };
-    }
-    const exp = parseInt(expStr, 10);
-    if (!Number.isFinite(exp))
-        return { ok: false, reason: 'malformed' };
-    if (exp <= Math.floor(Date.now() / 1000))
-        return { ok: false, reason: 'expired' };
-    let expectedSig;
-    try {
-        expectedSig = atob(sigB64.replace(/-/g, '+').replace(/_/g, '/'));
-    }
-    catch {
-        return { ok: false, reason: 'malformed' };
-    }
-    const actualSig = await sign(secret, expStr + '.' + scope);
-    if (!constantTimeEqual(expectedSig, actualSig))
-        return { ok: false, reason: 'bad_signature' };
-    return { ok: true, exp };
 }
 //# sourceMappingURL=mcpShared.js.map

@@ -82,10 +82,10 @@ FlatWrite exposes its rendering and document-management capabilities through **f
 
 - **Manifests** (`public/.well-known/model-context.*.json`): Static JSON files that declare what tools exist. Generated at build time from `mcpShared.ts`. Scanners and agents read these to discover capabilities without running code.
 - **WebMCP** (`public/webmcp.js`): Runs in the browser tab when someone visits flatwrite.md. Registers 12 tools via `document.modelContext.registerTool()`. An agent driving Chrome can call these directly — they interact with the live editor.
-- **MCP server** (`mcp/flatwrite-render-server/`): A standalone process that speaks the MCP protocol over stdio or Streamable HTTP. Exposes `render_markdown` and `render_markdown_from_url` for server-to-server clients like Claude Desktop or Cursor.
-- **HTTP API** (`https://render.flatwrite.md/render`): A plain JSON POST endpoint. Not MCP-formatted, but produces byte-identical output. Useful for curl, scripts, and integrations that don't speak MCP.
+- **MCP server** (`mcp/flatwrite-render-server/`): A standalone process that speaks the MCP protocol over stdio or Streamable HTTP. Exposes `render_markdown`, `render_markdown_from_url`, `assist_document`, and the metered PDF project tools (`open_project`, `check_pdf_layout`, `render_pdf`, `abandon_project`) for server-to-server clients like Claude Desktop or Cursor.
+- **HTTP API** (`https://flatwrite.creds.im/v1/render`): A plain JSON POST endpoint. Not MCP-formatted, but produces byte-identical output. Useful for curl, scripts, and integrations that don't speak MCP.
 
-All four surfaces produce the same rendered output because they all funnel through the same Cloudflare Worker at `render.flatwrite.md`.
+All four surfaces produce the same rendered output because they all funnel through the same Cloudflare Worker at `flatwrite.creds.im/v1/render`.
 
 ---
 
@@ -117,7 +117,7 @@ Each manifest contains:
 
 The browser-side tools have two flavours:
 
-- **Server-backed tools** (`render_markdown`, `list_render_options`): Call the render Worker at `render.flatwrite.md/render` using a short-lived token. The output is byte-identical to what an external MCP client gets.
+- **Server-backed tools** (`render_markdown`, `list_render_options`, `assist_document`): Call the site's same-origin `/api/agent-render` and `/api/agent-assist` proxies, which hold the site's funded `creds_live_…` key server-side and forward to `flatwrite.creds.im/v1/*`. The output is byte-identical to what an external MCP client gets.
 - **Bridge-backed render** (`render_markdown_preview`): Calls `window.__flatwrite.renderPreview()` to switch the editor into preview mode. The output envelope (`{ ok, kind: "preview", documentId, warnings }`) is constructed client-side; no network roundtrip is required.
 - **Editor-bridge tools** (`get_document_state`, `create_document`, `export_document_html`, `export_document_pdf`, `create_share_link`, etc.): Interact with the live editor via `window.__flatwrite`, a bridge object that `app.js` exposes. These tools can read the editor's content, change modes, trigger exports, and create share links — all without DOM scraping.
 
@@ -128,16 +128,16 @@ The MCP server at `mcp/flatwrite-render-server/` is a Node.js process that speak
 - **Stdio** (default): For local-process MCP clients like Claude Desktop. The client spawns the server as a child process and communicates over stdin/stdout.
 - **Streamable HTTP**: For remote clients. Runs as a long-lived HTTP server on a configurable port. Each session gets its own `McpServer` instance. Supports CORS for browser callers from trusted origins.
 
-The server currently registers two tools: `render_markdown` and `render_markdown_from_url`. These are the server-side equivalents of the browser's `render_markdown` — they call the same render Worker and return the same `{ head, body }` output.
+The server registers the render tools (`render_markdown`, `render_markdown_from_url`), `assist_document`, and the four metered PDF project tools. The render tools call the same render Worker and return the same `{ head, body }` output. The PDF tools need the caller's own `creds_live_…` key (`FLATWRITE_CREDS_KEY`) — the deliver service settles each delivery on that wallet.
 
 ### 4.4 Plain HTTP API
 
-`https://render.flatwrite.md/render` is a simple JSON POST endpoint. It's not MCP-formatted (no tool wrappers, no `content`/`structuredContent` envelope), but the underlying render output is identical. Useful for curl, scripts, and integrations that don't need the MCP protocol overhead.
+`https://flatwrite.creds.im/v1/render` is a simple JSON POST endpoint. It's not MCP-formatted (no tool wrappers, no `content`/`structuredContent` envelope), but the underlying render output is identical. Useful for curl, scripts, and integrations that don't need the MCP protocol overhead.
 
 ```bash
-curl -X POST https://render.flatwrite.md/render \
+curl -X POST https://flatwrite.creds.im/v1/render \
   -H "Content-Type: application/json" \
-  -H "X-Api-Key: YOUR_KEY" \
+  -H "Authorization: Bearer creds_live_YOUR_KEY" \
   -d '{"markdown": "# Hello World"}'
 ```
 
@@ -154,31 +154,29 @@ Returns:
 
 ## 5. Authentication model
 
-FlatWrite uses a **two-tier auth model** designed to keep long-lived secrets out of browser-shipped JavaScript:
+FlatWrite uses a **two-tier auth model** designed to keep credentials out of browser-shipped JavaScript and to meter every paid call to a real wallet:
 
-### X-Api-Key (server-to-server)
+### creds_live_… (creds.im account key — metered)
 
-A long-lived API key set as a Cloudflare Worker secret (`wrangler secret put API_KEY`). Used by:
-- The MCP stdio server
-- The MCP Streamable HTTP server (when the request has no `Origin` header)
-- curl scripts and server-side integrations
+A long-lived prepaid-wallet key from <https://billing.creds.im>, sent as `Authorization: Bearer creds_live_…` (also accepted in `X-Api-Key`). Used by:
+- Server-to-server render/assist/extract calls on `flatwrite.creds.im/v1/*`
+- The MCP Streamable HTTP Worker and the metered PDF project tools — the worker forwards the caller's key upstream so the wallet that pays is the caller's own
 
-**Never embedded in client-side JavaScript.** The Worker rejects any request that sends `X-Api-Key` with a browser `Origin` header.
+Metered calls reserve before work and settle after: render charges per call, assist per token (1,000-micros minimum), extract per document, and PDF delivery once per project. An insufficient balance is `402 INSUFFICIENT_CREDITS` with `available_micros`; top up at billing.creds.im.
 
-### X-Mcp-Token (browser-safe)
+### X-Api-Key (operator key — server-to-server)
 
-A short-lived HMAC-signed token (60-second TTL) minted by the Worker at `POST /mcp-token`. Used by:
-- `public/webmcp.js` (the browser-side WebMCP script)
-- Browser-based MCP Streamable HTTP clients
+A long-lived operator secret set as a Cloudflare Worker secret (`wrangler secret put API_KEY`). Used by:
+- The MCP stdio server (as `FLATWRITE_RENDER_API_KEY`)
+- curl scripts and server-side integrations that should not be metered
 
-The flow:
-1. Browser script POSTs to `https://render.flatwrite.md/mcp-token` (no auth required — the Worker validates the `Origin` header against a trusted-origin allowlist).
-2. Worker returns `{ token: "...", expiresAt: ... }`.
-3. Browser script caches the token in memory and sends it as `X-Mcp-Token` on render requests.
-4. Worker validates the token's HMAC signature and expiry, then swaps it for the real `X-Api-Key` before forwarding to the render endpoint.
-5. The script refreshes the token ~10 seconds before expiry.
+**Never embedded in client-side JavaScript.** The Worker rejects any request that sends `X-Api-Key` with a browser `Origin` header. The metered PDF tools refuse it too (`ACCOUNT_REQUIRED`) — they need the caller's own creds.im key.
 
-**Why two tiers?** The long-lived key must never appear in shipped JavaScript — anyone could read it with View Source. The short-lived token is safe to expose: even if intercepted, it expires in 60 seconds and is scoped to the `mcp` scope.
+### Site proxies (the human free path)
+
+flatwrite.md's own pages cannot hold a `creds_live_…` key, so the site exposes two same-origin proxies — `POST /api/agent-render` and `POST /api/agent-assist` — that attach the site's funded key server-side (`FLATWRITE_CREDS_KEY` env) and forward to the metered workers. Every call is still metered, just to FlatWrite's own wallet, with a per-IP rate limit at the proxy. `public/webmcp.js` and the assist panel call these proxies; there is no anonymous token.
+
+**Why this model?** Paid work must settle against a real prepaid balance, so metered surfaces need a `creds_live_…` key — a shared operator key would make every call free to whoever holds it, and the old short-lived `X-Mcp-Token` was forgeable (its mint endpoints trusted only the client-supplied `Origin` header, which any HTTP client can set). The operator key remains for the owner's own testing and unmetered server-to-server use. The site proxies keep human usage on flatwrite.md free *and* metered, without shipping any credential to the browser.
 
 ---
 
@@ -310,7 +308,7 @@ Create a shareable URL for the active document and copy it to the clipboard.
 
 #### `assist_document`
 
-Rewrite, shorten, fix grammar, or apply a custom instruction via Morph (Reflex → Router → Compact → Fast Models). Returns edited markdown without modifying the editor.
+Rewrite, shorten, fix grammar, or apply a custom instruction via FlatWrite Assist. Returns edited markdown without modifying the editor.
 
 - **Category**: `assist`
 - **Read-only**: yes (side-effect free; caller applies with `update_document_content`)
@@ -319,8 +317,8 @@ Rewrite, shorten, fix grammar, or apply a custom instruction via Morph (Reflex �
   - `mode`: `rewrite` | `shorten` | `fix_grammar` | `custom`
   - `instruction` (required when mode is `custom`)
   - `selectionStart` / `selectionEnd` / `selectionText` (optional span)
-- **Output**: `{ ok: true, markdown, piece, scope, explanation?, model?, routing?, compacted?, usage?, reflex?, nextSuggestedTool: "update_document_content" }`
-- **When to use**: AI-assisted editing. Apply the returned `markdown` with `update_document_content` if you want it in the editor. HTTP equivalent: `POST https://assist.flatwrite.md/assist` (see `docs/MORPH-ASSIST.md`).
+- **Output**: `{ ok: true, markdown, piece, scope, explanation?, model?, usage?, selection?, nextSuggestedTool: "update_document_content" }`
+- **When to use**: AI-assisted editing. Apply the returned `markdown` with `update_document_content` if you want it in the editor. HTTP equivalent: `POST https://flatwrite.creds.im/v1/assist` (see `docs/ASSIST.md`).
 
 ---
 
@@ -415,22 +413,26 @@ The MCP server is a Node.js process that speaks the MCP protocol over stdin/stdo
 
 ```bash
 cd mcp/flatwrite-render-server
-npm install
-npm run build
+bun install
+bun run build
 ```
 
 ### Configuration
 
 | Env var | Required | Default | Notes |
 |---|---|---|---|
-| `FLATWRITE_RENDER_API_KEY` | yes | — | Sent as `X-Api-Key` to the upstream render Worker. |
-| `FLATWRITE_RENDER_BASE_URL` | no | `https://render.flatwrite.md/render` | Override for self-hosted upstream. |
+| `FLATWRITE_RENDER_API_KEY` | yes | — | Sent as `X-Api-Key` to the upstream render Worker — a creds.im key (`creds_live_…`) or the operator key. |
+| `FLATWRITE_RENDER_BASE_URL` | no | `https://flatwrite.creds.im/v1/render` | Override for self-hosted upstream. |
+| `FLATWRITE_ASSIST_BASE_URL` | no | `https://flatwrite.creds.im/v1/assist` | Override for the assist endpoint. |
+| `FLATWRITE_CREDS_KEY` | for PDF tools | `FLATWRITE_BILLING_API_KEY` | Caller `creds_live_…` key forwarded as Bearer to render/deliver for metered PDF tools. |
+| `FLATWRITE_DELIVER_URL` | no | `https://flatwrite.creds.im` | Deliver service ORIGIN — the PDF tools append `/v1/projects…` themselves, so an override must not carry a path. |
+| `FLATWRITE_RENDER_PDF_URL` | no | `http://127.0.0.1:8788` | Base URL of the PDF renderer (see `scripts/render-service.mjs`); it must serve `POST /layout` and `POST /render`. The tools append those paths — this is not the HTML render endpoint. |
 | `FLATWRITE_TRANSPORT` | no | `stdio` | Set to `streamable-http` for HTTP mode. |
 | `FLATWRITE_PORT` | no | `3000` | Bind port for HTTP mode. |
 
 ```bash
-export FLATWRITE_RENDER_API_KEY="your-64-char-hex-key"
-export FLATWRITE_RENDER_BASE_URL="https://render.flatwrite.md/render"  # default
+export FLATWRITE_RENDER_API_KEY="creds_live_your_key"
+export FLATWRITE_CREDS_KEY="creds_live_your_key"   # metered PDF tools
 ```
 
 ### Client config (Claude Desktop example)
@@ -455,16 +457,14 @@ Add to your Claude Desktop config (`~/Library/Application Support/Claude/claude_
 
 ```bash
 cd mcp/flatwrite-render-server
-npm install
-npm run build
-npm start
+bun install
+bun run build
+bun start
 ```
 
 ### Available tools
 
-The stdio server registers two tools:
-- `render_markdown` — render raw markdown to HTML fragments
-- `render_markdown_from_url` — fetch markdown from a URL and render it
+The stdio server registers the render tools plus `assist_document` and the four metered PDF project tools (`open_project`, `check_pdf_layout`, `render_pdf`, `abandon_project`):
 
 Both return `{ ok, kind: "html", document: { title, wordCount, charCount }, artifacts: { head, body }, warnings: [] }` in the MCP `structuredContent` format. The envelope is built by `buildRenderEnvelope()` in `src/shared/renderOutputSchema.ts` — a Zod schema that's the single source of truth for the manifest's `outputSchema` block as well.
 
@@ -494,7 +494,7 @@ FLATWRITE_RENDER_API_KEY="your-key" \
 node dist/index.js
 ```
 
-The endpoint is `http://localhost:3000/mcp`. In production, this runs at `https://mcp.flatwrite.md/mcp` via a Cloudflare Worker (`workers/flatwrite-mcp/`).
+The endpoint is `http://localhost:3000/mcp`. In production, this runs at `https://flatwrite.creds.im/mcp` via a Cloudflare Worker (`workers/flatwrite-mcp/`).
 
 ### Client config
 
@@ -503,11 +503,16 @@ The endpoint is `http://localhost:3000/mcp`. In production, this runs at `https:
   "mcpServers": {
     "flatwrite-render": {
       "type": "streamable-http",
-      "url": "https://mcp.flatwrite.md/mcp"
+      "url": "https://flatwrite.creds.im/mcp",
+      "headers": {
+        "Authorization": "Bearer creds_live_your_key"
+      }
     }
   }
 }
 ```
+
+The hosted Worker authenticates every call — without the Bearer header the connection fails before MCP initialization.
 
 ### Hermes config
 
@@ -515,18 +520,14 @@ The endpoint is `http://localhost:3000/mcp`. In production, this runs at `https:
 mcpServers:
   flatwrite-render:
     type: streamable-http
-    url: https://mcp.flatwrite.md/mcp
+    url: https://flatwrite.creds.im/mcp
+    headers:
+      Authorization: Bearer creds_live_your_key
 ```
 
-### Auth for browser callers
+### Browser callers
 
-Browser-based callers cannot use `X-Api-Key` (the Worker rejects it when an `Origin` header is present). Instead:
-
-1. POST to `https://render.flatwrite.md/mcp-token` from the browser.
-2. Receive `{ token, expiresAt }`.
-3. Send the token as `X-Mcp-Token` on subsequent MCP requests.
-
-The `webmcp.js` script handles this automatically — you don't need to mint tokens manually when using the browser tools.
+Browser-based callers cannot use the metered API directly: every browser POST carries an `Origin` the Worker cannot distinguish from a cross-site one, creds-key responses deliberately carry no `Access-Control-Allow-Origin`, and there is no anonymous token. flatwrite.md's own pages use the same-origin `/api/agent-render` and `/api/agent-assist` proxies, which attach the site's funded `creds_live_…` key server-side — `webmcp.js` and the assist panel handle this automatically. External clients must connect server-side (the stdio server, or a non-browser HTTP client to `https://flatwrite.creds.im/mcp` with their own `creds_live_…` key) — there is no supported cross-origin browser flow.
 
 ---
 
@@ -541,7 +542,7 @@ When you visit flatwrite.md in Chrome 146+ (with the WebMCP flag enabled), `webm
 3. It imports helpers from `webmcp-shared.js` (compiled from `mcpShared.ts` — validation functions, allowlists, body builders).
 4. It probes `document.modelContext` (Chrome 150+) and falls back to `navigator.modelContext` (Chrome 149 DevTrial).
 5. For each tool in `DOC_TOOLS`, it calls `mc.registerTool({ ...tool, execute: EXECUTORS[tool.name] })`.
-6. It pre-warms a token from `/mcp-token` so the first `render_markdown` call is fast.
+6. `render_markdown` calls the same-origin `/api/agent-render` proxy, which forwards to the metered render Worker with the site's server-held key.
 
 ### The editor bridge
 
@@ -568,9 +569,9 @@ If the bridge isn't ready (e.g. `app.js` hasn't loaded yet), tools return a `BRI
 The simplest way to render markdown without any MCP client:
 
 ```bash
-curl -X POST https://render.flatwrite.md/render \
+curl -X POST https://flatwrite.creds.im/v1/render \
   -H "Content-Type: application/json" \
-  -H "X-Api-Key: YOUR_KEY" \
+  -H "Authorization: Bearer creds_live_YOUR_KEY" \
   -d '{"markdown": "# Hello", "font": "Inter", "docEngine": "none"}'
 ```
 
@@ -634,10 +635,12 @@ flatwrite/
 │       └── model-context.apps.json  ← GENERATED Apps manifest (2 tools)
 │
 ├── workers/
-│   ├── flatwrite-render/            ← Cloudflare Worker: render.flatwrite.md
-│   │   └── src/index.js             ← JSON render API + /mcp-token minting
-│   └── flatwrite-mcp/               ← Cloudflare Worker: mcp.flatwrite.md
-│       └── src/index.js             ← MCP Streamable HTTP transport (edge)
+│   ├── flatwrite-render/            ← Cloudflare Worker: flatwrite.creds.im/v1/render*
+│   │   └── src/index.js             ← creds-metered JSON render API
+│   ├── flatwrite-mcp/               ← Cloudflare Worker: flatwrite.creds.im/mcp
+│   │   └── src/index.js             ← MCP Streamable HTTP transport (edge)
+│   └── flatwrite-deliver/           ← Cloudflare Worker: flatwrite.creds.im/v1/projects*
+│       └── src/index.js             ← Shared-wallet PDF project ledger
 │
 ├── api/
 │   ├── render.js                    ← Canonical /api/render handler (Node.js)
@@ -666,7 +669,7 @@ Because the fonts ship as inlined woff2 data URIs, a FlatWrite preview is fully 
 
 The font inventory lives in `core/font-inventory.js` and is consumed by both:
 
-- `core/font-loader.js` — server-side render path that embeds the woff2 as a data URI for `/api/render` and `render.flatwrite.md`.
+- `core/font-loader.js` — server-side render path that embeds the woff2 as a data URI for `/api/render` and `flatwrite.creds.im/v1/render`.
 - `scripts/build-fonts-css.mjs` — regenerates `public/fonts.css`, which `public/index.html` loads via `<link rel="stylesheet">` for the static preview.
 
 Adding a font means dropping a woff2 in `public/fonts/`, adding an entry to `core/font-inventory.js`, and running `node scripts/build-fonts-css.mjs`. The regression test `test/font-inventory.test.js` cross-checks all three sources (the inventory, the generated CSS, the render-core loader, and the picker allowlist) so they can't drift silently.
@@ -681,7 +684,7 @@ Adding a font means dropping a woff2 in `public/fonts/`, adding an entry to `cor
 - Handler configurations (URLs, transports, auth notes)
 - Validation functions (`validateMarkdownUrl`, `validateFontFamily`)
 - Style translation (`toCanonicalStyle`)
-- Token utilities (`mintToken`, `verifyToken`)
+- `constantTimeEqual` (constant-time string comparison for credential checks)
 
 The `SENTINEL_BY_TOOL_NAME` map in `mcpShared.ts` is the single source of truth that ties a tool's name to its BuildTimeSentinel. `build-manifest.mjs` mirrors this with a `SCHEMAS_BY_TOOL_NAME` record of Zod schemas, and asserts both records agree so a missing entry fails the build with a clear message rather than silently producing a malformed manifest.
 
@@ -699,11 +702,15 @@ This means **adding a new tool is a single edit in `mcpShared.ts`** — the mani
 
 ## 14. Build & deployment
 
+> **For the production cutover** — order, secrets inventory, verification
+> gates, legacy cleanup and rotation — use `docs/DEPLOYMENT.md`. This
+> section covers the development-facing build mechanics.
+
 ### Building the MCP server and generating manifests
 
 ```bash
 cd mcp/flatwrite-render-server
-npm run build
+bun run build
 ```
 
 This runs:
@@ -727,19 +734,38 @@ The build script wraps its top-level body in `try/catch` so any failure produces
 ### Deploying the Cloudflare Workers
 
 ```bash
-# Render Worker (render.flatwrite.md)
+# Render Worker (flatwrite.creds.im/v1/render*)
 cd workers/flatwrite-render
-wrangler deploy
+bunx wrangler deploy
 
-# MCP Worker (mcp.flatwrite.md)
+# MCP Worker (flatwrite.creds.im/mcp)
 cd workers/flatwrite-mcp
-wrangler deploy
+bunx wrangler deploy
 ```
 
 Set the `API_KEY` secret on each Worker:
 ```bash
-wrangler secret put API_KEY
+bunx wrangler secret put API_KEY
 ```
+
+**The metered PDF tools have two more prerequisites, without which
+`open_project`/`render_pdf` fail even though `/mcp` initializes and
+authenticates fine:**
+
+1. **flatwrite-deliver must be deployed** — it owns `/v1/projects*` on
+   `flatwrite.creds.im`, which is where the tools' default `DELIVER_URL`
+   already points. Deploy `workers/flatwrite-deliver` first and in the
+   order its `wrangler.toml` documents (the Durable Object namespace
+   migration takes over from the legacy flatwrite-billing worker, which
+   must then be decommissioned).
+2. **`RENDER_PDF_URL` must point at a real PDF render service** — the
+   committed default is the loopback `http://127.0.0.1:8788`, correct
+   only for local development against `scripts/render-service.mjs`. A
+   hosted Worker reaching loopback answers `SERVICE_UNAVAILABLE` for
+   every `/layout` and `/render` call. Until the Browser Rendering
+   service exists in production (see `PLAN-agent-pdf.md`), the hosted
+   PDF tools cannot render — verify with a real `open_project`, not just
+   `/mcp` initialization.
 
 ### Deploying the main site (flatwrite.md apex + www)
 
@@ -804,7 +830,7 @@ The `renderOutputSchema.test.ts` suite covers the envelope-construction helpers 
 
 ### Handler tests
 - `render_markdown` validates inputs and returns typed errors
-- Token minting uses `X-Mcp-Token` (never `X-Api-Key`)
+- `X-Api-Key` auth is rejected for browser (Origin-bearing) callers; there is no token path
 - Friendly aliases (`fontFamily` → `font`) translate to canonical names
 - URL validation rejects disallowed hosts, non-http schemes, and malformed URLs
 - `list_render_options` returns the full allowlist with defaults
@@ -843,7 +869,7 @@ The `manifest snapshot baseline` block in `test/webmcp.test.js` is a regression 
 | **Surface** | A grouping of tools by context — FlatWrite has "doc" (12 tools) and "app" (2 tools) |
 | **Discriminated envelope** | A response shape where `ok: true/false` tells you which fields to read |
 | **X-Api-Key** | Long-lived server-to-server API key (never in browser JS) |
-| **X-Mcp-Token** | Short-lived (60s) HMAC-signed browser-safe token |
+| **Site proxy** | Same-origin `/api/agent-*` endpoints holding the site's funded `creds_live_` key server-side — the human free path on flatwrite.md |
 | **Bridge** | `window.__flatwrite` — the object `app.js` exposes for WebMCP tools to interact with the editor |
 | **Canonical style** | The compact field names the renderer reads (`font`, `size`, `weight`, `line`) |
 | **Friendly alias** | The human-readable names (`fontFamily`, `fontSize`, `fontWeight`, `lineHeight`) |
@@ -851,4 +877,4 @@ The `manifest snapshot baseline` block in `test/webmcp.test.js` is a regression 
 | `mcpShared.ts` | The single source of truth for all tool definitions, schemas, allowlists, and `BuildTimeSentinel` markers |
 | `*OutputSchema.ts` | The 6 Zod schema files in `src/shared/` that back the BuildTimeSentinels; each exports a `*OutputSchema`, an inferred type, and a `build*Output()` helper that round-trips through `.parse()` |
 | `webmcp-tools.js` | Generated JS module with tool definitions (consumed by `webmcp.js`) |
-| `webmcp-shared.js` | Compiled `mcpShared.ts` — allowlists, validators, token utilities (consumed by browser + Workers) |
+| `webmcp-shared.js` | Compiled `mcpShared.ts` — allowlists, validators (consumed by browser + Workers) |

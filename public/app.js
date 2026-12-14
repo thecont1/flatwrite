@@ -6175,7 +6175,7 @@
     },
 
     /**
-     * Morph AI assist — returns { markdown, piece, scope, ... } without applying.
+     * AI assist — returns { markdown, piece, scope, ... } without applying.
      * Callers (UI / WebMCP) should confirm before writing via updateDocumentContent.
      */
     assistDocument: async function (opts) {
@@ -6184,37 +6184,16 @@
   };
 
   /* ==========================================================================
-     Morph AI Assist
+     AI Assist
      ========================================================================== */
 
-  var ASSIST_URL = "https://assist.flatwrite.md/assist";
-  var ASSIST_TOKEN_URL = "https://assist.flatwrite.md/mcp-token";
-  var assistCachedToken = null;
-  var assistInflightToken = null;
+  /* Same-origin proxy: the site holds its funded creds_live_ key
+     server-side, so assist stays free for people here while every
+     call is metered upstream. The agent-facing API has no anonymous
+     token path — agents call it with their own key. */
+  var ASSIST_URL = "/api/agent-assist";
   var assistPending = null; // last successful result awaiting Accept
   var assistMode = "rewrite";
-
-  async function getAssistToken() {
-    if (assistCachedToken && assistCachedToken.expiresAt > Math.floor(Date.now() / 1000) + 10) {
-      return assistCachedToken;
-    }
-    if (assistInflightToken) return assistInflightToken;
-    assistInflightToken = (async function () {
-      var res = await fetch(ASSIST_TOKEN_URL, { method: "POST" });
-      if (!res.ok) {
-        var errText = await res.text().catch(function () { return ""; });
-        throw new Error("Token mint failed (" + res.status + ")" + (errText ? ": " + errText.slice(0, 120) : ""));
-      }
-      var data = await res.json();
-      assistCachedToken = { token: data.token, expiresAt: data.expiresAt };
-      return assistCachedToken;
-    })();
-    try {
-      return await assistInflightToken;
-    } finally {
-      assistInflightToken = null;
-    }
-  }
 
   function getAssistSelection() {
     var start = editor.selectionStart;
@@ -6264,7 +6243,6 @@
     assistPending = result;
     var bits = [];
     if (result.model) bits.push(result.model);
-    if (result.routing && result.routing.tier) bits.push("tier:" + result.routing.tier);
     if (result.explanation) bits.push(result.explanation);
     meta.textContent = bits.join(" · ");
     pre.textContent = result.piece || result.markdown || "";
@@ -6292,12 +6270,10 @@
       throw { code: "MISSING_INSTRUCTION", message: "Custom mode needs an instruction" };
     }
 
-    var tok = await getAssistToken();
     var res = await fetch(ASSIST_URL, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        "X-Mcp-Token": tok.token,
       },
       body: JSON.stringify({
         mode: mode,
@@ -6313,7 +6289,12 @@
       throw { code: "BAD_RESPONSE", message: "Assist returned non-JSON (" + res.status + ")" };
     }
     if (!res.ok || !data.ok) {
-      var err = (data && data.error) || {};
+      var rawErr = data && data.error;
+      // Proxy and upstream errors disagree in shape: the assist envelope
+      // nests { code, message, retryable } while some hops return a bare
+      // string. Normalize rather than losing the rate-limit message and
+      // the retry affordance behind a generic ASSIST_FAILED.
+      var err = typeof rawErr === "string" ? { message: rawErr } : (rawErr || {});
       throw {
         code: err.code || "ASSIST_FAILED",
         message: err.message || ("Assist failed (" + res.status + ")"),

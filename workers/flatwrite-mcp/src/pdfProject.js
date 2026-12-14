@@ -20,14 +20,21 @@
  * The tool definitions come from the shared module, so this file and the
  * stdio server cannot drift apart: same names, same fields, same
  * descriptions. Only the transport differs — the Worker calls the render
- * and billing services over HTTPS instead of over localhost.
+ * and deliver services over HTTPS instead of over localhost.
+ *
+ * Billing runs on the shared creds.im prepaid wallet: every call to the
+ * flatwrite-deliver service carries the CALLER's creds_live_ key as
+ * `Authorization: Bearer`, and deliver authorizes/commits against it.
+ * There is no server-side billing credential and no rail selection —
+ * the wallet is the only rail.
  */
 
 import { z } from "zod";
 import { PDF_PROJECT_TOOLS } from "../../../public/webmcp-shared.js";
 
 const DEFAULT_RENDER_URL = "http://127.0.0.1:8788";
-const DEFAULT_BILLING_URL = "http://127.0.0.1:8789";
+const DEFAULT_DELIVER_URL = "https://flatwrite.creds.im";
+const TOP_UP_URL = "https://billing.creds.im";
 
 /** Build a Zod schema from a shared field spec. */
 function zodField(field) {
@@ -124,7 +131,22 @@ async function callService(url, path, body, headers = {}, method = "POST") {
       },
     };
   }
-  const text = await response.text();
+  let text;
+  try {
+    // The body read is transport too: a connection that closes after
+    // the headers arrive rejects here, and for a delivery post that is
+    // precisely the lost-response case the retries exist for — it must
+    // surface as a retryable 503, never as an exception out of the tool.
+    text = await response.text();
+  } catch (err) {
+    return {
+      status: 503,
+      payload: {
+        error: `the service at ${url} dropped the response body: ${String((err && err.message) || err)}`,
+        code: "SERVICE_UNAVAILABLE",
+      },
+    };
+  }
   let payload = null;
   try {
     payload = text ? JSON.parse(text) : null;
@@ -132,6 +154,25 @@ async function callService(url, path, body, headers = {}, method = "POST") {
     payload = { error: text };
   }
   return { status: response.status, payload };
+}
+
+/**
+ * Retry a delivery with the exact same PDF bytes after a 5xx. This is
+ * safe by contract: the artifact digest binds the existing reservation,
+ * an unknown commit is replayed on that same reservation, and an exact
+ * replay after DELIVERED is read-only. A retry with newly rendered bytes
+ * would not be the same delivery — Chromium embeds a creation timestamp,
+ * so the bytes usually differ even for identical markdown.
+ */
+async function postDeliveryWithRetries(deliverUrl, projectId, body, headers) {
+  const path = `/v1/projects/${encodeURIComponent(projectId)}/deliver`;
+  let result = await callService(deliverUrl, path, body, headers);
+  for (const delayMs of [150, 450]) {
+    if (result.status < 500) break;
+    await new Promise((resolve) => setTimeout(resolve, delayMs));
+    result = await callService(deliverUrl, path, body, headers);
+  }
+  return result;
 }
 
 function errorResult(code, message, extra) {
@@ -161,24 +202,57 @@ export function registerPdfProjectTools(server, env) {
     const e = env() || {};
     return {
       renderUrl: e.RENDER_PDF_URL || DEFAULT_RENDER_URL,
-      billingUrl: e.BILLING_URL || DEFAULT_BILLING_URL,
-      apiKey: e.BILLING_API_KEY || "",
-      customerId: e.CUSTOMER_ID || undefined,
-      rail: e.RAIL || "metronome",
+      deliverUrl: e.DELIVER_URL || DEFAULT_DELIVER_URL,
+      credsKey: e.credsKey || "",
+      authKind: e.authKind || "",
     };
   };
 
+  /** Deliver-service auth: the caller's own creds_live_ key. */
+  function deliverHeaders(cfg) {
+    return cfg.credsKey ? { Authorization: `Bearer ${cfg.credsKey}` } : {};
+  }
+
   /**
-   * Load a project (markdown + stored style) from billing. Every
+   * Prove the caller's creds key before spending a renderer pass on
+   * it. Deliver authenticates every request through the same
+   * identify() path, so a status read on a project that cannot exist
+   * answers 404 for a live key and 401/403 for a dead one — the same
+   * criteria open_project's later calls will be judged by, checked
+   * before pagination starts.
+   */
+  async function validateCredsKey(cfg) {
+    const probe = `p_keycheck_${crypto.randomUUID()}`;
+    const res = await callService(
+      cfg.deliverUrl,
+      `/v1/projects/${encodeURIComponent(probe)}`,
+      undefined,
+      deliverHeaders(cfg),
+      "GET",
+    );
+    if (res.status === 404) return { ok: true };
+    const payload = res.payload || {};
+    return {
+      ok: false,
+      result: deliverErrorResult({
+        ...payload,
+        code: payload.code || (res.status === 401 || res.status === 403 ? "UNAUTHORIZED" : "SERVICE_UNAVAILABLE"),
+        error: payload.error || "the creds.im key could not be verified",
+      }),
+    };
+  }
+
+  /**
+   * Load a project (markdown + stored style) from deliver. Every
    * unsuccessful status stops here — 404 keeps PROJECT_NOT_FOUND,
    * anything else surfaces instead of rendering an empty document.
    */
   async function lookupProject(cfg, projectId) {
     const res = await callService(
-      cfg.billingUrl,
-      `/projects/${encodeURIComponent(projectId)}?include=markdown${cfg.customerId ? `&customerId=${encodeURIComponent(cfg.customerId)}` : ''}`,
+      cfg.deliverUrl,
+      `/v1/projects/${encodeURIComponent(projectId)}?include=markdown`,
       undefined,
-      { "X-Api-Key": cfg.apiKey },
+      deliverHeaders(cfg),
       "GET",
     );
     if (res.status === 200) {
@@ -186,6 +260,9 @@ export function registerPdfProjectTools(server, env) {
         ok: true,
         current: (res.payload && res.payload.project) || {},
         markdown: (res.payload && res.payload.markdown) || "",
+        settlementPending: !!(res.payload && res.payload.settlementPending),
+        artifact: (res.payload && res.payload.artifact) || null,
+        event: (res.payload && res.payload.event) || null,
       };
     }
     if (res.status === 404) {
@@ -208,26 +285,33 @@ export function registerPdfProjectTools(server, env) {
       name,
       { title: spec.title, description: spec.description, inputSchema: zodShape(spec) },
       async (args) => {
-        /* The metered PDF service is for agents running unattended. The
-         * 60-second browser token is for the free tier, which is for
-         * humans — it must not become a free agent tier. */
-        const kind = env().authKind;
-        if (kind === "token") {
+        /* The metered PDF service bills a creds.im wallet, so it needs
+         * the caller's own creds_live_ key. Humans browsing flatwrite.md
+         * stay free through the site's same-origin proxy instead — that
+         * server-held path must not become a free agent tier, and the
+         * operator key carries no wallet. */
+        const cfg = config();
+        if (cfg.authKind !== "creds" || !cfg.credsKey) {
           return errorResult(
             "ACCOUNT_REQUIRED",
-            "the metered PDF tools need an account key, not a browser token — " +
-            "the browser tier stays free for people",
+            "the metered PDF tools need a creds.im API key (creds_live_…) — " +
+            `get one at ${TOP_UP_URL}; browsing flatwrite.md stays free through the site proxy`,
           );
         }
-        return handler(args);
+        return handler(args, cfg);
       },
     );
   };
 
-  register("open_project", async (args) => {
-    const cfg = config();
+  register("open_project", async (args, cfg) => {
     const markdown = String(args.markdown || "");
     if (!markdown.trim()) return errorResult("INVALID_INPUT", "markdown is required");
+
+    // The key must survive deliver's own auth before /layout burns a
+    // renderer pass — a dead key would otherwise paginate first and be
+    // rejected at open.
+    const keyCheck = await validateCredsKey(cfg);
+    if (!keyCheck.ok) return keyCheck.result;
 
     const layout = await callService(cfg.renderUrl, "/layout", { markdown, ...stylePayload(args) });
     if (layout.status !== 200) {
@@ -238,41 +322,21 @@ export function registerPdfProjectTools(server, env) {
     }
 
     const projectId = `p_${crypto.randomUUID()}`;
-    // Budget clamp (mirrors the stdio surface): no caller budget →
-    // clamp the server default (200) down to the available balance.
-    let openBudget = args.budget;
-    if ((openBudget === undefined || openBudget === null) && cfg.customerId && cfg.customerId !== "anonymous") {
-      try {
-        const credits = await callService(
-          cfg.billingUrl,
-          `/customers/${encodeURIComponent(cfg.customerId)}/credits`,
-          undefined,
-          cfg.apiKey ? { "X-Api-Key": cfg.apiKey } : {},
-          "GET",
-        );
-        const available = Number(credits.payload && credits.payload.customer && credits.payload.customer.balanceMinor);
-        if (credits.status === 200 && Number.isFinite(available) && available > 0) {
-          openBudget = Math.min(available, 200);
-        }
-      } catch { /* fall through to the server default */ }
-    }
     const opened = await callService(
-      cfg.billingUrl,
-      "/projects",
+      cfg.deliverUrl,
+      "/v1/projects",
       {
         id: projectId,
         markdown,
         pages: layout.payload.pageCount,
-        customerId: cfg.customerId,
-        rail: cfg.rail,
-        budgetAmount: openBudget,
+        budgetAmount: args.budget,
         style: stylePatchFromArgs(args),
       },
-      cfg.apiKey ? { "X-Api-Key": cfg.apiKey } : {},
+      deliverHeaders(cfg),
     );
     if (opened.status >= 400) {
       const payload = opened.payload || {};
-      return errorResult(payload.code || "PROJECT_OPEN_FAILED", payload.error || "the project could not be opened");
+      return deliverErrorResult(payload);
     }
 
     const project = opened.payload.project || {};
@@ -293,14 +357,13 @@ export function registerPdfProjectTools(server, env) {
         pageCountSource: (opened.payload.complexity && opened.payload.complexity.pageCountSource) || "paginated",
         report: layout.payload.layout,
         findings: layout.payload.lint ? layout.payload.lint.findings : [],
-        billing: "free",
+        billing: "creds",
       },
       `Project ${projectId} opened. Iteration is free until you deliver.`,
     );
   });
 
-  register("check_pdf_layout", async (args) => {
-    const cfg = config();
+  register("check_pdf_layout", async (args, cfg) => {
     const projectId = String(args.projectId || "");
     const lookedUp = await lookupProject(cfg, projectId);
     if (!lookedUp.ok) return lookedUp.result;
@@ -313,14 +376,14 @@ export function registerPdfProjectTools(server, env) {
     // A higher `budget` on this call raises the project's work limit.
     if (Number.isFinite(Number(args.budget)) && Number(args.budget) > 0) {
       const raised = await callService(
-        cfg.billingUrl,
-        `/projects/${encodeURIComponent(projectId)}/budget`,
+        cfg.deliverUrl,
+        `/v1/projects/${encodeURIComponent(projectId)}/budget`,
         { budgetAmount: Number(args.budget) },
-        cfg.apiKey ? { "X-Api-Key": cfg.apiKey } : {},
+        deliverHeaders(cfg),
       );
       if (raised.status >= 400) {
         const payload = raised.payload || {};
-        return errorResult(payload.code || "BUDGET_FAILED", payload.error || "the budget could not be raised");
+        return deliverErrorResult(payload);
       }
     }
 
@@ -336,10 +399,10 @@ export function registerPdfProjectTools(server, env) {
     }
 
     const passed = await callService(
-      cfg.billingUrl,
-      `/projects/${encodeURIComponent(projectId)}/passes`,
+      cfg.deliverUrl,
+      `/v1/projects/${encodeURIComponent(projectId)}/passes`,
       { kind, markdown, pages: layout.payload.pageCount, style: stylePatchFromArgs(args) },
-      cfg.apiKey ? { "X-Api-Key": cfg.apiKey } : {},
+      deliverHeaders(cfg),
     );
     if (passed.status >= 400) {
       const payload = passed.payload || {};
@@ -356,7 +419,7 @@ export function registerPdfProjectTools(server, env) {
         projectId,
         report: layout.payload.layout,
         findings: layout.payload.lint ? layout.payload.lint.findings : [],
-        runningTotal: { units: pending.units, amount: pending.amount, currency: pending.currency },
+        runningTotal: { units: pending.units, micros: pending.micros, formatted: pending.formatted },
         passCount: pending.passes,
         budget: passed.payload.budget,
         billed: false,
@@ -366,13 +429,52 @@ export function registerPdfProjectTools(server, env) {
     );
   });
 
-  register("render_pdf", async (args) => {
-    const cfg = config();
+  register("render_pdf", async (args, cfg) => {
     const projectId = String(args.projectId || "");
     const lookedUp = await lookupProject(cfg, projectId);
     if (!lookedUp.ok) return lookedUp.result;
     const current = lookedUp.current;
     const currentMarkdown = lookedUp.markdown;
+
+    /* Recovery before rendering — bytes that cannot be delivered must
+     * never be rendered. A DELIVERED project cannot take a second
+     * delivery by design, so the only honest answer is the artifact the
+     * caller already paid for: no render, no charge. This is the path
+     * back from a lost delivery response — the caller does not need the
+     * original bytes because the settlement is already durable. */
+    if (current.state === "DELIVERED") {
+      const artifact = lookedUp.artifact || {};
+      const event = lookedUp.event || {};
+      return okResult(
+        {
+          projectId,
+          alreadyDelivered: true,
+          artifact: {
+            url: artifact.url || null,
+            sha256: artifact.sha256 || null,
+            pages: artifact.pageCount != null ? artifact.pageCount : null,
+          },
+          receipt: {
+            eventId: event.eventId || null,
+            micros: event.micros != null ? event.micros : null,
+            duplicate: true,
+          },
+        },
+        "Project already delivered — this is the settled artifact, recovered without rendering or charging again. Open a new project to change the document.",
+      );
+    }
+    /* A delivery hold means a commit outcome is still unknown and the
+     * project resolves it on its own schedule: rendering now would burn
+     * a full render on bytes that can only ever be refused. Tell the
+     * caller to wait — the next call either recovers the settled
+     * artifact above or finds the hold released and delivers normally. */
+    if (lookedUp.settlementPending) {
+      return errorResult(
+        "DELIVERY_IN_PROGRESS",
+        "a delivery of this project is still settling — its outcome resolves on its own and cannot be charged twice. Retry render_pdf later: once settled, the call returns the artifact without rendering or charging again.",
+        { retryable: true },
+      );
+    }
 
     const replacement = typeof args.markdown === "string" && args.markdown !== "" ? args.markdown : undefined;
     const rendered = await callService(cfg.renderUrl, "/render", {
@@ -386,51 +488,40 @@ export function registerPdfProjectTools(server, env) {
       );
     }
 
-    const delivered = await callService(
-      cfg.billingUrl,
-      `/projects/${encodeURIComponent(projectId)}/deliver`,
+    const delivered = await postDeliveryWithRetries(
+      cfg.deliverUrl,
+      projectId,
       {
         bytesBase64: rendered.payload.pdfBase64,
         sha256: rendered.payload.sha256,
         pageCount: rendered.payload.pageCount,
         pages: rendered.payload.pageCount,
-        // The exact rendered revision: billing meters replacement
+        // The exact rendered revision: deliver meters replacement
         // markdown / style overrides as a pass before pricing, so a
         // concurrent project change cannot rebind this delivery.
         markdown: replacement !== undefined ? replacement : currentMarkdown,
         style: effectiveStylePatch(current.style, args),
-        payment: args.payment || undefined,
         filename: args.filename || undefined,
       },
-      cfg.apiKey ? { "X-Api-Key": cfg.apiKey } : {},
+      deliverHeaders(cfg),
     );
 
-    if (delivered.status === 402) {
-      const challenge = delivered.payload.x402 || {};
-      return {
-        isError: true,
-        content: [
-          {
-            type: "text",
-            text: `Payment required: ${JSON.stringify(challenge.accepts || [])} [PAYMENT_REQUIRED]`,
-          },
-        ],
-        structuredContent: {
-          ok: false,
-          error: {
-            code: "PAYMENT_REQUIRED",
-            message: "pay the challenge and call render_pdf again with the proof in `payment`",
-            retryable: true,
-          },
-          price: delivered.payload.price,
-          x402: challenge,
-        },
-      };
+    if (delivered.status >= 500) {
+      // Every attempt's outcome is unknown — the charge may have
+      // landed. The caller must NOT assume failure: the project resolves
+      // the settlement on its own, and a later render_pdf either
+      // recovers the artifact (no rendering, no second charge) or finds
+      // the hold released and delivers normally.
+      const payload = delivered.payload || {};
+      return errorResult(
+        payload.code || "BILLING_UNAVAILABLE",
+        `${payload.error || "the delivery outcome is unknown"}. Do not assume the delivery failed: retry render_pdf later — if the settlement landed, the call returns the artifact without rendering or charging again.`,
+        { retryable: true },
+      );
     }
-
     if (delivered.status >= 400) {
       const payload = delivered.payload || {};
-      return errorResult(payload.code || "DELIVERY_FAILED", payload.error || "the document could not be delivered");
+      return deliverErrorResult(payload);
     }
 
     const receipt = delivered.payload.receipt || {};
@@ -447,30 +538,45 @@ export function registerPdfProjectTools(server, env) {
         findings: rendered.payload.lint ? rendered.payload.lint.findings : [],
         receipt: {
           eventId: receipt.eventId,
-          amount: receipt.amount,
-          currency: receipt.currency,
+          micros: receipt.micros,
           formatted: receipt.formatted,
           rail: delivered.payload.rail,
         },
       },
-      `Delivered ${rendered.payload.pageCount} page(s). ${receipt.billingPending ? `Billed ${receipt.formatted || receipt.amount} — usage recording pending.` : `Charged ${receipt.formatted || receipt.amount}.`}`,
+      `Delivered ${rendered.payload.pageCount} page(s). Charged ${receipt.formatted || ""}.`,
     );
   });
 
-  register("abandon_project", async (args) => {
-    const cfg = config();
+  register("abandon_project", async (args, cfg) => {
     const projectId = String(args.projectId || "");
     const abandoned = await callService(
-      cfg.billingUrl,
-      `/projects/${encodeURIComponent(projectId)}/abandon`,
+      cfg.deliverUrl,
+      `/v1/projects/${encodeURIComponent(projectId)}/abandon`,
       {},
-      cfg.apiKey ? { "X-Api-Key": cfg.apiKey } : {},
+      deliverHeaders(cfg),
     );
     if (abandoned.status === 404) return errorResult("PROJECT_NOT_FOUND", `no project ${projectId}`);
     if (abandoned.status >= 400) {
       const payload = abandoned.payload || {};
-      return errorResult(payload.code || "ABANDON_FAILED", payload.error || "the project could not be abandoned");
+      return deliverErrorResult(payload);
     }
     return okResult({ projectId, voided: true, charged: false, billed: false }, "Project abandoned. Nothing was charged.");
   });
+}
+
+/**
+ * Map a flatwrite-deliver error payload onto a tool error. The wallet's
+ * 402 (insufficient_credits) gets the top-up pointer; everything else
+ * passes its code and message through.
+ */
+function deliverErrorResult(payload) {
+  const code = payload.code || "DELIVERY_FAILED";
+  if (code === "INSUFFICIENT_CREDITS" || payload.code === "insufficient_credits") {
+    return errorResult(
+      "INSUFFICIENT_CREDITS",
+      `${payload.error || "not enough creds.im credit"} — top up at ${TOP_UP_URL}`,
+      payload.available_micros !== undefined ? { available_micros: payload.available_micros } : undefined,
+    );
+  }
+  return errorResult(code, payload.error || "the project request failed");
 }

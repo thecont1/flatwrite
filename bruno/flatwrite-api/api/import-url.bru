@@ -1,0 +1,36 @@
+meta {
+  name: Retired URL import (POST /api/import-url)
+  type: http
+  seq: 11
+  tags: [extract, api, retired]
+}
+
+post {
+  url: {{webBaseUrl}}/api/import-url
+  body: json
+  auth: none
+}
+
+headers {
+  Content-Type: application/json
+}
+
+body:json {
+  {
+    "url": "https://example.com/files/report.pdf"
+  }
+}
+
+tests {
+  test("status is 410 ENDPOINT_RETIRED", function() {
+    expect(res.getStatus()).to.equal(410);
+    const body = res.getBody();
+    expect(body).to.have.property('code').that.equals('ENDPOINT_RETIRED');
+  });
+}
+
+docs {
+  Retired. Server-side conversion was split into /api/fetch-document plus
+  browser-local conversion; this endpoint only returns a machine-readable
+  retirement response. Served on flatwrite.md.
+}

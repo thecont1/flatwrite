@@ -22,12 +22,15 @@
  *
  *   the RENDER service  turns markdown into a layout report, and into PDF
  *                       bytes on delivery;
- *   the BILLING service owns the project ledger, the quote, the meter and
- *                       the rails.
+ *   the DELIVER service (flatwrite-deliver on flatwrite.creds.im) owns
+ *                       the project ledger and settles each delivery on
+ *                       the caller's shared creds.im wallet.
  *
- * Keeping them apart means the price can be checked and re-priced
- * independently of the bytes, and it means the meter never has to trust
- * the renderer for anything but the page count.
+ * Billing runs on the shared creds.im prepaid wallet: every call to the
+ * deliver service carries the caller's creds_live_ key as
+ * `Authorization: Bearer`, and deliver authorizes/commits against it.
+ * There is no server-side billing credential and no rail selection —
+ * the wallet is the only rail.
  *
  * The flow an agent is expected to follow:
  *
@@ -41,11 +44,6 @@
 import { z } from 'zod';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import {
-  ALLOWED_DOC_ENGINES,
-  ALLOWED_FONT_FAMILIES,
-  ALLOWED_MARGINS,
-  ALLOWED_ORIENTATIONS,
-  ALLOWED_PAGE_SIZES,
   PDF_PROJECT_TOOLS,
   PdfProjectInputField,
   PdfProjectToolSpec,
@@ -53,7 +51,8 @@ import {
 import { renderErrorResult } from './error.js';
 
 const DEFAULT_RENDER_URL = 'http://127.0.0.1:8788';
-const DEFAULT_BILLING_URL = 'http://127.0.0.1:8789';
+const DEFAULT_DELIVER_URL = 'https://flatwrite.creds.im';
+const TOP_UP_URL = 'https://billing.creds.im';
 
 /** Build a Zod schema from a shared field spec, so both surfaces agree. */
 function zodField(field: PdfProjectInputField): z.ZodTypeAny {
@@ -109,7 +108,7 @@ const STYLE_FIELDS = [
 ];
 
 /**
- * The style fields as supplied, in tool-arg shape, for billing to
+ * The style fields as supplied, in tool-arg shape, for deliver to
  * persist on the project. undefined when the caller supplied none, so
  * a pass that only changes content does not masquerade as a style pass.
  */
@@ -121,7 +120,7 @@ function stylePatchFromArgs(args: Record<string, unknown>) {
   return Object.keys(out).length ? out : undefined;
 }
 
-/** Render-service shape of the style billing has stored on the project. */
+/** Render-service shape of the style deliver has stored on the project. */
 function storedStylePayload(style: unknown) {
   if (!style || typeof style !== 'object') return {};
   return stylePayload(style as Record<string, unknown>);
@@ -135,7 +134,7 @@ function effectiveStylePayload(storedStyle: unknown, args: Record<string, unknow
 /**
  * The full effective style in tool-arg shape: stored style merged
  * with this call's explicit fields. This is what render_pdf sends
- * billing at delivery, so the billed revision is the rendered one —
+ * deliver at delivery, so the billed revision is the rendered one —
  * a patch-only send would let a concurrent change to the stored
  * style silently rebind the delivery to a different revision.
  */
@@ -152,11 +151,12 @@ function effectiveStylePatch(storedStyle: unknown, args: Record<string, unknown>
 }
 
 interface ServiceConfig {
+  /** The /layout + /render (PDF bytes) service base URL. */
   renderUrl: string;
-  billingUrl: string;
-  apiKey?: string;
-  customerId?: string;
-  rail?: 'metronome' | 'x402';
+  /** The flatwrite-deliver base URL (…/v1/projects* lives under it). */
+  deliverUrl: string;
+  /** The caller's creds.im key (creds_live_…), sent as Bearer. */
+  credsKey?: string;
 }
 
 async function callService(
@@ -184,7 +184,22 @@ async function callService(
       },
     };
   }
-  const text = await response.text();
+  let text: string;
+  try {
+    // The body read is transport too: a connection that closes after
+    // the headers arrive rejects here, and for a delivery post that is
+    // precisely the lost-response case the retries exist for — it must
+    // surface as a retryable 503, never as an exception out of the tool.
+    text = await response.text();
+  } catch (err) {
+    return {
+      status: 503,
+      payload: {
+        error: `the service at ${url} dropped the response body: ${String((err as Error)?.message || err)}`,
+        code: 'SERVICE_UNAVAILABLE',
+      },
+    };
+  }
   let payload: any = null;
   try {
     payload = text ? JSON.parse(text) : null;
@@ -192,6 +207,30 @@ async function callService(
     payload = { error: text };
   }
   return { status: response.status, payload };
+}
+
+/**
+ * Retry a delivery with the exact same PDF bytes after a 5xx. This is
+ * safe by contract: the artifact digest binds the existing reservation,
+ * an unknown commit is replayed on that same reservation, and an exact
+ * replay after DELIVERED is read-only. A retry with newly rendered bytes
+ * would not be the same delivery — Chromium embeds a creation timestamp,
+ * so the bytes usually differ even for identical markdown.
+ */
+async function postDeliveryWithRetries(
+  deliverUrl: string,
+  projectId: string,
+  body: Record<string, unknown>,
+  headers: Record<string, string>,
+): Promise<{ status: number; payload: any }> {
+  const path = `/v1/projects/${encodeURIComponent(projectId)}/deliver`;
+  let result = await callService(deliverUrl, path, body, headers);
+  for (const delayMs of [150, 450]) {
+    if (result.status < 500) break;
+    await new Promise((resolve) => setTimeout(resolve, delayMs));
+    result = await callService(deliverUrl, path, body, headers);
+  }
+  return result;
 }
 
 function errorResult(code: string, message: string, extra?: Record<string, unknown>) {
@@ -214,6 +253,41 @@ export function registerPdfProjectTools(server: McpServer, config: ServiceConfig
     PDF_PROJECT_TOOLS.map((t) => [t.name as string, t]),
   );
 
+  const deliverUrl = config.deliverUrl || DEFAULT_DELIVER_URL;
+  /** Deliver-service auth: the caller's own creds_live_ key. */
+  const deliverHeaders: Record<string, string> = config.credsKey
+    ? { Authorization: `Bearer ${config.credsKey}` }
+    : {};
+
+  /**
+   * Prove the caller's creds key before spending a renderer pass on
+   * it. Deliver authenticates every request through the same
+   * identify() path, so a status read on a project that cannot exist
+   * answers 404 for a live key and 401/403 for a dead one — the same
+   * criteria open_project's later calls will be judged by, checked
+   * before pagination starts.
+   */
+  async function validateCredsKey(): Promise<{ ok: true } | { ok: false; result: any }> {
+    const probe = `p_keycheck_${crypto.randomUUID()}`;
+    const res = await callService(
+      deliverUrl,
+      `/v1/projects/${encodeURIComponent(probe)}`,
+      undefined,
+      deliverHeaders,
+      'GET',
+    );
+    if (res.status === 404) return { ok: true };
+    const payload = res.payload || {};
+    return {
+      ok: false,
+      result: deliverErrorResult({
+        ...payload,
+        code: payload.code || (res.status === 401 || res.status === 403 ? 'UNAUTHORIZED' : 'SERVICE_UNAVAILABLE'),
+        error: payload.error || 'the creds.im key could not be verified',
+      }),
+    };
+  }
+
   const register = (name: string, handler: (args: any) => Promise<any>) => {
     const spec = specs.get(name)!;
     server.registerTool(
@@ -228,7 +302,7 @@ export function registerPdfProjectTools(server: McpServer, config: ServiceConfig
   };
 
   /**
-   * Load a project (with its markdown and stored style) from billing.
+   * Load a project (with its markdown and stored style) from deliver.
    * Every unsuccessful status stops here: 404 keeps its typed
    * PROJECT_NOT_FOUND; anything else (a 503 billing outage included)
    * surfaces as-is instead of rendering an empty document and letting
@@ -236,10 +310,10 @@ export function registerPdfProjectTools(server: McpServer, config: ServiceConfig
    */
   async function lookupProject(projectId: string): Promise<any> {
     const res = await callService(
-      config.billingUrl,
-      `/projects/${encodeURIComponent(projectId)}?include=markdown${config.customerId ? `&customerId=${encodeURIComponent(config.customerId)}` : ''}`,
+      deliverUrl,
+      `/v1/projects/${encodeURIComponent(projectId)}?include=markdown`,
       undefined,
-      { 'X-Api-Key': config.apiKey || '' },
+      deliverHeaders,
       'GET',
     );
     if (res.status === 200) {
@@ -247,6 +321,9 @@ export function registerPdfProjectTools(server: McpServer, config: ServiceConfig
         ok: true,
         current: (res.payload && res.payload.project) || {},
         markdown: (res.payload && res.payload.markdown) || '',
+        settlementPending: !!(res.payload && res.payload.settlementPending),
+        artifact: (res.payload && res.payload.artifact) || null,
+        event: (res.payload && res.payload.event) || null,
       };
     }
     if (res.status === 404) {
@@ -269,6 +346,12 @@ export function registerPdfProjectTools(server: McpServer, config: ServiceConfig
       return errorResult('INVALID_INPUT', 'markdown is required');
     }
 
+    // The key must survive deliver's own auth before /layout burns a
+    // renderer pass — a dead key would otherwise paginate first and be
+    // rejected at open.
+    const keyCheck = await validateCredsKey();
+    if (!keyCheck.ok) return keyCheck.result;
+
     // Paginate first: the page count is the biggest term in the quote,
     // and it has to be the real one.
     const layout = await callService(config.renderUrl, '/layout', {
@@ -283,46 +366,19 @@ export function registerPdfProjectTools(server: McpServer, config: ServiceConfig
     }
 
     const projectId = `p_${crypto.randomUUID()}`;
-    // Budget clamp: with no caller budget, clamp the server default
-    // (200 minor units) down to this account's available balance, so
-    // a funded account can always open its next project (the whole
-    // budget is reserved at open). A failed lookup or a non-positive
-    // balance leaves the server default — its own gate then refuses
-    // with the typed 402 if the account truly cannot cover it.
-    let openBudget = args.budget;
-    if ((openBudget === undefined || openBudget === null) && config.customerId && config.customerId !== 'anonymous') {
-      try {
-        const credits = await callService(
-          config.billingUrl,
-          `/customers/${encodeURIComponent(config.customerId)}/credits`,
-          undefined,
-          config.apiKey ? { 'X-Api-Key': config.apiKey } : {},
-          'GET',
-        );
-        const available = Number(credits.payload && credits.payload.customer && credits.payload.customer.balanceMinor);
-        if (credits.status === 200 && Number.isFinite(available) && available > 0) {
-          openBudget = Math.min(available, 200);
-        }
-      } catch { /* fall through to the server default */ }
-    }
-    const opened = await callService(config.billingUrl, '/projects', {
+    const opened = await callService(deliverUrl, '/v1/projects', {
       id: projectId,
       markdown,
       pages: layout.payload.pageCount,
-      customerId: config.customerId,
-      rail: config.rail,
       // The budget is the work limit. When the caller does not set one,
-      // the billing service falls back to its default.
-      budgetAmount: openBudget,
+      // the deliver service falls back to its default.
+      budgetAmount: args.budget,
       style: stylePatchFromArgs(args),
-    }, config.apiKey ? { 'X-Api-Key': config.apiKey } : {});
+    }, deliverHeaders);
 
     if (opened.status >= 400) {
       const payload = opened.payload || {};
-      return errorResult(
-        payload.code || 'PROJECT_OPEN_FAILED',
-        payload.error || 'the project could not be opened',
-      );
+      return deliverErrorResult(payload);
     }
 
     const project = opened.payload.project || {};
@@ -344,7 +400,7 @@ export function registerPdfProjectTools(server: McpServer, config: ServiceConfig
         report: layout.payload.layout,
         findings: layout.payload.lint ? layout.payload.lint.findings : [],
         warnings: layout.payload.lint ? layout.payload.lint.warnings || [] : [],
-        billing: 'free',
+        billing: 'creds',
       },
       `Project ${projectId} opened. The meter is running; the budget is ` +
       `${opened.payload.budget ? opened.payload.budget.formatted : 'unset'}. ` +
@@ -370,14 +426,14 @@ export function registerPdfProjectTools(server: McpServer, config: ServiceConfig
     // an agent that has run out of room can widen it and keep going.
     if (Number.isFinite(Number(args.budget)) && Number(args.budget) > 0) {
       const raised = await callService(
-        config.billingUrl,
-        `/projects/${encodeURIComponent(projectId)}/budget`,
+        deliverUrl,
+        `/v1/projects/${encodeURIComponent(projectId)}/budget`,
         { budgetAmount: Number(args.budget) },
-        config.apiKey ? { 'X-Api-Key': config.apiKey } : {},
+        deliverHeaders,
       );
       if (raised.status >= 400) {
         const payload = raised.payload || {};
-        return errorResult(payload.code || 'BUDGET_FAILED', payload.error || 'the budget could not be raised');
+        return deliverErrorResult(payload);
       }
     }
 
@@ -393,10 +449,10 @@ export function registerPdfProjectTools(server: McpServer, config: ServiceConfig
     }
 
     const passed = await callService(
-      config.billingUrl,
-      `/projects/${encodeURIComponent(projectId)}/passes`,
+      deliverUrl,
+      `/v1/projects/${encodeURIComponent(projectId)}/passes`,
       { kind, markdown, pages: layout.payload.pageCount, style: stylePatchFromArgs(args) },
-      config.apiKey ? { 'X-Api-Key': config.apiKey } : {},
+      deliverHeaders,
     );
     if (passed.status >= 400) {
       const payload = passed.payload || {};
@@ -413,7 +469,7 @@ export function registerPdfProjectTools(server: McpServer, config: ServiceConfig
         projectId,
         report: layout.payload.layout,
         findings: layout.payload.lint ? layout.payload.lint.findings : [],
-        runningTotal: { units: pending.units, amount: pending.amount, currency: pending.currency },
+        runningTotal: { units: pending.units, micros: pending.micros, formatted: pending.formatted },
         passCount: pending.passes,
         budget: passed.payload.budget,
         billed: false,
@@ -431,6 +487,46 @@ export function registerPdfProjectTools(server: McpServer, config: ServiceConfig
     const current = lookedUp.current;
     const currentMarkdown = lookedUp.markdown;
 
+    /* Recovery before rendering — bytes that cannot be delivered must
+     * never be rendered. A DELIVERED project cannot take a second
+     * delivery by design, so the only honest answer is the artifact the
+     * caller already paid for: no render, no charge. This is the path
+     * back from a lost delivery response — the caller does not need the
+     * original bytes because the settlement is already durable. */
+    if (current.state === 'DELIVERED') {
+      const artifact = lookedUp.artifact || {};
+      const event = lookedUp.event || {};
+      return okResult(
+        {
+          projectId,
+          alreadyDelivered: true,
+          artifact: {
+            url: artifact.url || null,
+            sha256: artifact.sha256 || null,
+            pages: artifact.pageCount != null ? artifact.pageCount : null,
+          },
+          receipt: {
+            eventId: event.eventId || null,
+            micros: event.micros != null ? event.micros : null,
+            duplicate: true,
+          },
+        },
+        'Project already delivered — this is the settled artifact, recovered without rendering or charging again. Open a new project to change the document.',
+      );
+    }
+    /* A delivery hold means a commit outcome is still unknown and the
+     * project resolves it on its own schedule: rendering now would burn
+     * a full render on bytes that can only ever be refused. Tell the
+     * caller to wait — the next call either recovers the settled
+     * artifact above or finds the hold released and delivers normally. */
+    if (lookedUp.settlementPending) {
+      return errorResult(
+        'DELIVERY_IN_PROGRESS',
+        'a delivery of this project is still settling — its outcome resolves on its own and cannot be charged twice. Retry render_pdf later: once settled, the call returns the artifact without rendering or charging again.',
+        { retryable: true },
+      );
+    }
+
     const replacement = typeof args.markdown === 'string' && args.markdown !== ''
       ? args.markdown
       : undefined;
@@ -445,55 +541,42 @@ export function registerPdfProjectTools(server: McpServer, config: ServiceConfig
       );
     }
 
-    const delivered = await callService(
-      config.billingUrl,
-      `/projects/${encodeURIComponent(projectId)}/deliver`,
+    const delivered = await postDeliveryWithRetries(
+      deliverUrl,
+      projectId,
       {
         bytesBase64: rendered.payload.pdfBase64,
         sha256: rendered.payload.sha256,
         pageCount: rendered.payload.pageCount,
         pages: rendered.payload.pageCount,
-        // The exact revision that was rendered, explicitly: billing
+        // The exact revision that was rendered, explicitly: deliver
         // meters any replacement markdown (and any style override
         // relative to its stored revision) as a pass before pricing,
         // so a concurrent project change cannot rebind this delivery
         // to a revision nobody rendered.
         markdown: replacement !== undefined ? replacement : currentMarkdown,
         style: effectiveStylePatch(current.style, args),
-        payment: args.payment || undefined,
         filename: args.filename || undefined,
       },
-      config.apiKey ? { 'X-Api-Key': config.apiKey } : {},
+      deliverHeaders,
     );
 
-    if (delivered.status === 402) {
-      // The accountless rail: the challenge carries the price. Pay it and
-      // call again with the proof in `payment`.
-      const challenge = delivered.payload.x402 || {};
-      return {
-        isError: true,
-        content: [
-          {
-            type: 'text' as const,
-            text: `Payment required: ${JSON.stringify(challenge.accepts || [])} [PAYMENT_REQUIRED]`,
-          },
-        ],
-        structuredContent: {
-          ok: false,
-          error: {
-            code: 'PAYMENT_REQUIRED',
-            message: 'pay the challenge and call render_pdf again with the proof in `payment`',
-            retryable: true,
-          },
-          price: delivered.payload.price,
-          x402: challenge,
-        },
-      };
+    if (delivered.status >= 500) {
+      // Every attempt's outcome is unknown — the charge may have
+      // landed. The caller must NOT assume failure: the project resolves
+      // the settlement on its own, and a later render_pdf either
+      // recovers the artifact (no rendering, no second charge) or finds
+      // the hold released and delivers normally.
+      const payload = (delivered.payload || {}) as Record<string, unknown>;
+      return errorResult(
+        (payload.code as string) || 'BILLING_UNAVAILABLE',
+        `${payload.error || 'the delivery outcome is unknown'}. Do not assume the delivery failed: retry render_pdf later — if the settlement landed, the call returns the artifact without rendering or charging again.`,
+        { retryable: true },
+      );
     }
-
     if (delivered.status >= 400) {
       const payload = delivered.payload || {};
-      return errorResult(payload.code || 'DELIVERY_FAILED', payload.error || 'the document could not be delivered');
+      return deliverErrorResult(payload);
     }
 
     const receipt = delivered.payload.receipt || {};
@@ -510,13 +593,12 @@ export function registerPdfProjectTools(server: McpServer, config: ServiceConfig
         findings: rendered.payload.lint ? rendered.payload.lint.findings : [],
         receipt: {
           eventId: receipt.eventId,
-          amount: receipt.amount,
-          currency: receipt.currency,
+          micros: receipt.micros,
           formatted: receipt.formatted,
           rail: delivered.payload.rail,
         },
       },
-      `Delivered ${rendered.payload.pageCount} page(s). ${receipt.billingPending ? `Billed ${receipt.formatted || receipt.amount} — usage recording pending.` : `Charged ${receipt.formatted || receipt.amount}.`}`,
+      `Delivered ${rendered.payload.pageCount} page(s). Charged ${receipt.formatted || ''}.`,
     );
   });
 
@@ -524,17 +606,17 @@ export function registerPdfProjectTools(server: McpServer, config: ServiceConfig
   register('abandon_project', async (args) => {
     const projectId = String(args.projectId || '');
     const abandoned = await callService(
-      config.billingUrl,
-      `/projects/${encodeURIComponent(projectId)}/abandon`,
+      deliverUrl,
+      `/v1/projects/${encodeURIComponent(projectId)}/abandon`,
       {},
-      config.apiKey ? { 'X-Api-Key': config.apiKey } : {},
+      deliverHeaders,
     );
     if (abandoned.status === 404) {
       return errorResult('PROJECT_NOT_FOUND', `no project ${projectId}`);
     }
     if (abandoned.status >= 400) {
       const payload = abandoned.payload || {};
-      return errorResult(payload.code || 'ABANDON_FAILED', payload.error || 'the project could not be abandoned');
+      return deliverErrorResult(payload);
     }
     return okResult(
       { projectId, voided: true, charged: false, billed: false },
@@ -543,4 +625,21 @@ export function registerPdfProjectTools(server: McpServer, config: ServiceConfig
   });
 }
 
-export { DEFAULT_RENDER_URL, DEFAULT_BILLING_URL };
+/**
+ * Map a flatwrite-deliver error payload onto a tool error. The wallet's
+ * 402 (insufficient_credits) gets the top-up pointer; everything else
+ * passes its code and message through.
+ */
+function deliverErrorResult(payload: any) {
+  const code = payload.code || 'DELIVERY_FAILED';
+  if (code === 'INSUFFICIENT_CREDITS' || payload.code === 'insufficient_credits') {
+    return errorResult(
+      'INSUFFICIENT_CREDITS',
+      `${payload.error || 'not enough creds.im credit'} — top up at ${TOP_UP_URL}`,
+      payload.available_micros !== undefined ? { available_micros: payload.available_micros } : undefined,
+    );
+  }
+  return errorResult(code, payload.error || 'the project request failed');
+}
+
+export { DEFAULT_RENDER_URL, DEFAULT_DELIVER_URL };

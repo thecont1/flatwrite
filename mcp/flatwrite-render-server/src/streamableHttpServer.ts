@@ -34,12 +34,11 @@
  * `X-Api-Key`.
  *
  * Auth split:
- *   - `X-Api-Key`   — long-lived key, server-to-server only. The
- *     request must NOT carry an `Origin` header; browser-side
- *     callers use `X-Mcp-Token` instead.
- *   - `X-Mcp-Token` — short-lived HMAC token minted by the upstream
- *     Cloudflare Worker (POST /mcp-token). Browser-safe. The token
- *     is bound to a scope (default "mcp") and an expiry.
+ *   - `X-Api-Key` — long-lived key, server-to-server only. The
+ *     request must NOT carry an `Origin` header. There is no
+ *     anonymous browser path: the metered agent API requires a
+ *     caller-held `Authorization: Bearer creds_live_…` key, and the
+ *     site's own pages reach it through a same-origin proxy.
  *
  * Each MCP session gets its own McpServer instance because the SDK's
  * Protocol object owns exactly one Transport.
@@ -64,8 +63,8 @@ import { registerAssistDocumentTool } from './tools/assistDocument.js';
 
 /**
  * Default origin allowlist for browser-side callers. The long-lived
- * X-Api-Key path is server-to-server only; browser callers come from
- * these origins and use the short-lived X-Mcp-Token flow.
+ * X-Api-Key path is server-to-server only; browser callers carry an
+ * Origin header and are rejected outright (no anonymous token path).
  *
  * Override via the `trustedOrigins` option (or the
  * `FLATWRITE_TRUSTED_ORIGINS` env var when run from the CLI entry).
@@ -79,16 +78,15 @@ const DEFAULT_TRUSTED_ORIGINS = [
  * Compute CORS headers for a request. Returns `{}` (no CORS) unless
  * the request's `Origin` is in the allowlist. When allowlisted,
  * the response gets a single-value Access-Control-Allow-Origin
- * echoing the request's Origin (NOT a wildcard — wildcards block
- * the `X-Mcp-Token` custom header from being readable by the page).
+ * echoing the request's Origin (NOT a wildcard — wildcards would
+ * expose the response to any page).
  */
 function corsHeadersFor(req: IncomingMessage, trustedOrigins: string[]): Record<string, string> {
   const origin = (req.headers['origin'] as string | undefined) ?? '';
   if (!origin) return {}; // no Origin = non-browser = no CORS needed
   if (!trustedOrigins.includes(origin)) return {};
   // Echo the exact origin back (NOT '*') so the browser permits the
-  // response to be read by JS — '*' would block credentialed
-  // custom headers like X-Mcp-Token.
+  // response to be read by JS.
   return {
     'Access-Control-Allow-Origin': origin,
     'Vary': 'Origin',
@@ -200,40 +198,27 @@ function buildMcpServer(apiKey: string, baseUrl?: string, assistUrl?: string) {
 }
 
 /**
- * Authenticate a request. Two paths:
- *   - `X-Mcp-Token` — short-lived HMAC, accepted from any caller
- *     (browser or server). Token's scope and expiry are validated
- *     here. The token's underlying secret is the same as the
- *     X-Api-Key (the upstream Worker mints and validates against
- *     the same env var), so this server trusts a token that the
- *     upstream Worker trusts.
+ * Authenticate a request. Single path:
  *   - `X-Api-Key` — long-lived key, accepted only from non-browser
  *     callers (no Origin header). Browsers always send Origin, so
  *     this is the cleanest signal.
  *
  * Browser callers that try to send `X-Api-Key` will be rejected
  * with a clear error code (`API_KEY_NOT_ALLOWED_FROM_BROWSER`).
+ * There is no anonymous token: metered agent traffic authenticates
+ * with a caller-held creds_live_ key upstream.
  */
 function authenticate(req: IncomingMessage, expectedKey: string):
-   { ok: true; kind: 'disabled' | 'token' | 'key' } | { ok: false; status: number; body: { error: string; code: string; } }
+   { ok: true; kind: 'disabled' | 'key' } | { ok: false; status: number; body: { error: string; code: string; } }
 {
   if (!expectedKey) return { ok: true, kind: 'disabled' };
-  // Short-lived token takes priority.
-  if (req.headers['x-mcp-token']) {
-    // The upstream Worker already validated this token; if it reaches
-    // us, the upstream HMAC call will succeed. We accept any non-empty
-    // X-Mcp-Token because the Worker's signature check is the source
-    // of truth. (This Node server is typically deployed behind the
-    // Worker; the Worker is the auth gate.)
-    return { ok: true, kind: 'token' };
-  }
   // Long-lived key only from non-browser callers.
   if (isBrowserRequest(req)) {
     return {
       ok: false,
       status: 401,
       body: {
-        error: 'X-Api-Key cannot be used from a browser. Use X-Mcp-Token instead.',
+        error: 'X-Api-Key cannot be used from a browser.',
         code: 'API_KEY_NOT_ALLOWED_FROM_BROWSER',
       },
     };
@@ -244,10 +229,10 @@ function authenticate(req: IncomingMessage, expectedKey: string):
 
 function preflightHeaders(cors: Record<string, string>, requestedHeaders?: string): Record<string, string> {
   // Echo the requested headers (subset) so the browser's preflight
-  // passes for X-Mcp-Token, Content-Type, Accept, and the MCP session
-  // id. We intentionally do NOT advertise `X-Api-Key` to browsers —
-  // the long-lived key path is server-to-server only.
-  const allowed = ['Content-Type', 'X-Mcp-Token', 'Accept', 'Mcp-Session-Id', 'Last-Event-Id'];
+  // passes for Content-Type, Accept, and the MCP session id. We
+  // intentionally do NOT advertise `X-Api-Key` to browsers — the
+  // long-lived key path is server-to-server only.
+  const allowed = ['Content-Type', 'Accept', 'Mcp-Session-Id', 'Last-Event-Id'];
   let allowHeaders = allowed.join(', ');
   if (requestedHeaders) {
     // Intersect requested with allowed; never echo X-Api-Key.

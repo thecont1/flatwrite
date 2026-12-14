@@ -1,0 +1,40 @@
+meta {
+  name: Raise project budget (POST /v1/projects/{projectId}/budget)
+  type: http
+  seq: 5
+  tags: [projects]
+}
+
+post {
+  url: {{deliverBaseUrl}}/v1/projects/{projectId}/budget
+  body: json
+  auth: none
+}
+
+headers {
+  Content-Type: application/json
+  X-Api-Key: {{apiKey}}
+}
+
+body:json {
+  {
+    "budgetAmount": 1000
+  }
+}
+
+tests {
+  test("returns a budget result or a structured error", function() {
+    expect([200, 400, 401, 404, 409]).to.include(res.getStatus());
+    const body = res.getBody();
+    if (res.getStatus() === 200) {
+      expect(body).to.have.property('budget').that.is.an('object');
+    } else {
+      expect(body).to.have.property('code').that.is.a('string');
+    }
+  });
+}
+
+docs {
+  Raises the work budget — a customer-side cap only; the wallet is never
+  held for the project lifetime. Replace {projectId} with a real id.
+}

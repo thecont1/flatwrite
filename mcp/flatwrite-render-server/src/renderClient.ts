@@ -17,9 +17,10 @@
 /**
  * Shared HTTP client + helpers for the FlatWrite render MCP server.
  *
- * Talks to the public Cloudflare Worker at `https://render.flatwrite.md/render`
+ * Talks to the public Cloudflare Worker at `https://flatwrite.creds.im/v1/render`
  * using the JSON contract described in `openapi.yaml`. Authentication is
- * carried in the `X-Api-Key` header, sourced from the
+ * carried in the `Authorization: Bearer creds_live_…` header (creds.im wallet
+ * key from https://billing.creds.im), sourced from the
  * `FLATWRITE_RENDER_API_KEY` environment variable.
  *
  * The MCP tools expose a friendly public schema (RenderStyle). The
@@ -39,7 +40,7 @@ import {
   sanitizeRenderErrorPayload,
 } from './shared/mcpShared.js';
 
-export const DEFAULT_RENDER_URL = 'https://render.flatwrite.md/render';
+export const DEFAULT_RENDER_URL = 'https://flatwrite.creds.im/v1/render';
 
 /**
  * Public, MCP-friendly render style. These names match the wording in the

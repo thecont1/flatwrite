@@ -14,7 +14,7 @@
  * a valid Commercial License Agreement is required. Contact: sales@flatwrite.md
  */
 // Auto-generated from mcpShared.ts by build-manifest.mjs — do not edit.
-// @version 1784569877
+// @version 1797203418
 // Tool definitions for WebMCP registerTool() calls. webmcp.js imports
 // these and binds execute handlers to each tool by name.
 
@@ -950,7 +950,7 @@ export const DOC_TOOLS = [
   },
   {
     "name": "assist_document",
-    "description": "Rewrite, shorten, fix grammar, or apply a custom instruction to markdown via FlatWrite Assist (Morph: Reflex + Router + Compact + Fast Models). Returns full markdown plus the edited piece. Does not modify the editor — apply with update_document_content if desired. When selectionStart and selectionEnd are provided, only that span is rewritten.",
+    "description": "Rewrite, shorten, fix grammar, or apply a custom instruction to markdown via FlatWrite Assist. Returns full markdown plus the edited piece. Does not modify the editor — apply with update_document_content if desired. When selectionStart and selectionEnd are provided, only that span is rewritten.",
     "category": "assist",
     "inputSchema": {
       "type": "object",
@@ -988,12 +988,14 @@ export const DOC_TOOLS = [
           "description": "Optional selection text (defaults to markdown.slice(start, end))."
         }
       },
-      "required": ["markdown"]
+      "required": [
+        "markdown"
+      ]
     },
     "outputSchema": {
       "type": "object",
       "title": "AssistDocumentOutput",
-      "description": "Result of Morph-powered document assist. Returns full markdown with the edit applied, plus the edited piece for selection-scoped edits. Does not modify the editor automatically.",
+      "description": "Result of AI document assist. Returns full markdown with the edit applied, plus the edited piece for selection-scoped edits. Does not modify the editor automatically.",
       "required": [
         "ok",
         "markdown",
@@ -1028,37 +1030,7 @@ export const DOC_TOOLS = [
         },
         "model": {
           "type": "string",
-          "description": "Morph Fast Model id that produced the edit."
-        },
-        "routing": {
-          "type": "object",
-          "description": "Model Router outcome.",
-          "additionalProperties": false,
-          "properties": {
-            "tier": {
-              "type": "string",
-              "description": "easy | medium | hard"
-            },
-            "difficulty": {
-              "type": "string"
-            },
-            "confidence": {
-              "type": [
-                "number",
-                "null"
-              ]
-            },
-            "domain": {
-              "type": [
-                "string",
-                "null"
-              ]
-            }
-          }
-        },
-        "compacted": {
-          "type": "boolean",
-          "description": "Whether Compact ran on the input before generation."
+          "description": "Model id that produced the edit."
         },
         "usage": {
           "type": [
@@ -1066,11 +1038,6 @@ export const DOC_TOOLS = [
             "null"
           ],
           "description": "Token usage from the model call, when available.",
-          "additionalProperties": true
-        },
-        "reflex": {
-          "type": "object",
-          "description": "Reflex classifier labels for user and assistant turns.",
           "additionalProperties": true
         },
         "selection": {

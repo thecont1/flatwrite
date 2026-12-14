@@ -19,7 +19,7 @@
 // Cloudflare Worker that exposes the FlatWrite render tools over MCP's
 // Streamable HTTP transport. Same set of tools as the stdio server
 // (mcp/flatwrite-render-server): render_markdown and
-// render_markdown_from_url. Fronts the public render.flatwrite.md
+// render_markdown_from_url. Fronts the public flatwrite.creds.im
 // Worker, so a tool call here produces byte-identical output to the
 // stdio server, the public HTTP API, and the WebMCP page-side tool.
 //
@@ -32,7 +32,7 @@
 //     "mcpServers": {
 //       "flatwrite-render": {
 //         "type": "streamable-http",
-//         "url": "https://mcp.flatwrite.md/mcp"
+//         "url": "https://flatwrite.creds.im/mcp"
 //       }
 //     }
 //   }
@@ -46,7 +46,6 @@ import {
   constantTimeEqual,
   sanitizeDetail,
   validateFontFamily,
-  verifyToken,
   validateMarkdownUrl,
   ALLOWED_APP_FRAMEWORKS,
   ALLOWED_DOC_ENGINES,
@@ -57,6 +56,7 @@ import {
   ALLOWED_SURFACE_MODES,
 } from "../../../public/webmcp-shared.js";
 import { registerPdfProjectTools } from "./pdfProject.js";
+import { presentedCredsKey } from "../../creds-billing.js";
 
 // Origins allowed to call this Worker over the browser-side path
 // (Streamable HTTP from a browser tab, not a server-to-server MCP
@@ -67,6 +67,7 @@ import { registerPdfProjectTools } from "./pdfProject.js";
 const TRUSTED_ORIGINS = new Set([
   "https://flatwrite.md",
   "https://www.flatwrite.md",
+  "https://flatwrite.creds.im",
   // *.flatwrite.md via suffix match (Cloudflare Workers lack native
   // wildcard support; we check the suffix in corsFor()).
 ]);
@@ -137,13 +138,10 @@ function corsFor(req) {
 /**
  * Preflight headers. The Allow-Headers list is restricted to
  * browser-safe headers — X-Api-Key is intentionally absent since
- * the long-lived key is server-to-server only. Browser callers use
- * X-Mcp-Token (the public Worker at render.flatwrite.md mints those
- * via /mcp-token; the token is bound to a short TTL and an Origin
- * check, then verified by HMAC).
+ * the long-lived key is server-to-server only.
  */
 function preflightHeaders(cors, requested) {
-  const allowed = ["Content-Type", "X-Mcp-Token", "Accept", "Mcp-Session-Id", "Last-Event-Id"];
+  const allowed = ["Content-Type", "Accept", "Mcp-Session-Id", "Last-Event-Id"];
   let allowHeaders = allowed.join(", ");
   if (requested) {
     const filtered = requested
@@ -166,14 +164,20 @@ function isBrowserRequest(req) {
   return Boolean(req.headers.get("Origin"));
 }
 
-// Outbound call to render.flatwrite.md — Workers fetch supports this.
-async function callUpstream(upstreamUrl, apiKey, body) {
+// Outbound call to the render worker. A creds_live_ caller's key is
+// forwarded verbatim as `Authorization: Bearer` so the render worker
+// meters THAT key — this worker never bills for render calls itself.
+// Operator callers keep the shared operator key upstream.
+async function callUpstream(upstreamUrl, auth, body) {
+  const headers = { "Content-Type": "application/json" };
+  if (auth && auth.kind === "creds" && auth.key) {
+    headers["Authorization"] = `Bearer ${auth.key}`;
+  } else {
+    headers["X-Api-Key"] = auth && auth.apiKey ? auth.apiKey : "";
+  }
   const resp = await fetch(upstreamUrl, {
     method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "X-Api-Key": apiKey,
-    },
+    headers,
     body: JSON.stringify(body),
   });
   const text = await resp.text();
@@ -203,13 +207,17 @@ function isErrorResult(message) {
  * closure — never a module global: handlers await I/O, another request
  * can run during the yield, and a shared mutable env (with its
  * authKind) would let one caller's authentication bleed into another's
- * tools. That is exactly how a browser token could have reached the
- * metered PDF tools.
+ * tools. That is exactly how one caller's credential could reach
+ * another caller's metered PDF tools.
  */
 function createMcpServer(requestEnv) {
   const env = requestEnv || {};
-  const upstreamRenderUrl = env.UPSTREAM_RENDER_URL || "https://render.flatwrite.md/render";
-  const upstreamApiKey = env.API_KEY || "";
+  const upstreamRenderUrl = env.UPSTREAM_RENDER_URL || "https://flatwrite.creds.im/v1/render";
+  // Upstream auth: a creds caller's own key is forwarded so render
+  // meters it; everyone else rides the operator key (unmetered).
+  const upstreamAuth = env.authKind === "creds" && env.credsKey
+    ? { kind: "creds", key: env.credsKey }
+    : { kind: env.authKind || "key", apiKey: env.API_KEY || "" };
   const server = new McpServer({ name: "flatwrite-render", version: "0.2.0" });
 
   server.registerTool(
@@ -227,7 +235,7 @@ function createMcpServer(requestEnv) {
       }
       const body = buildRawMarkdownBody(markdown, { fontFamily, ...style });
       try {
-        const result = await callUpstream(upstreamRenderUrl, upstreamApiKey, body);
+        const result = await callUpstream(upstreamRenderUrl, upstreamAuth, body);
         return { structuredContent: result };
       } catch (e) {
         return isErrorResult(sanitizeDetail(e.message || e));
@@ -254,7 +262,7 @@ function createMcpServer(requestEnv) {
       }
       const body = buildRemoteMarkdownBody(urlCheck.url, { fontFamily, ...style });
       try {
-        const result = await callUpstream(upstreamRenderUrl, upstreamApiKey, body);
+        const result = await callUpstream(upstreamRenderUrl, upstreamAuth, body);
         return { structuredContent: result };
       } catch (e) {
         return isErrorResult(sanitizeDetail(e.message || e));
@@ -270,50 +278,39 @@ function createMcpServer(requestEnv) {
 }
 
 /**
- * Authenticate. Two paths:
- *   - X-Mcp-Token — short-lived HMAC, browser-safe. The token
- *     encodes `{ exp, sig }` where `sig = HMAC(env.API_KEY, exp + ".mcp")`.
- *     The Worker verifies the signature itself rather than trusting
- *     the upstream render Worker, so this Worker is the gate even
- *     though the token format is the same as the render Worker.
- *     (Both Workers share env.API_KEY; either can mint, either can
- *     verify. The token is bound to scope "mcp" so a token minted
- *     for a different scope — if we add one later — won't work here.)
- *   - X-Api-Key — long-lived key, server-to-server only. Rejected
- *     from any caller that carries an Origin header.
+ * Authenticate. Two paths — every caller is metered or operator-held:
+ *   - creds_live_ key — `Authorization: Bearer` or `X-Api-Key`,
+ *     forwarded upstream so render meters it. Also unlocks the metered
+ *     PDF project tools (flatwrite-deliver bills them).
+ *   - X-Api-Key — long-lived operator key, accepted only from
+ *     non-browser callers (no Origin header). Server-to-server only.
  *
- * Browser callers (those with an Origin header) MUST use X-Mcp-Token.
- * The page-side script (public/webmcp.js) gets a fresh token by
- * calling the public render Worker's /mcp-token endpoint.
+ * Browser callers (those with an Origin header) have no free path:
+ * X-Api-Key is rejected for them and there is no anonymous token.
  */
 async function authenticateRequest(req, env) {
-  if (!env.API_KEY) {
-    return { ok: false, status: 500, body: { error: "Worker misconfigured", code: "MISCONFIGURED" } };
-  }
-  // Short-lived token — accepted from any caller.
-  const token = req.headers.get("X-Mcp-Token");
-  if (token) {
-    const v = await verifyToken(env.API_KEY, token, "mcp");
-    if (v.ok) return { ok: true, kind: "token" };
-    return {
-      ok: false,
-      status: 401,
-      body: { error: "Invalid or expired token", code: "INVALID_TOKEN", detail: v.reason },
-    };
-  }
+  // Creds.im key first — server-side credential, fully independent of
+  // the operator key: the creds surface must not fail closed when a
+  // deployment rotates API_KEY away, because it never uses it. Origin
+  // is not policed and no ACAO is emitted for it (see the fetch handler).
+  const credsKey = presentedCredsKey(req);
+  if (credsKey) return { ok: true, kind: "creds", key: credsKey };
   // Long-lived key — server-to-server only.
   if (isBrowserRequest(req)) {
     return {
       ok: false,
       status: 401,
       body: {
-        error: "X-Api-Key cannot be used from a browser. Use X-Mcp-Token instead.",
+        error: "X-Api-Key cannot be used from a browser.",
         code: "API_KEY_NOT_ALLOWED_FROM_BROWSER",
       },
     };
   }
+  // Both sides must be non-empty before comparing: an absent env key
+  // means the operator credential does not exist on this deployment,
+  // and constantTimeEqual must never see two empty strings.
   const apiKey = req.headers.get("X-Api-Key");
-  if (constantTimeEqual(apiKey || "", env.API_KEY || "")) return { ok: true, kind: "key" };
+  if (apiKey && env.API_KEY && constantTimeEqual(apiKey, env.API_KEY)) return { ok: true, kind: "key" };
   return { ok: false, status: 401, body: { error: "Unauthorized", code: "UNAUTHORIZED" } };
 }
 
@@ -338,8 +335,12 @@ export default {
       );
     }
 
-    // Auth — rejects X-Api-Key from browser callers.
-    const cors = corsFor(req);
+    // Auth — rejects X-Api-Key from browser callers. A presented
+    // creds_live_ key suppresses CORS entirely: creds keys are
+    // server-side credentials and browsers must not read their
+    // responses (same rule as the render/assist/extract workers).
+    const credsAttempt = Boolean(presentedCredsKey(req));
+    const cors = credsAttempt ? {} : corsFor(req);
     const auth = await authenticateRequest(req, env);
     if (!auth.ok) {
       return new Response(
@@ -363,10 +364,9 @@ export default {
       enableJsonResponse: true,
     });
     // The authenticated env travels with this request's server only:
-    // the metered PDF tools must not be reachable with the short-lived,
-    // origin-minted browser token. A browser session is the free tier,
-    // and the free tier is for humans.
-    const mcp = createMcpServer({ ...env, authKind: auth.kind });
+    // the metered PDF tools must not be reachable without the caller's
+    // own creds_live_ key — every caller is metered or operator-held.
+    const mcp = createMcpServer({ ...env, authKind: auth.kind, credsKey: auth.key });
 
     try {
       await mcp.connect(transport);

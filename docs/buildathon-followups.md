@@ -1,5 +1,7 @@
 # Buildathon follow-ups — consolidated plan
 
+> **Superseded billing note (creds.unification):** items touching Stripe packs, the CustomerDO credits ledger, Metronome ingest or x402 describe rails that no longer exist — billing is the shared creds.im wallet (`flatwrite-deliver` + creds-billing). `AGENT-PDF-CONTRACT.md` is the current contract; this file remains as the historical follow-up record.
+
 **Status:** §1–§4 implemented 12 December 2026 (F6 key rotation is the presenter's action; F5 softened until the rehearsal makes it true). The independent security audit of the same day (measured billing, project ownership, id charset, renderer scheme guard, hosted-MCP config, test-timeout flag) is also implemented. §5: CI workflow and the GST-letter fixture landed; eval harness, `public/app.js` snapshot wiring, calibration corpus and live x402 remain open per §6 sequencing.
 **Sources:** my own verification against the running service, plus an independent read-only audit of the money paths, the plan and the runbook. Findings carry the audit's original ids (`S1`, `M4`, …) so either source can be cited.
 **How to use:** §1 must be done before the rehearsal. §2 before going live with money. §3 before the panel reads the repo. §4 and §5 can follow the demo.

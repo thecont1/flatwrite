@@ -19,11 +19,16 @@
  * FlatWrite Render MCP Server.
  *
  * Exposes two tools — `render_markdown` and `render_markdown_from_url` —
- * that POST to the public `https://render.flatwrite.md/render` endpoint.
+ * that POST to the public `https://flatwrite.creds.im/v1/render` endpoint.
  *
  * Configuration via environment variables:
- *   FLATWRITE_RENDER_API_KEY  required, sent as `X-Api-Key`
+ *   FLATWRITE_RENDER_API_KEY  required, sent as `X-Api-Key` — a creds.im
+ *                             key (creds_live_…) from https://billing.creds.im
  *   FLATWRITE_RENDER_BASE_URL optional, override the default render URL
+ *   FLATWRITE_CREDS_KEY       creds.im key for the metered PDF tools
+ *                             (falls back to FLATWRITE_BILLING_API_KEY)
+ *   FLATWRITE_DELIVER_URL     optional, override the deliver service URL
+ *   FLATWRITE_RENDER_PDF_URL  optional, override the /layout + PDF render URL
  */
 
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -32,10 +37,10 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { registerRenderMarkdownTool } from './tools/renderMarkdown.js';
 import { registerRenderMarkdownFromUrlTool } from './tools/renderMarkdownFromUrl.js';
 import { registerAssistDocumentTool } from './tools/assistDocument.js';
-import { registerPdfProjectTools, DEFAULT_RENDER_URL, DEFAULT_BILLING_URL } from './tools/pdfProject.js';
+import { registerPdfProjectTools, DEFAULT_RENDER_URL, DEFAULT_DELIVER_URL } from './tools/pdfProject.js';
 
-const RENDER_URL_DEFAULT = 'https://render.flatwrite.md/render';
-const ASSIST_URL_DEFAULT = 'https://assist.flatwrite.md/assist';
+const RENDER_URL_DEFAULT = 'https://flatwrite.creds.im/v1/render';
+const ASSIST_URL_DEFAULT = 'https://flatwrite.creds.im/v1/assist';
 
 function main(): void {
   const apiKey = process.env.FLATWRITE_RENDER_API_KEY;
@@ -49,24 +54,15 @@ function main(): void {
   const baseUrl = process.env.FLATWRITE_RENDER_BASE_URL ?? RENDER_URL_DEFAULT;
   const assistUrl = process.env.FLATWRITE_ASSIST_BASE_URL ?? ASSIST_URL_DEFAULT;
 
-  const railEnv = process.env.FLATWRITE_RAIL;
-  if (railEnv !== undefined && railEnv !== '' && railEnv !== 'metronome' && railEnv !== 'x402') {
-    process.stderr.write(
-      `FATAL: FLATWRITE_RAIL must be 'metronome' or 'x402' (got '${railEnv}').\n`,
-    );
-    process.exit(1);
-  }
-
   /* The metered PDF service. The render service turns markdown into
-   * pages; the billing service owns the meter, the budget and the rails.
-   * Both are separate so the price can be checked independently of the
-   * bytes. */
+   * pages; the deliver service owns the project ledger and settles each
+   * delivery on the caller's shared creds.im wallet. The caller's own
+   * creds_live_ key is forwarded as Bearer — there is no server-side
+   * billing credential and no rail selection. */
   const pdfConfig = {
     renderUrl: process.env.FLATWRITE_RENDER_PDF_URL ?? DEFAULT_RENDER_URL,
-    billingUrl: process.env.FLATWRITE_BILLING_URL ?? DEFAULT_BILLING_URL,
-    apiKey: process.env.FLATWRITE_BILLING_API_KEY,
-    customerId: process.env.FLATWRITE_CUSTOMER_ID,
-    rail: railEnv === 'x402' ? 'x402' as const : 'metronome' as const,
+    deliverUrl: process.env.FLATWRITE_DELIVER_URL ?? DEFAULT_DELIVER_URL,
+    credsKey: process.env.FLATWRITE_CREDS_KEY ?? process.env.FLATWRITE_BILLING_API_KEY,
   };
 
   const server = new McpServer(
@@ -83,7 +79,7 @@ function main(): void {
         'Use render_markdown for raw markdown and render_markdown_from_url ' +
         'when the markdown is hosted at a URL on an allowlisted host ' +
         '(raw.githubusercontent.com, raw.gitlab.com, bitbucket.org). ' +
-        'Use assist_document to rewrite/shorten/fix markdown via Morph-powered Assist. ' +
+        'Use assist_document to rewrite/shorten/fix markdown via FlatWrite Assist. ' +
         'To produce a finished PDF, use open_project to get the rate, a non-binding ' +
         'estimate, and a budget (the work limit), then check_pdf_layout to see what ' +
         'is wrong with the pagination. Checks are not billed per call, but completed ' +

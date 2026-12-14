@@ -1,20 +1,20 @@
 # flatwrite-extract Worker
 
-Cloudflare Worker serving the public `https://extract.flatwrite.md/extract`
-endpoint. It converts documents to Markdown **in-process** with WASM
-engines — `@firecrawl/anydoc-wasm` (office/epub/csv, PDF fallback) and
-`@firecrawl/pdf-inspector-wasm` (primary PDF path) — initialized once per
-isolate at module scope. There is no upstream service: the previous
-Fly.io proxying, HMAC request signing (`INTERNAL_EXTRACT_KEY`), and
-`UPSTREAM_URL` are gone.
+Cloudflare Worker serving the public extract endpoint —
+`https://flatwrite.creds.im/v1/extract` (creds.im surface) and the legacy
+`https://extract.flatwrite.md/extract`. It converts documents to Markdown
+**in-process** with WASM engines — `@firecrawl/anydoc-wasm`
+(office/epub/csv, PDF fallback) and `@firecrawl/pdf-inspector-wasm`
+(primary PDF path) — initialized once per isolate at module scope. There
+is no upstream service: the previous Fly.io proxying, HMAC request
+signing (`INTERNAL_EXTRACT_KEY`), and `UPSTREAM_URL` are gone.
 
 ## Endpoints
 
-- `POST /extract` (primary): `multipart/form-data` with a single
-  `file` field. Converts in-process and returns
-  `{ markdown, metadata: { extractionType, filename, fileType, sizeBytes } }`.
-- `POST /mcp-token`: Mints a short-lived (60s) HMAC-signed token for
-  browser-side WebMCP clients. Mirrors the render worker's flow.
+- `POST /v1/extract` (creds.im) / `POST /extract` (legacy):
+  `multipart/form-data` with a single `file` field. Converts in-process
+  and returns `{ markdown, metadata: { extractionType, filename,
+  fileType, sizeBytes } }`.
 - `OPTIONS`: 204 with CORS headers (trusted origins only).
 - Any other method or path: 405 / 404.
 
@@ -42,12 +42,23 @@ API clients parse both):
 
 ## Auth
 
-Two paths:
+Two paths, dispatched by surface:
 
-- `X-Api-Key` — long-lived key, server-to-server only. Rejected if
-  the request carries an `Origin` header.
-- `X-Mcp-Token` — short-lived HMAC (60s), browser-safe. The Worker
-  validates the signature against `env.API_KEY`.
+- `creds_live_…` (`Authorization: Bearer` or `X-Api-Key`) — creds.im
+  account key, metered through the `BILLING` service binding
+  (creds-billing `BillingRPC`) on the `/v1/*` surface only: authorize →
+  convert → commit. Definitive rejections release the hold; unknown
+  commit outcomes retry the same reservation and are never blind-released.
+  No CORS headers are emitted for it.
+- `X-Api-Key` — long-lived operator key, server-to-server only, unmetered.
+  Rejected if the request carries an `Origin` header.
+
+There is no anonymous browser-token path. flatwrite.md's own pages reach
+the RENDER API through the same-origin `/api/agent-render` proxy, which
+holds the site's funded key server-side — that proxy forwards JSON to
+`/v1/render` only, so this repository provides no same-origin browser
+path for extraction; extraction in the browser is local (WASM), and the
+metered `/v1/extract` API is a server-to-server surface.
 
 ## CORS
 
@@ -62,7 +73,7 @@ Untrusted origins get no `Access-Control-Allow-Origin`, so the
 browser blocks the response from being read by JS.
 
 The preflight `Access-Control-Allow-Headers` is
-`Content-Type, X-Mcp-Token, Accept`. `X-Api-Key` is intentionally
+`Content-Type, Accept`. `X-Api-Key` is intentionally
 absent — long-lived keys are server-to-server only.
 
 ## Secrets (set via `wrangler secret put`)
@@ -160,6 +171,8 @@ conversion there runs in the user's browser, not in this Worker.
 
 ## DNS
 
-The production Worker is bound to the route `extract.flatwrite.md/*`.
+The production Worker is bound to the routes `extract.flatwrite.md/*`
+(legacy) and `flatwrite.creds.im/v1/extract*` (creds.im surface, declared
+only in `[env.production]` for the route-inheritance reason above).
 The staging environment has no route and is reachable only at
 `https://flatwrite-extract-staging.<subdomain>.workers.dev`.

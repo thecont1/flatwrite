@@ -57,14 +57,20 @@ FlatWrite also exposes renderer, conversion, sharing, assist, and MCP interfaces
 - [openapi.yaml](./openapi.yaml) — HTTP API specification
 - [mcp/MCP.md](./mcp/MCP.md) — MCP tools and authentication
 - [AGENT-PDF-CONTRACT.md](./AGENT-PDF-CONTRACT.md) — the metered PDF service: tools, meter, and billing
-- [docs/MORPH-ASSIST.md](./docs/MORPH-ASSIST.md) — AI-assist service
+- [docs/ASSIST.md](./docs/ASSIST.md) — AI-assist service
 
 ```bash
-curl -X POST https://render.flatwrite.md/render \
+curl -X POST https://flatwrite.creds.im/v1/render \
   -H 'Content-Type: application/json' \
-  -H 'X-Api-Key: ***' \
+  -H 'Authorization: Bearer creds_live_***' \
   -d '{"markdown":"# Hello, FlatWrite"}'
 ```
+
+Metered endpoints bill the caller's prepaid [creds.im](https://billing.creds.im)
+wallet — get a `creds_live_…` key there. Every agent call is metered; there is
+no anonymous token. flatwrite.md's own pages reach the API through same-origin
+`/api/agent-*` proxies that hold the site's funded key server-side, so human
+usage on the site stays free *and* metered.
 
 ### Producing a PDF from an agent
 

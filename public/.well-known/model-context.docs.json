@@ -6,24 +6,24 @@
   "status": "ready",
   "handlers": [
     {
-      "url": "https://mcp.flatwrite.md/mcp",
+      "url": "https://flatwrite.creds.im/mcp",
       "transport": "streamable-http",
       "method": "POST",
       "headers": {
         "Content-Type": "application/json",
         "Accept": "application/json, text/event-stream"
       },
-      "authNote": "MCP Streamable HTTP transport. Server-to-server callers (no Origin header) can use X-Api-Key. Browser callers MUST mint a short-lived X-Mcp-Token from https://render.flatwrite.md/mcp-token first."
+      "authNote": "MCP Streamable HTTP transport. Authenticate with `Authorization: Bearer creds_live_…` from https://billing.creds.im. There is no anonymous token path; every call is metered to the caller's wallet."
     },
     {
-      "url": "https://render.flatwrite.md/render",
+      "url": "https://flatwrite.creds.im/v1/render",
       "transport": "http",
       "method": "POST",
       "headers": {
         "Content-Type": "application/json",
-        "X-Api-Key": "<server-to-server key — clients mint X-Mcp-Token instead>"
+        "Authorization": "Bearer <creds_live_… key>"
       },
-      "authNote": "Browser clients mint a short-lived X-Mcp-Token from https://render.flatwrite.md/mcp-token first. Server-to-server clients may use X-Api-Key directly."
+      "authNote": "Authenticate with `Authorization: Bearer creds_live_…` — get a key at https://billing.creds.im. There is no anonymous token path; every call is metered to the caller's wallet."
     }
   ],
   "tools": [
@@ -958,7 +958,7 @@
     },
     {
       "name": "assist_document",
-      "description": "Rewrite, shorten, fix grammar, or apply a custom instruction to markdown via FlatWrite Assist (Morph: Reflex + Router + Compact + Fast Models). Returns full markdown plus the edited piece. Does not modify the editor — apply with update_document_content if desired. When selectionStart and selectionEnd are provided, only that span is rewritten.",
+      "description": "Rewrite, shorten, fix grammar, or apply a custom instruction to markdown via FlatWrite Assist. Returns full markdown plus the edited piece. Does not modify the editor — apply with update_document_content if desired. When selectionStart and selectionEnd are provided, only that span is rewritten.",
       "category": "assist",
       "inputSchema": {
         "type": "object",
@@ -996,12 +996,14 @@
             "description": "Optional selection text (defaults to markdown.slice(start, end))."
           }
         },
-        "required": ["markdown"]
+        "required": [
+          "markdown"
+        ]
       },
       "outputSchema": {
         "type": "object",
         "title": "AssistDocumentOutput",
-        "description": "Result of Morph-powered document assist. Returns full markdown with the edit applied, plus the edited piece for selection-scoped edits. Does not modify the editor automatically.",
+        "description": "Result of AI document assist. Returns full markdown with the edit applied, plus the edited piece for selection-scoped edits. Does not modify the editor automatically.",
         "required": [
           "ok",
           "markdown",
@@ -1036,37 +1038,7 @@
           },
           "model": {
             "type": "string",
-            "description": "Morph Fast Model id that produced the edit."
-          },
-          "routing": {
-            "type": "object",
-            "description": "Model Router outcome.",
-            "additionalProperties": false,
-            "properties": {
-              "tier": {
-                "type": "string",
-                "description": "easy | medium | hard"
-              },
-              "difficulty": {
-                "type": "string"
-              },
-              "confidence": {
-                "type": [
-                  "number",
-                  "null"
-                ]
-              },
-              "domain": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              }
-            }
-          },
-          "compacted": {
-            "type": "boolean",
-            "description": "Whether Compact ran on the input before generation."
+            "description": "Model id that produced the edit."
           },
           "usage": {
             "type": [
@@ -1074,11 +1046,6 @@
               "null"
             ],
             "description": "Token usage from the model call, when available.",
-            "additionalProperties": true
-          },
-          "reflex": {
-            "type": "object",
-            "description": "Reflex classifier labels for user and assistant turns.",
             "additionalProperties": true
           },
           "selection": {

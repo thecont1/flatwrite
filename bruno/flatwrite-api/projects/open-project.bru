@@ -1,0 +1,53 @@
+meta {
+  name: Open delivery project (POST /v1/projects)
+  type: http
+  seq: 1
+  tags: [projects]
+}
+
+post {
+  url: {{deliverBaseUrl}}/v1/projects
+  body: json
+  auth: none
+}
+
+headers {
+  Content-Type: application/json
+  X-Api-Key: {{apiKey}}
+}
+
+body:json {
+  {
+    "id": "bruno-demo-{{$timestamp}}",
+    "markdown": "# Bruno demo\n\nA delivery project opened from the Bruno collection."
+  }
+}
+
+script:post-response {
+  if (res.getStatus() === 201 || res.getStatus() === 200) {
+    const body = res.getBody();
+    if (body && body.project && body.project.id) {
+      bru.setVar('projectId', body.project.id);
+    }
+  }
+}
+
+tests {
+  test("status is 200 or 201", function() {
+    expect([200, 201]).to.include(res.getStatus());
+  });
+  test("response carries rate, estimate and budget", function() {
+    const body = res.getBody();
+    expect(body).to.have.property('project').that.is.an('object');
+    expect(body).to.have.property('rate').that.is.an('object');
+    expect(body).to.have.property('estimate').that.is.an('object');
+    expect(body).to.have.property('budget').that.is.an('object');
+  });
+}
+
+docs {
+  Opens a metered PDF-delivery project on the caller's creds.im wallet.
+  Opening is free — the wallet is only touched at /deliver. Re-opening the
+  same id while OPEN is idempotent (200, created:false). Requires a
+  creds_live_ key; insufficient credit surfaces at deliver time.
+}

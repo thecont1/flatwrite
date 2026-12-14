@@ -1,12 +1,12 @@
 meta {
-  name: Assist document (POST /assist)
+  name: Assist document (POST /v1/assist)
   type: http
   seq: 1
   tags: [assist]
 }
 
 post {
-  url: {{assistBaseUrl}}/assist
+  url: {{assistBaseUrl}}/v1/assist
   body: json
   auth: none
 }

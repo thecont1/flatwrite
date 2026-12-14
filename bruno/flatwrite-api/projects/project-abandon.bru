@@ -1,0 +1,41 @@
+meta {
+  name: Abandon project (POST /v1/projects/{projectId}/abandon)
+  type: http
+  seq: 8
+  tags: [projects]
+}
+
+post {
+  url: {{deliverBaseUrl}}/v1/projects/{projectId}/abandon
+  body: json
+  auth: none
+}
+
+headers {
+  Content-Type: application/json
+  X-Api-Key: {{apiKey}}
+}
+
+body:json {
+  {}
+}
+
+tests {
+  test("returns an abandon result or a structured error", function() {
+    // 503 is legitimate here: abandoning a project with a crashed
+    // delivery resolves its wallet hold first, and an unconfirmable
+    // settlement is retryable — the alarm keeps resolving it either way.
+    expect([200, 400, 401, 404, 409, 503]).to.include(res.getStatus());
+    const body = res.getBody();
+    if (res.getStatus() === 200) {
+      expect(body).to.have.property('billed').that.equals(false);
+    } else {
+      expect(body).to.have.property('code').that.is.a('string');
+    }
+  });
+}
+
+docs {
+  Ends the project without charging; releases any crashed delivery's wallet
+  hold and cleans stored bytes. Replace {projectId} with a real id.
+}

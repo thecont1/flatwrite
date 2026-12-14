@@ -1,12 +1,16 @@
 # flatwrite-mcp (Cloudflare Worker)
 
-Streamable HTTP MCP server exposing the FlatWrite render tools
-(`render_markdown`, `render_markdown_from_url`) at
-`https://mcp.flatwrite.md/mcp`.
+Streamable HTTP MCP server exposing the FlatWrite tools —
+`render_markdown`, `render_markdown_from_url`, and the metered PDF
+project tools (`open_project`, `check_pdf_layout`, `render_pdf`,
+`abandon_project`) — at `https://flatwrite.creds.im/mcp` (legacy:
+`https://mcp.flatwrite.md/mcp`).
 
-Backs onto the same `render.flatwrite.md` Worker that the public
-HTTP API and the WebMCP page-side tool use, so a tool call here
-produces byte-identical output to all three surfaces.
+It forwards to the public render Worker at
+`https://flatwrite.creds.im/v1/render` (override `UPSTREAM_RENDER_URL`)
+and to flatwrite-deliver at `https://flatwrite.creds.im` (override
+`DELIVER_URL`), so a tool call produces byte-identical output to the
+HTTP API surface.
 
 ## Endpoints
 
@@ -23,13 +27,22 @@ uses the same single-request, single-response shape.
 
 ## Auth
 
-Same `X-Api-Key` as the public render Worker. Set it with:
+Two paths:
 
-```
-wrangler secret put API_KEY
-```
+- `Authorization: Bearer creds_live_…` (or `X-Api-Key: creds_live_…`) —
+  a creds.im account key. The worker is **not** metered itself: it
+  forwards the caller's key to the render upstream (`Bearer`), which
+  does the billing, and the same key unlocks the metered PDF project
+  tools — flatwrite-deliver authorizes/commits against the caller's
+  wallet. Top up at <https://billing.creds.im>.
+- `X-Api-Key` — long-lived operator key, server-to-server only,
+  unmetered; rejected from any caller that carries an `Origin` header.
 
-Then add `X-Api-Key: <key>` to every request.
+There is no anonymous browser-token path: every caller is metered or
+operator-held. Browser callers (requests with an `Origin` header) are
+rejected outright — `X-Api-Key` is refused for them and no token
+exists. flatwrite.md's own pages reach the metered API through the
+site's same-origin `/api/agent-*` proxies instead.
 
 ## Client config
 
@@ -37,7 +50,9 @@ Then add `X-Api-Key: <key>` to every request.
 mcpServers:
   flatwrite-render:
     type: streamable-http
-    url: https://mcp.flatwrite.md/mcp
+    url: https://flatwrite.creds.im/mcp
+    headers:
+      Authorization: Bearer creds_live_…
 ```
 
 Hermes and any other MCP client that supports the Streamable HTTP
@@ -45,41 +60,39 @@ transport can connect directly — no local Node process needed.
 
 ## DNS
 
-The Worker route is `mcp.flatwrite.md/*`. Before the route resolves,
-add a DNS record:
+The Worker routes are `flatwrite.creds.im/mcp*` (creds.im surface) and
+`mcp.flatwrite.md/*` (legacy). Before the legacy route resolves, add a
+DNS record:
 
 ```
 mcp.flatwrite.md  CNAME  flatwrite-mcp.<account>.workers.dev
 ```
 
 (or whatever Cloudflare gives for the worker's `*.workers.dev` URL
-once deployed).
+once deployed). The creds.im route lives on the creds.im zone.
 
 ## Deployment
 
 ```
 cd workers/flatwrite-mcp
-npm install
-wrangler deploy
+bun install
+bunx wrangler deploy
 ```
 
-The `wrangler.toml` already has `route = { pattern = "mcp.flatwrite.md/*", zone_name = "flatwrite.md" }`
-and the `name = "flatwrite-mcp"` Worker name. The deploy step
+The `wrangler.toml` declares both route patterns. The deploy step
 uploads the bundle to Cloudflare.
 
 ## Architecture
 
 ```
 Client (Hermes / Claude / curl)
-       │  POST /mcp   X-Api-Key: <key>
+       │  POST /mcp   Authorization: Bearer creds_live_…
        ▼
-mcp.flatwrite.md  ←  Cloudflare Worker (this directory)
-       │  POST /render   X-Api-Key: <key>
+flatwrite.creds.im/mcp  ←  Cloudflare Worker (this directory)
+       │  POST /v1/render   Authorization: Bearer creds_live_…  (forwarded)
+       │  /v1/projects*     Authorization: Bearer creds_live_…  (deliver)
        ▼
-render.flatwrite.md  ←  Cloudflare Worker (workers/flatwrite-render/)
-       │  POST /api/render   (HMAC-signed)
-       ▼
-flatwrite.md  ←  Vercel canonical renderer
+flatwrite.creds.im/v1/*  ←  render / deliver Workers → creds-billing wallet
 ```
 
 The MCP Worker is stateless — each request gets a fresh transport
@@ -103,8 +116,8 @@ Run locally:
 
 ```
 cd workers/flatwrite-mcp
-npm install
-npx wrangler dev --local --port 8787
+bun install
+bunx wrangler dev --local --port 8787
 ```
 
 Then in another terminal:
@@ -113,6 +126,6 @@ Then in another terminal:
 curl -X POST http://127.0.0.1:8787/mcp \
   -H 'Content-Type: application/json' \
   -H 'Accept: application/json, text/event-stream' \
-  -H "X-Api-Key: *** \
+  -H "Authorization: Bearer creds_live_…" \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
 ```

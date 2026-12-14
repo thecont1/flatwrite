@@ -18,7 +18,7 @@ const MODE_INSTRUCTIONS = {
 };
 
 /**
- * Build chat messages for Morph Fast Models.
+ * Build chat messages for the assist model.
  */
 export function buildMessages(req) {
   const { instruction, mode, markdown, selection, options, history } = req;
@@ -57,10 +57,4 @@ export function buildMessages(req) {
   }
   messages.push({ role: 'user', content: userParts.join('\n') });
   return messages;
-}
-
-/** Query string for Morph Compact. */
-export function compactQuery(req) {
-  const bits = [req.mode, req.instruction || ''].filter(Boolean);
-  return bits.join(' — ').slice(0, 500) || 'markdown document editing';
 }

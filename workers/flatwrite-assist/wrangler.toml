@@ -1,12 +1,27 @@
 name = "flatwrite-assist"
 main = "src/index.js"
-compatibility_date = "2024-01-01"
-route = { pattern = "assist.flatwrite.md/*", zone_name = "flatwrite.md" }
+# 2024-04-03 is the compat date that enables RPC methods on service
+# bindings — required for the BILLING → creds-billing#BillingRPC calls.
+compatibility_date = "2024-04-03"
+# The creds.im route is listed first on purpose: `wrangler dev` rewrites
+# request.url to the FIRST route's host, so local dev serves the creds
+# surface (/v1/*). Production routing is unaffected — the two routes
+# match disjoint hostnames.
+routes = [
+  { pattern = "flatwrite.creds.im/v1/assist*", zone_name = "creds.im" },
+  { pattern = "assist.flatwrite.md/*", zone_name = "flatwrite.md" },
+]
+
+# creds-billing BillingRPC — meters creds_live_ keys on the /v1/* surface.
+[[services]]
+binding = "BILLING"
+service = "creds-billing"
+entrypoint = "BillingRPC"
 
 # Secrets (set via `wrangler secret put`):
-#   API_KEY         — public-facing FlatWrite key (X-Api-Key / token mint)
-#   MORPH_API_KEY   — Morph API key (never exposed to browsers)
+#   API_KEY              — public-facing FlatWrite key (X-Api-Key)
+#   OPENROUTER_API_KEY   — OpenRouter API key (never exposed to browsers)
 #
 # Optional vars (wrangler.toml [vars] or dashboard):
-#   MORPH_MODEL_EASY / MORPH_MODEL_MEDIUM / MORPH_MODEL_HARD
-#   MORPH_BASE_URL (default https://api.morphllm.com/v1)
+#   ASSIST_MODEL       (default openai/gpt-4.1-mini)
+#   OPENROUTER_BASE_URL (default https://openrouter.ai/api/v1)

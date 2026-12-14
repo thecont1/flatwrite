@@ -1,12 +1,12 @@
 meta {
-  name: Render CORS preflight (OPTIONS /render)
+  name: Render CORS preflight (OPTIONS /v1/render)
   type: http
   seq: 2
   tags: [render, cors]
 }
 
 options {
-  url: {{renderBaseUrl}}/render
+  url: {{renderBaseUrl}}/v1/render
   body: none
   auth: none
 }
@@ -14,7 +14,7 @@ options {
 headers {
   Origin: {{browserOrigin}}
   Access-Control-Request-Method: POST
-  Access-Control-Request-Headers: Content-Type, X-Mcp-Token
+  Access-Control-Request-Headers: Content-Type
 }
 
 tests {
@@ -29,8 +29,8 @@ tests {
     const headers = String(res.getHeader('access-control-allow-headers') || '')
       .split(',').map((value) => value.trim().toLowerCase());
     expect(headers).to.include('content-type');
-    expect(headers).to.include('x-mcp-token');
     expect(headers).not.to.include('x-api-key');
+    expect(headers).not.to.include('x-mcp-token');
   });
 }
 

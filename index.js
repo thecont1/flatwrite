@@ -18,6 +18,8 @@
 const fs = require("fs");
 const path = require("path");
 const handleRender = require("./api/render");
+const handleAgentRender = require("./api/agent-render");
+const handleAgentAssist = require("./api/agent-assist");
 const handleImportUrl = require("./api/import-url");
 const handleFetchDocument = require("./api/fetch-document");
 const { readBody } = require("./core/io");
@@ -122,6 +124,8 @@ module.exports = async function handler(req, res) {
     if (req.method === "POST") return handleRender(req, res);
     return json(res, 405, { error: "POST only" });
   }
+  if (url === "/api/agent-render") return handleAgentRender(req, res);
+  if (url === "/api/agent-assist") return handleAgentAssist(req, res);
   if (url === "/api/fetch-document") {
     // All methods go through the canonical handler so the documented
     // 405 body shape ({ ok: false, error: 'POST only' }) is consistent
