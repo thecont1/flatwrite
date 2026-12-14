@@ -30,11 +30,12 @@ const { EventEmitter } = require("events");
 
 const originalFetch = globalThis.fetch;
 
-function mockReq({ headers = {}, body = "{}", ip = "10.0.0.1" } = {}) {
+function mockReq({ headers = {}, body = "{}", ip = "10.0.0.1", cfWorker = false } = {}) {
   const req = new EventEmitter();
   req.method = "POST";
   req.headers = Object.assign({}, headers);
   req.socket = { remoteAddress: ip };
+  if (cfWorker) req.cfWorker = true; // the shim's server-side attestation
   req.destroy = () => {};
   process.nextTick(() => {
     if (body) req.emit("data", body);
@@ -132,6 +133,76 @@ for (const [name, path, limit] of [
         last = mockRes();
         await handler(mockReq({
           headers: { "x-forwarded-for": `203.0.113.${i % 250}` },
+          ip: "10.0.0.1",
+        }), last);
+      }
+      expect(last._status).toBe(429);
+    });
+
+    test(`on Cloudflare, cf-connecting-ip outranks even a misset TRUST_PROXY`, async () => {
+      // The operator-error scenario: TRUST_PROXY=1 copied onto the Worker
+      // deployment. XFF is caller-controlled there, but the edge-attested
+      // cf-connecting-ip must win anyway — rotating XFF must not rotate
+      // the bucket.
+      const handler = loadProxy(path, { TRUST_PROXY: "1" });
+      let last;
+      for (let i = 0; i < limit + 1; i += 1) {
+        last = mockRes();
+        await handler(mockReq({
+          headers: {
+            "cf-connecting-ip": "198.51.100.7",
+            "x-forwarded-for": `203.0.113.${i % 250}`,
+          },
+          ip: "198.51.100.7", // the shim mirrors cf-connecting-ip here
+          cfWorker: true,
+        }), last);
+      }
+      expect(last._status).toBe(429);
+    });
+
+    test(`cf-connecting-ip is trusted only with the shim's attestation`, async () => {
+      // Positive control: on the Worker, distinct cf-connecting-ip clients
+      // really do get independent buckets…
+      const cfHandler = loadProxy(path, {});
+      for (let i = 0; i < limit + 5; i += 1) {
+        const res = mockRes();
+        await cfHandler(mockReq({
+          headers: { "cf-connecting-ip": `198.51.100.${i % 250}` },
+          ip: `198.51.100.${i % 250}`,
+          cfWorker: true,
+        }), res);
+        expect(res._status).toBe(200);
+      }
+      // …and negative control: WITHOUT the attestation — Vercel passthrough,
+      // a direct origin, anywhere the header is caller-controlled — the
+      // same rotation must achieve nothing. The socket keys the bucket.
+      const bareHandler = loadProxy(path, {});
+      let last;
+      for (let i = 0; i < limit + 1; i += 1) {
+        last = mockRes();
+        await bareHandler(mockReq({
+          headers: { "cf-connecting-ip": `198.51.100.${i % 250}` },
+          ip: "10.0.0.1",
+          // no cfWorker — as on Vercel or a direct connection
+        }), last);
+      }
+      expect(last._status).toBe(429);
+    });
+
+    test(`on Vercel, a spoofed cf-connecting-ip rotation never thins the bucket`, async () => {
+      // The mirror-image bypass: trusting cf-connecting-ip unconditionally
+      // would let a Vercel caller rotate the header and never throttle —
+      // Vercel passes it through untouched. The platform-managed XFF must
+      // key the bucket instead.
+      const handler = loadProxy(path, { VERCEL: "1" });
+      let last;
+      for (let i = 0; i < limit + 1; i += 1) {
+        last = mockRes();
+        await handler(mockReq({
+          headers: {
+            "cf-connecting-ip": `192.0.2.${i % 250}`, // spoofed, rotating
+            "x-forwarded-for": "203.0.113.55",
+          },
           ip: "10.0.0.1",
         }), last);
       }

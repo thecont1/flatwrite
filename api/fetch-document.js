@@ -69,7 +69,29 @@ function json(res, status, obj) {
 const TRUST_PROXY = process.env.TRUST_PROXY === '1' || process.env.TRUST_PROXY === 'true'
   || process.env.VERCEL === '1';
 
+// The client-IP precedence is platform-aware because no header is
+// trustworthy everywhere:
+//
+//   - CF-Connecting-IP is overwritten by Cloudflare's edge, so it is the
+//     one unspoofable client identifier — but ONLY where Cloudflare is
+//     verifiably the ingress. The Worker shim attests that with a
+//     server-side `cfWorker` property no client can influence. There the
+//     header is always the real client and outranks everything, including
+//     a TRUST_PROXY flag set in error (an operator copying config between
+//     platforms). Everywhere else — Vercel passthrough, direct origin —
+//     the header is caller-controlled and must never be consulted, or a
+//     caller rotating spoofed values would never hit the limit.
+//   - X-Forwarded-For is trusted only where the platform or a declared
+//     proxy overwrites/appends it correctly: Vercel's edge overwrites it
+//     (anti-spoofing, per Vercel docs), or the operator opts in with
+//     TRUST_PROXY behind their own proxy.
+//   - Otherwise the socket wins: on the Worker the shim mirrors
+//     cf-connecting-ip into it; off a proxy it is the direct peer.
 function getClientIp(req) {
+  if (req.cfWorker === true) {
+    const cf = req.headers['cf-connecting-ip'];
+    if (cf) return String(cf).split(',')[0].trim();
+  }
   if (TRUST_PROXY) {
     const fwd = req.headers['x-forwarded-for'];
     if (fwd) return String(fwd).split(',')[0].trim();

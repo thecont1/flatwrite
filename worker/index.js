@@ -236,6 +236,13 @@ function makeRequestShim(request, maxBodyBytes) {
     url: url.pathname + url.search,
     headers,
     socket: { remoteAddress: ip },
+    // Positive proof this request transited the Cloudflare edge: only
+    // this shim can set it (it is a server-side property, not a header),
+    // and only here is CF-Connecting-IP edge-overwritten — the one
+    // deployment where that header is unspoofable. Handlers keying
+    // rate limits on client IP must require this attestation before
+    // trusting the header.
+    cfWorker: true,
     // readBody() destroys the request on overflow; a no-op keeps that
     // contract safe — real cancellation already happens inside pump().
     destroy() {},

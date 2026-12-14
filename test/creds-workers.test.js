@@ -762,6 +762,38 @@ describe("extract worker — creds.im metering", () => {
     expect(billing.calls.release).toHaveLength(1);
   }, 30000);
 
+  test("metered creds traffic is exempt from the per-IP conversion budget", async () => {
+    // The wallet bounds paying callers; throttling them per-IP only
+    // collapses shared-egress populations into one budget. corrupt.docx
+    // fails fast, so 31 failures prove the 31st still reached conversion
+    // rather than a 429. (The limiter is per test-file process and shared
+    // across tests in this file — the exemption must hold regardless of
+    // what earlier tests consumed.)
+    const billing = fakeBilling();
+    const { default: worker } = await loadWorker();
+    const bytes = await corpusBytes("corrupt.docx");
+    const headers = { ...CREDS_HEADERS, "CF-Connecting-IP": "203.0.113.200" };
+    let last;
+    for (let i = 0; i < 31; i += 1) {
+      last = await worker.fetch(await fileReq("corrupt.docx", bytes, headers), env(billing));
+    }
+    expect(last.status).toBe(500); // CONVERT_FAILED, never 429
+    expect(billing.calls.authorize.length).toBeGreaterThan(0);
+  }, 60000);
+
+  test("unmetered operator traffic keeps the per-IP brake", async () => {
+    const billing = fakeBilling();
+    const { default: worker } = await loadWorker();
+    const bytes = await corpusBytes("corrupt.docx");
+    const headers = { "X-Api-Key": KEY, "CF-Connecting-IP": "203.0.113.201" };
+    let last;
+    for (let i = 0; i < 31; i += 1) {
+      last = await worker.fetch(await fileReq("corrupt.docx", bytes, headers), env(billing));
+      if (last.status === 429) break;
+    }
+    expect(last.status).toBe(429);
+  }, 60000);
+
   test("definitive commit rejection → release + billing error, document not delivered", async () => {
     const billing = fakeBilling({
       commit: async () => ({ ok: false, status: 404, code: "unknown_reservation" }),

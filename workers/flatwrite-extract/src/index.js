@@ -241,11 +241,18 @@ async function handleExtract(req, env, devOrigins, opts = {}) {
   const auth = await authenticateRequest(req, env, opts);
   if (!auth.ok) return jsonResponse(auth.status, auth.body, cors);
 
-  // Per-IP conversion budget. Counted after auth so unauthenticated noise
-  // does not consume a legitimate caller's window, and keyed on the
-  // connecting IP rather than any client-controlled header.
+  // Per-IP conversion budget, for UNMETERED traffic only. Metered creds
+  // callers are bounded by their wallet — throttling them per-IP is both
+  // pointless and harmful behind shared egress (the whole output of a
+  // proxy or platform collapses into one budget). Counted after auth so
+  // unauthenticated noise does not consume a legitimate caller's window,
+  // and keyed on CF-Connecting-IP with no XFF fallback: XFF is
+  // caller-controlled wherever it is not edge-overwritten, so trusting
+  // it here would hand every caller a rotating bypass. Where
+  // CF-Connecting-IP is absent (local development) all operator traffic
+  // shares the one 'unknown' bucket — acceptable where it happens.
   const callerIp = req.headers.get('CF-Connecting-IP') || 'unknown';
-  if (isExtractRateLimited(callerIp)) {
+  if (auth.kind !== 'creds' && isExtractRateLimited(callerIp)) {
     return jsonResponse(429, { error: 'Rate limit exceeded', code: 'RATE_LIMIT' }, cors);
   }
 
@@ -383,8 +390,11 @@ async function handleExtract(req, env, devOrigins, opts = {}) {
     }
   }
 
-  const bytes = new Uint8Array(await file.arrayBuffer());
   try {
+    // The read is inside the try: an allocation or blob-backend failure
+    // here must release the reservation like any other conversion
+    // failure, not escape with the hold dangling until its TTL.
+    const bytes = new Uint8Array(await file.arrayBuffer());
     const result = await convert({
       bytes,
       filename: file.name,
