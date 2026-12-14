@@ -203,14 +203,23 @@ describe("the metered PDF tools", () => {
     expect(data.receipt.rail).toBe("creds");
 
     // The ledger holds exactly one billable event, and a second delivery
-    // of the same project is refused.
+    // of DIFFERENT bytes is refused. The markdown must differ here, not
+    // just the wall clock: an exact byte-identical re-delivery is a
+    // replay, which is deliberately ACCEPTED (read-only, duplicate
+    // receipt) — and Chromium embeds creation timestamps with seconds
+    // precision, so two renders of the same markdown landing in the same
+    // wall-clock second are byte-identical. Different content makes the
+    // digest mismatch — and with it the 409 — deterministic.
     const status = await fetch(`${billingUrl}/v1/projects/${projectId}`, {
       headers: CREDS_HEADERS,
     }).then((r) => r.json());
     expect(status.event).toBeTruthy();
     expect(status.pending.billable).toBe(true);
 
-    const again = await tools.get("render_pdf").handler({ projectId });
+    const again = await tools.get("render_pdf").handler({
+      projectId,
+      markdown: `${MARKDOWN}\n\nA late addition.`,
+    });
     expect(again.structuredContent.ok).toBe(false);
   }, 30000);
 
