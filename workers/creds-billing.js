@@ -141,6 +141,23 @@ export async function authorizeOp(env, presentedKey, op, quantity) {
 }
 
 /**
+ * True when a commit result cannot prove whether the wallet settled.
+ *
+ * Transport failure (null) is only one ambiguous shape. BillingRPC maps
+ * infrastructure failure to a structured 503, and that failure can occur
+ * after the wallet transaction landed but before the reply came back.
+ * Only client/business rejections are safe to treat as definitive: they
+ * are evaluated before the wallet debit. Everything else — especially
+ * 5xx and malformed responses — must be retried on the same reservation.
+ */
+export function isCommitOutcomeUnknown(result) {
+  if (result == null) return true;
+  if (result.ok === true) return false;
+  const status = Number(result.status);
+  return ![400, 401, 402, 403, 404].includes(status);
+}
+
+/**
  * commit(hold, op, quantity, maxMicros) -> the commit result.
  * Awaited by design — must land before any release attempt for the same
  * hold. A failed commit is returned, not thrown: the caller decides
@@ -167,10 +184,12 @@ export async function commitOp(env, hold, op, quantity = 1, maxMicros) {
  * a hold across requests the way the deliver DO can.
  *
  * commitOp returns null when the call itself failed in transport: the
- * wallet may or may not have settled, and commits dedup on
- * reservationId — so retrying the SAME reservation is safe and either
- * recovers the committed result or lands it now. Returns the final
- * commit result, or null when every attempt's outcome stayed unknown.
+ * wallet may or may not have settled. A structured 5xx is ambiguous for
+ * the same reason — BillingRPC can learn that its own reply failed only
+ * after the wallet transaction landed. Commits dedup on reservationId,
+ * so retrying the SAME reservation is safe and either recovers the
+ * committed result or lands it now. Returns the first definitive/success
+ * result, or null when every attempt's outcome stayed unknown.
  *
  * On null the caller must NOT release the hold: the reservation may
  * have settled, and releasing could orphan a real charge. It expires
@@ -180,7 +199,7 @@ export async function settleOp(env, hold, op, quantity = 1, { attempts = 3, maxM
   let result = null;
   for (let attempt = 0; attempt < attempts; attempt += 1) {
     result = await commitOp(env, hold, op, quantity, maxMicros);
-    if (result !== null) return result;
+    if (!isCommitOutcomeUnknown(result)) return result;
   }
   return null;
 }

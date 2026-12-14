@@ -141,6 +141,25 @@ async function callService(url, path, body, headers = {}, method = "POST") {
   return { status: response.status, payload };
 }
 
+/**
+ * Retry a delivery with the exact same PDF bytes after a 5xx. This is
+ * safe by contract: the artifact digest binds the existing reservation,
+ * an unknown commit is replayed on that same reservation, and an exact
+ * replay after DELIVERED is read-only. A retry with newly rendered bytes
+ * would not be the same delivery — Chromium embeds a creation timestamp,
+ * so the bytes usually differ even for identical markdown.
+ */
+async function postDeliveryWithRetries(deliverUrl, projectId, body, headers) {
+  const path = `/v1/projects/${encodeURIComponent(projectId)}/deliver`;
+  let result = await callService(deliverUrl, path, body, headers);
+  for (const delayMs of [150, 450]) {
+    if (result.status < 500) break;
+    await new Promise((resolve) => setTimeout(resolve, delayMs));
+    result = await callService(deliverUrl, path, body, headers);
+  }
+  return result;
+}
+
 function errorResult(code, message, extra) {
   return {
     isError: true,
@@ -249,15 +268,16 @@ export function registerPdfProjectTools(server, env) {
       { title: spec.title, description: spec.description, inputSchema: zodShape(spec) },
       async (args) => {
         /* The metered PDF service bills a creds.im wallet, so it needs
-         * the caller's own creds_live_ key. The 60-second browser token
-         * is the free tier for humans — it must not become a free
-         * agent tier, and the operator key carries no wallet. */
+         * the caller's own creds_live_ key. Humans browsing flatwrite.md
+         * stay free through the site's same-origin proxy instead — that
+         * server-held path must not become a free agent tier, and the
+         * operator key carries no wallet. */
         const cfg = config();
         if (cfg.authKind !== "creds" || !cfg.credsKey) {
           return errorResult(
             "ACCOUNT_REQUIRED",
             "the metered PDF tools need a creds.im API key (creds_live_…) — " +
-            `get one at ${TOP_UP_URL}; the browser token stays free for people`,
+            `get one at ${TOP_UP_URL}; browsing flatwrite.md stays free through the site proxy`,
           );
         }
         return handler(args, cfg);
@@ -410,9 +430,9 @@ export function registerPdfProjectTools(server, env) {
       );
     }
 
-    const delivered = await callService(
+    const delivered = await postDeliveryWithRetries(
       cfg.deliverUrl,
-      `/v1/projects/${encodeURIComponent(projectId)}/deliver`,
+      projectId,
       {
         bytesBase64: rendered.payload.pdfBase64,
         sha256: rendered.payload.sha256,

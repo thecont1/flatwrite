@@ -214,6 +214,38 @@ describe("the metered PDF tools", () => {
     expect(again.structuredContent.ok).toBe(false);
   }, 30000);
 
+  test("render_pdf retries the byte-identical delivery when settlement is ambiguous", async () => {
+    const opened = await tools.get("open_project").handler({ markdown: MARKDOWN });
+    const projectId = opened.structuredContent.projectId;
+    const billing = billingServer.runtimeEnv.BILLING;
+    const realCommit = billing.commit.bind(billing);
+    let attempts = 0;
+    let failOnce = true;
+    billing.commit = async (reservationId, accountId, request) => {
+      attempts += 1;
+      const result = await realCommit(reservationId, accountId, request);
+      // The debit lands, then the response is lost. Retrying the exact
+      // bytes must recover the duplicate settlement, never charge again.
+      if (failOnce) { failOnce = false; throw new Error("rpc down"); }
+      return result;
+    };
+
+    try {
+      const delivered = await tools.get("render_pdf").handler({ projectId });
+      expect(delivered.structuredContent.ok).toBe(true);
+      expect(delivered.structuredContent.receipt.micros).toBeGreaterThan(0);
+      expect(attempts).toBe(2);
+    } finally {
+      billing.commit = realCommit;
+    }
+
+    const status = await fetch(`${billingUrl}/v1/projects/${projectId}`, {
+      headers: CREDS_HEADERS,
+    }).then((r) => r.json());
+    expect(status.project.state).toBe("DELIVERED");
+    expect(status.event).toBeTruthy();
+  }, 30000);
+
   test("abandon_project charges nothing", async () => {
     const opened = await tools.get("open_project").handler({ markdown: MARKDOWN });
     const projectId = opened.structuredContent.projectId;

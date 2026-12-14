@@ -8,7 +8,8 @@ Two surfaces, dispatched by hostname:
 - `https://flatwrite.creds.im/v1/render` — the creds.im surface. A
   `creds_live_…` key (Bearer or `X-Api-Key`) is metered through the
   `BILLING` service binding (creds-billing `BillingRPC`): authorize →
-  render → commit, release on failure.
+  render → commit. Definitive rejections release the hold; unknown
+  commit outcomes retry the same reservation and are never blind-released.
 - `https://render.flatwrite.md/render` — the legacy flatwrite.md surface,
 unmetered, kept for cutover.
 

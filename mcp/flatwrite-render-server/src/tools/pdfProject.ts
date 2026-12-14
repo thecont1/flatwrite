@@ -194,6 +194,30 @@ async function callService(
   return { status: response.status, payload };
 }
 
+/**
+ * Retry a delivery with the exact same PDF bytes after a 5xx. This is
+ * safe by contract: the artifact digest binds the existing reservation,
+ * an unknown commit is replayed on that same reservation, and an exact
+ * replay after DELIVERED is read-only. A retry with newly rendered bytes
+ * would not be the same delivery — Chromium embeds a creation timestamp,
+ * so the bytes usually differ even for identical markdown.
+ */
+async function postDeliveryWithRetries(
+  deliverUrl: string,
+  projectId: string,
+  body: Record<string, unknown>,
+  headers: Record<string, string>,
+): Promise<{ status: number; payload: any }> {
+  const path = `/v1/projects/${encodeURIComponent(projectId)}/deliver`;
+  let result = await callService(deliverUrl, path, body, headers);
+  for (const delayMs of [150, 450]) {
+    if (result.status < 500) break;
+    await new Promise((resolve) => setTimeout(resolve, delayMs));
+    result = await callService(deliverUrl, path, body, headers);
+  }
+  return result;
+}
+
 function errorResult(code: string, message: string, extra?: Record<string, unknown>) {
   return {
     isError: true,
@@ -459,9 +483,9 @@ export function registerPdfProjectTools(server: McpServer, config: ServiceConfig
       );
     }
 
-    const delivered = await callService(
+    const delivered = await postDeliveryWithRetries(
       deliverUrl,
-      `/v1/projects/${encodeURIComponent(projectId)}/deliver`,
+      projectId,
       {
         bytesBase64: rendered.payload.pdfBase64,
         sha256: rendered.payload.sha256,

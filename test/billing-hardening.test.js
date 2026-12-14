@@ -99,10 +99,15 @@ function fakeBilling(overrides = {}) {
   let seq = 0;
   const fail = (status, code, extra = {}) => ({ ok: false, status, code, ...extra });
   const ok = (extra = {}) => ({ ok: true, ...extra });
-  const price = (units) => {
+  const configuredRate = (key) => {
+    const configured = overrides[key];
+    if (typeof configured === "function") return configured();
+    return configured ?? MICROS_PER_UNIT;
+  };
+  const price = (units, microsPerUnit = MICROS_PER_UNIT) => {
     const qty = Number(units);
     if (!Number.isFinite(qty) || qty <= 0) return null;
-    return Math.floor(qty * MICROS_PER_UNIT + 0.5);
+    return Math.floor(qty * microsPerUnit + 0.5);
   };
   const accountFor = (key) => {
     if (overrides.accounts && overrides.accounts[key]) return overrides.accounts[key];
@@ -122,7 +127,7 @@ function fakeBilling(overrides = {}) {
       calls.quote.push({ service, op, quantity });
       if (overrides.quote) return overrides.quote(service, op, quantity);
       if (service !== "flatwrite" || op !== "pdf_delivery") return fail(400, "unknown_op");
-      const micros = price(quantity);
+      const micros = price(quantity, configuredRate("quoteMicrosPerUnit"));
       if (micros === null) return fail(400, "invalid_quantity");
       return ok({ micros });
     },
@@ -132,7 +137,7 @@ function fakeBilling(overrides = {}) {
       if (typeof key !== "string" || !key.startsWith("creds_live_")) return fail(401, "unauthorized");
       const { service, op, quantity = 1 } = request || {};
       if (service !== "flatwrite" || op !== "pdf_delivery") return fail(400, "unknown_op");
-      const estimateMicros = price(quantity);
+      const estimateMicros = price(quantity, configuredRate("quoteMicrosPerUnit"));
       if (estimateMicros === null) return fail(400, "invalid_quantity");
       if (estimateMicros > balanceMicros) {
         return fail(402, "insufficient_credits", { availableMicros: balanceMicros });
@@ -150,7 +155,7 @@ function fakeBilling(overrides = {}) {
         return ok({ chargedMicros: hold.chargedMicros, availableMicros: balanceMicros, duplicate: true });
       }
       const req = request || {};
-      const chargedMicros = price(req.quantity);
+      const chargedMicros = price(req.quantity, configuredRate("commitMicrosPerUnit"));
       if (chargedMicros === null) return fail(400, "invalid_quantity");
       // The caller's hard cap, enforced like the real wallet before
       // any debit: a rate move between quote and commit cannot
@@ -257,6 +262,70 @@ describe("delivery ordering and validation", () => {
     expect(Buffer.from(storedBytes).equals(Buffer.from(firstBytes))).toBe(true);
     const status = await (await call("/v1/projects/ord_1", { headers: CREDS_HEADERS })).json();
     expect(status.event.eventId).toBe(firstBody.event.eventId);
+  });
+
+  test("an identical successful delivery replay returns the settled receipt without billing again", async () => {
+    const billing = fakeBilling();
+    const { call } = await httpHarness({
+      BILLING: billing,
+      DOWNLOAD_TOKEN_SECRET: "replay-secret",
+      PUBLIC_BASE_URL: "https://flatwrite.creds.im",
+    });
+    await openProject(call, "replay_1");
+
+    const first = await deliver(call, "replay_1");
+    expect(first.status).toBe(200);
+    const firstBody = await first.json();
+    expect(billing.calls.authorize).toHaveLength(1);
+    expect(billing.calls.commit).toHaveLength(1);
+    const balanceAfterFirst = billing._balance();
+
+    // The success response may be lost after the project reached
+    // DELIVERED. Replaying the exact artifact must be a read-only
+    // idempotent recovery of that response — no wallet mutation and no
+    // rewrite — not a fresh delivery attempt.
+    const replay = await deliver(call, "replay_1");
+    expect(replay.status).toBe(200);
+    const replayBody = await replay.json();
+    expect(replayBody.event.eventId).toBe(firstBody.event.eventId);
+    expect(replayBody.event).toEqual(firstBody.event);
+    expect(replayBody.receipt.micros).toBe(firstBody.receipt.micros);
+    expect(replayBody.receipt.formatted).toBe(firstBody.receipt.formatted);
+    expect(replayBody.receipt.duplicate).toBe(true);
+    expect(replayBody.pdf).toEqual(firstBody.pdf);
+    expect(replayBody.retentionArmed).toBe(firstBody.retentionArmed);
+    // The public worker re-signs a fresh short-lived download token on
+    // the recovery response too — exact replay must not degrade the URL
+    // to the bare creds-key-gated form.
+    expect(replayBody.url).toContain("token=");
+    expect(replayBody.url).toContain("expires=");
+    expect(billing.calls.authorize).toHaveLength(1);
+    expect(billing.calls.commit).toHaveLength(1);
+    expect(billing._balance()).toBe(balanceAfterFirst);
+
+    // A different artifact is still a second delivery and is refused.
+    const changed = await deliver(call, "replay_1", { bytesBase64: PDF_B64_2 });
+    expect(changed.status).toBe(409);
+    expect(billing.calls.authorize).toHaveLength(1);
+    expect(billing.calls.commit).toHaveLength(1);
+  });
+
+  test("public project mutations ignore caller-supplied clock controls", async () => {
+    const { call } = await httpHarness();
+    const before = Date.now();
+    const opened = await openProject(call, "clock_1", { now: 1, ttlMs: 1 });
+    expect(opened.status).toBe(201);
+    const openedBody = await opened.json();
+    expect(openedBody.project.openedAt).toBeGreaterThanOrEqual(before);
+    expect(openedBody.project.expiresAt - openedBody.project.openedAt).toBe(24 * 60 * 60 * 1000);
+
+    // `now` is a direct-DO test hook, not public input: it cannot make
+    // a live project appear expired or extend its lifetime over HTTP.
+    const passed = await call("/v1/projects/clock_1/passes", {
+      method: "POST", headers: CREDS_HEADERS,
+      body: { kind: "style", now: openedBody.project.expiresAt + 1000 },
+    });
+    expect(passed.status).toBe(200);
   });
 
   test("delivery to an abandoned project stores nothing and spends nothing", async () => {
@@ -455,12 +524,12 @@ describe("iteration never touches the wallet", () => {
 });
 
 describe("crash-safe settlement", () => {
-  test("a failed commit releases the hold, deletes the bytes and stays OPEN", async () => {
+  test("a definitive commit rejection releases the hold, deletes the bytes and stays OPEN", async () => {
     let commitAttempts = 0;
     const billing = fakeBilling({
       commit: async () => {
         commitAttempts += 1;
-        return { ok: false, status: 503, code: "billing_unavailable" };
+        return { ok: false, status: 404, code: "unknown_reservation" };
       },
     });
     const { call, env } = await httpHarness({ BILLING: billing });
@@ -602,6 +671,12 @@ describe("crash-safe settlement", () => {
     expect(held.deliveryHold).toBeTruthy();
     expect(held.deliveryHold.commitAttempted).toBe(true);
     expect(held.state).toBe("OPEN");
+    // Recovery was armed BEFORE the commit went out: even if this request
+    // never returns, the DO has a near-term replay rather than waiting
+    // for the 24h project expiry.
+    const recoveryAlarm = env.PROJECT_DO.instances.get("amb_1").state.storage.getAlarm();
+    expect(recoveryAlarm).not.toBe(null);
+    expect(recoveryAlarm).toBeLessThan(held.expiresAt);
 
     const second = await deliver(call, "amb_1");
     expect(second.status).toBe(200);
@@ -616,6 +691,115 @@ describe("crash-safe settlement", () => {
     expect(billing.calls.release).toHaveLength(0);
     const status = await (await call("/v1/projects/amb_1", { headers: CREDS_HEADERS })).json();
     expect(status.project.state).toBe("DELIVERED");
+  });
+
+  test("a structured 503 commit outcome is ambiguous, not a rejection", async () => {
+    const billing = fakeBilling();
+    // The wallet debit really lands, then the RPC layer reports its
+    // generic infrastructure failure. A 503 is not proof that no charge
+    // exists, so the delivery must keep the hold and bytes rather than
+    // releasing and deleting them.
+    const realCommit = billing.commit.bind(billing);
+    let obscureOnce = true;
+    billing.commit = async (reservationId, accountId, request) => {
+      const result = await realCommit(reservationId, accountId, request);
+      if (obscureOnce) {
+        obscureOnce = false;
+        return { ok: false, status: 503, code: "billing_unavailable" };
+      }
+      return result;
+    };
+    const { call, env } = await httpHarness({ BILLING: billing });
+    await openProject(call, "amb_503");
+
+    const first = await deliver(call, "amb_503");
+    expect(first.status).toBe(503);
+    expect(env.PDF_BUCKET.objects.size).toBe(1);
+    expect(billing.calls.release).toHaveLength(0);
+    const held = await env.PROJECT_DO.instances.get("amb_503").load();
+    expect(held.deliveryHold).toBeTruthy();
+    expect(held.deliveryHold.commitAttempted).toBe(true);
+
+    const retry = await deliver(call, "amb_503");
+    expect(retry.status).toBe(200);
+    expect((await retry.json()).receipt.duplicate).toBe(true);
+    expect(billing.calls.commit).toHaveLength(2);
+    expect(billing.calls.release).toHaveLength(0);
+  });
+
+  test("a committed retry survives a post-commit rate-card move", async () => {
+    let quoteRate = MICROS_PER_UNIT;
+    let commitRate = MICROS_PER_UNIT;
+    const billing = fakeBilling({
+      quoteMicrosPerUnit: () => quoteRate,
+      commitMicrosPerUnit: () => commitRate,
+    });
+    const realCommit = billing.commit.bind(billing);
+    let failOnce = true;
+    billing.commit = async (reservationId, accountId, request) => {
+      const result = await realCommit(reservationId, accountId, request);
+      if (failOnce) { failOnce = false; throw new Error("rpc down"); }
+      return result;
+    };
+    const { call } = await httpHarness({ BILLING: billing });
+    // $0.03 fits the original one-unit price ($0.02) but not the
+    // quadrupled card ($0.08) that arrives after the first commit has
+    // already landed and its response been lost.
+    await openProject(call, "amb_rate", { budgetAmount: 3 });
+
+    const balanceBefore = billing._balance();
+    expect((await deliver(call, "amb_rate")).status).toBe(503);
+    expect(billing._balance()).toBe(balanceBefore - MICROS_PER_UNIT);
+
+    quoteRate = MICROS_PER_UNIT * 4;
+    commitRate = MICROS_PER_UNIT * 4;
+    const retry = await deliver(call, "amb_rate");
+    expect(retry.status).toBe(200);
+    const body = await retry.json();
+    expect(body.receipt.micros).toBe(MICROS_PER_UNIT);
+    expect(body.receipt.duplicate).toBe(true);
+    expect(billing.calls.commit).toHaveLength(2);
+    expect(billing._balance()).toBe(balanceBefore - MICROS_PER_UNIT);
+  });
+
+  test("a hold replay keeps the originally held renderedAt", async () => {
+    const billing = fakeBilling();
+    const realCommit = billing.commit.bind(billing);
+    let failOnce = true;
+    billing.commit = async (reservationId, accountId, request) => {
+      const result = await realCommit(reservationId, accountId, request);
+      if (failOnce) { failOnce = false; throw new Error("rpc down"); }
+      return result;
+    };
+    const { call, env } = await httpHarness({ BILLING: billing });
+    await openProject(call, "amb_ts");
+
+    expect((await deliver(call, "amb_ts", { renderedAt: 1111 })).status).toBe(503);
+    // The retry is not allowed to rewrite the timestamp the original
+    // reservation settled: recovery belongs to the first render.
+    const retry = await deliver(call, "amb_ts", { renderedAt: 2222 });
+    expect(retry.status).toBe(200);
+    const project = await env.PROJECT_DO.instances.get("amb_ts").load();
+    expect(project.renderedAt).toBe(1111);
+  });
+
+  test("an absent held renderedAt recovers as null, not epoch zero", async () => {
+    const billing = fakeBilling();
+    const realCommit = billing.commit.bind(billing);
+    let failOnce = true;
+    billing.commit = async (reservationId, accountId, request) => {
+      const result = await realCommit(reservationId, accountId, request);
+      if (failOnce) { failOnce = false; throw new Error("rpc down"); }
+      return result;
+    };
+    const { call, env } = await httpHarness({ BILLING: billing });
+    await openProject(call, "amb_ts_null");
+
+    expect((await deliver(call, "amb_ts_null")).status).toBe(503);
+    const retry = await deliver(call, "amb_ts_null", { renderedAt: 2222 });
+    expect(retry.status).toBe(200);
+    const project = await env.PROJECT_DO.instances.get("amb_ts_null").load();
+    expect(project.renderedAt).toBe(null);
   });
 
   test("abandon during an unresolved commit refuses, then reports the settled delivery", async () => {
@@ -881,6 +1065,34 @@ describe("retention and cleanup", () => {
     expect(instance.state.storage.map.has("pdf")).toBe(false);
     expect(env.PDF_BUCKET.objects.size).toBe(0);
   });
+
+  test("an interrupted bucket delete cannot leave a reusable stored marker", async () => {
+    const { call, env } = await httpHarness({ PDF_RETENTION_MS: "1000" });
+    await openProject(call, "ret_crash", { markdown: "# Draft" });
+    await deliver(call, "ret_crash");
+
+    const instance = env.PROJECT_DO.instances.get("ret_crash");
+    const key = "projects/ret_crash/document.pdf";
+    const realMetaDelete = instance.state.storage.delete.bind(instance.state.storage);
+    let failMetaDelete = true;
+    instance.state.storage.delete = async (storageKey) => {
+      // The isolate dies after the object delete but before the metadata
+      // delete. The object is gone; the record must already say so.
+      if (failMetaDelete && storageKey === "pdf") throw new Error("isolate died");
+      return realMetaDelete(storageKey);
+    };
+
+    const cleaned = await instance.deletePdf();
+    expect(cleaned).toBe(false);
+    expect(env.PDF_BUCKET.objects.has(key)).toBe(false);
+    expect(instance.state.storage.map.get("pdf").stored).toBe(false);
+
+    // Cleanup is retryable: the next alarm removes the retained metadata
+    // even though the object itself is already gone.
+    failMetaDelete = false;
+    expect(await instance.deletePdf()).toBe(true);
+    expect(instance.state.storage.map.has("pdf")).toBe(false);
+  });
 });
 
 describe("auth hardening", () => {
@@ -976,11 +1188,41 @@ describe("security audit: the bill is measured from the artifact", () => {
 });
 
 describe("security audit: project ids are owned", () => {
+  test("an owned mutation with an unparseable body fails closed without caller identity", async () => {
+    const { call, env } = await httpHarness();
+    await openProject(call, "own_malformed", { markdown: "# Mine" });
+    const instance = env.PROJECT_DO.instances.get("own_malformed");
+
+    const anonymous = await instance.fetch(new Request("https://do.internal/abandon", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{",
+    }));
+    expect(anonymous.status).toBe(409);
+    const stillOpen = await instance.load();
+    expect(stillOpen.state).toBe("OPEN");
+    expect(stillOpen.markdown).toBe("# Mine");
+
+    // The public worker also forwards the identified account as a query
+    // parameter precisely so this malformed-body case remains authenticated.
+    const identified = await instance.fetch(new Request("https://do.internal/abandon?accountId=acct_wallet", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{",
+    }));
+    expect(identified.status).toBe(200);
+    expect((await instance.load()).state).toBe("ABANDONED");
+  });
+
   test("a second account cannot adopt, read-markdown, deliver or abandon the project", async () => {
     const billing = fakeBilling({
       accounts: { creds_live_owner: "acct_owner", creds_live_other: "acct_other" },
     });
-    const { call, env } = await httpHarness({ BILLING: billing });
+    const { call, env } = await httpHarness({
+      BILLING: billing,
+      DOWNLOAD_TOKEN_SECRET: "ownership-secret",
+      PUBLIC_BASE_URL: "https://flatwrite.creds.im",
+    });
     const owner = { Authorization: "Bearer creds_live_owner" };
     const other = { Authorization: "Bearer creds_live_other" };
 
@@ -1023,9 +1265,33 @@ describe("security audit: project ids are owned", () => {
       method: "POST", headers: owner, body: { bytesBase64: PDF_B64 },
     });
     expect(ok.status).toBe(200);
+    const delivered = await ok.json();
     expect(billing.calls.authorize[0].key).toBe("creds_live_owner");
     expect(billing.calls.authorize[0].request.service).toBe("flatwrite");
     expect(billing.calls.authorize[0].request.op).toBe("pdf_delivery");
+
+    // Ownership is not just a markdown flag: the bare status, the
+    // include selector, exact replay, and the document route all reject
+    // the other account without exposing whether the artifact exists.
+    expect((await call("/v1/projects/own_1", { headers: other })).status).toBe(409);
+    expect((await call("/v1/projects/own_1?include=markdown", { headers: other })).status).toBe(409);
+    const foreignReplay = await call("/v1/projects/own_1/deliver", {
+      method: "POST", headers: other, body: { bytesBase64: PDF_B64 },
+    });
+    expect(foreignReplay.status).toBe(409);
+    const foreignDocument = await call("/v1/projects/own_1/document.pdf", { headers: other });
+    expect(foreignDocument.status).toBe(404);
+    expect(billing.calls.authorize.length).toBe(1);
+    expect(billing.calls.commit.length).toBe(1);
+
+    // The owner can read it with the key; the signed URL remains the
+    // browser-openable path and carries no credential at all.
+    const ownerDocument = await call("/v1/projects/own_1/document.pdf", { headers: owner });
+    expect(ownerDocument.status).toBe(200);
+    expect(delivered.url).toContain("token=");
+    const signedPath = new URL(delivered.url).pathname + new URL(delivered.url).search;
+    expect((await call(signedPath)).status).toBe(200);
+    expect((await call("/v1/projects/own_1/document.pdf")).status).toBe(401);
   });
 });
 

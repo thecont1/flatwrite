@@ -47,8 +47,9 @@ Two paths, dispatched by surface:
 - `creds_live_…` (`Authorization: Bearer` or `X-Api-Key`) — creds.im
   account key, metered through the `BILLING` service binding
   (creds-billing `BillingRPC`) on the `/v1/*` surface only: authorize →
-  convert → commit, release on failure. No CORS headers are emitted for
-  it.
+  convert → commit. Definitive rejections release the hold; unknown
+  commit outcomes retry the same reservation and are never blind-released.
+  No CORS headers are emitted for it.
 - `X-Api-Key` — long-lived operator key, server-to-server only, unmetered.
   Rejected if the request carries an `Origin` header.
 

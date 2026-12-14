@@ -188,11 +188,19 @@ async function forward(env, projectId, action, method, body, auth) {
   const query = auth && auth.accountId
     ? `${sep}accountId=${encodeURIComponent(auth.accountId)}`
     : '';
+  // `now` and `ttlMs` exist only so tests can drive the DO directly.
+  // They are not API inputs: the public boundary strips them rather
+  // than letting a caller freeze, extend, or backdate project time.
+  const publicBody = body === undefined ? undefined : { ...body };
+  if (publicBody) {
+    delete publicBody.now;
+    delete publicBody.ttlMs;
+  }
   const request = new Request(`https://do.internal/${action}${query}`, {
     method,
     headers: { 'Content-Type': 'application/json' },
-    body: body === undefined ? undefined : JSON.stringify({
-      ...body,
+    body: publicBody === undefined ? undefined : JSON.stringify({
+      ...publicBody,
       accountId: auth && auth.accountId,
       billingKey: auth && auth.key,
     }),

@@ -229,7 +229,7 @@ function billingErrorResponse(err, cors = {}) {
 }
 
 async function handleExtract(req, env, devOrigins, opts = {}) {
-  // CORS is offered only to the browser token path — creds keys get no ACAO.
+  // CORS is offered only to non-creds callers — creds keys get no ACAO.
   const credsAttempt = Boolean(presentedCredsKey(req));
   const cors = credsAttempt ? {} : corsFor(req, devOrigins);
   if (req.method.toUpperCase() !== 'POST') {

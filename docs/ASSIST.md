@@ -33,7 +33,9 @@ Two paths, dispatched by surface:
   `/v1/*` surface — metered through the `BILLING` service binding
   (creds-billing `BillingRPC`): authorize with the flat estimate → run →
   commit the actual token count (500-token fallback when usage is
-  absent), release on failure. No CORS headers for it.
+  absent). Definitive rejections release the hold; unknown commit
+  outcomes retry the same reservation and are never blind-released.
+  No CORS headers for it.
 - **Server / MCP:** operator `X-Api-Key` (rejected if `Origin` is present),
   unmetered.
 

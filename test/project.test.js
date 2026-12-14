@@ -460,6 +460,7 @@ async function realPdfB64(pages) {
 }
 
 const PDF_B64 = await realPdfB64(1);
+const PDF_B64_2 = await realPdfB64(2);
 
 function fakeStorage() {
   const map = new Map();
@@ -757,14 +758,14 @@ describe('delivery worker — the shared wallet', () => {
     expect(status.project.state).toBe('OPEN');
   });
 
-  test('a second delivery is refused and cannot double-charge', async () => {
+  test('a second delivery with different bytes is refused and cannot double-charge', async () => {
     const { call, env } = await httpHarness();
     await call('/v1/projects', { method: 'POST', headers: CREDS_HEADERS, body: { id: 'w_2', markdown: '# Hi' } });
     const first = await call('/v1/projects/w_2/deliver', { method: 'POST', headers: CREDS_HEADERS, body: { bytesBase64: PDF_B64 } });
     expect(first.status).toBe(200);
     const commitsAfterFirst = env.BILLING.calls.commit.length;
 
-    const again = await call('/v1/projects/w_2/deliver', { method: 'POST', headers: CREDS_HEADERS, body: { bytesBase64: PDF_B64 } });
+    const again = await call('/v1/projects/w_2/deliver', { method: 'POST', headers: CREDS_HEADERS, body: { bytesBase64: PDF_B64_2 } });
     expect(again.status).toBe(409);
     expect(env.BILLING.calls.commit.length).toBe(commitsAfterFirst);
   });
@@ -783,12 +784,12 @@ describe('delivery worker — the shared wallet', () => {
     expect(status.project.state).toBe('OPEN');
   });
 
-  test('a failed commit releases the hold, deletes the bytes and stays OPEN', async () => {
+  test('a definitive commit rejection releases the hold, deletes the bytes and stays OPEN', async () => {
     let commitCalls = 0;
     const billing = fakeBilling({
       commit: async () => {
         commitCalls += 1;
-        return { ok: false, status: 503, code: 'billing_unavailable' };
+        return { ok: false, status: 404, code: 'unknown_reservation' };
       },
     });
     const { call, env } = await httpHarness({ BILLING: billing });

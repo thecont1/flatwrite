@@ -271,9 +271,9 @@ describe("render worker — creds.im metering", () => {
     expect(billing.calls.release).toHaveLength(1);
   });
 
-  test("failed commit → release + billing error, rendered result not delivered", async () => {
+  test("definitive commit rejection → release + billing error, rendered result not delivered", async () => {
     const billing = fakeBilling({
-      commit: async () => ({ ok: false, status: 500, code: "commit_failed" }),
+      commit: async () => ({ ok: false, status: 404, code: "unknown_reservation" }),
     });
     const worker = await loadWorker();
     const resp = await worker.fetch(renderReq(CREDS_HEADERS), env(billing));
@@ -300,6 +300,40 @@ describe("render worker — creds.im metering", () => {
     expect(billing.calls.commit.length).toBe(3);
     const reservationIds = new Set(billing.calls.commit.map((c) => c.reservationId));
     expect(reservationIds.size).toBe(1);
+    expect(billing.calls.release).toHaveLength(0);
+  });
+
+  test("structured billing_unavailable after a debit retries the same reservation and succeeds", async () => {
+    const billing = fakeBilling();
+    const realCommit = billing.commit.bind(billing);
+    let obscureOnce = true;
+    billing.commit = async (reservationId, accountId, request) => {
+      const result = await realCommit(reservationId, accountId, request);
+      if (obscureOnce) {
+        obscureOnce = false;
+        return { ok: false, status: 503, code: "billing_unavailable" };
+      }
+      return result;
+    };
+    const worker = await loadWorker();
+    const resp = await worker.fetch(renderReq(CREDS_HEADERS), env(billing));
+    expect(resp.status).toBe(200);
+    expect(billing.calls.commit).toHaveLength(2);
+    expect(new Set(billing.calls.commit.map((c) => c.reservationId)).size).toBe(1);
+    expect(billing.calls.release).toHaveLength(0);
+    // Exactly one render charge landed despite the first obscured reply.
+    expect(billing._balance()).toBe(1_000_000_000 - 500);
+  });
+
+  test("persistent structured billing_unavailable stays ambiguous — no blind release", async () => {
+    const billing = fakeBilling({
+      commit: async () => ({ ok: false, status: 503, code: "billing_unavailable" }),
+    });
+    const worker = await loadWorker();
+    const resp = await worker.fetch(renderReq(CREDS_HEADERS), env(billing));
+    expect(resp.status).toBe(503);
+    expect(billing.calls.commit).toHaveLength(3);
+    expect(new Set(billing.calls.commit.map((c) => c.reservationId)).size).toBe(1);
     expect(billing.calls.release).toHaveLength(0);
   });
 
@@ -344,6 +378,24 @@ describe("render worker — creds.im metering", () => {
     expect(resp.status).toBe(401);
     const body = await resp.json();
     expect(body.code).toBe("UNAUTHORIZED");
+  });
+
+  test("a bogus creds key is rejected before the YAML markdown fetch", async () => {
+    const billing = fakeBilling({
+      authorize: async () => ({ ok: false, status: 401, code: "unauthorized" }),
+    });
+    const worker = await loadWorker();
+    const resp = await worker.fetch(
+      new Request(`${CREDS_HOST}/v1/render`, {
+        method: "POST",
+        headers: { "Content-Type": "text/yaml", Authorization: "Bearer creds_live_bogus" },
+        body: "url: https://example.com/secret-feed.md\n",
+      }),
+      env(billing),
+    );
+    expect(resp.status).toBe(401);
+    expect(fetchCalls.filter((c) => c.url === "https://example.com/secret-feed.md")).toHaveLength(0);
+    expect(fetchCalls.filter((c) => c.url === "https://flatwrite.md/api/render")).toHaveLength(0);
   });
 
   test("503 billing_unavailable when BILLING binding is absent", async () => {
@@ -499,10 +551,10 @@ describe("assist worker — creds.im metering", () => {
     expect(billing.calls.release).toHaveLength(1);
   });
 
-  test("failed commit → release + billing error, assist result not delivered", async () => {
+  test("definitive commit rejection → release + billing error, assist result not delivered", async () => {
     fetchHandler = chatOkHandler();
     const billing = fakeBilling({
-      commit: async () => ({ ok: false, status: 500, code: "commit_failed" }),
+      commit: async () => ({ ok: false, status: 404, code: "unknown_reservation" }),
     });
     const worker = await loadWorker();
     const resp = await worker.fetch(assistReq(CREDS_HEADERS), env(billing));
@@ -629,9 +681,9 @@ describe("extract worker — creds.im metering", () => {
     expect(billing.calls.release).toHaveLength(1);
   }, 30000);
 
-  test("failed commit → release + billing error, document not delivered", async () => {
+  test("definitive commit rejection → release + billing error, document not delivered", async () => {
     const billing = fakeBilling({
-      commit: async () => ({ ok: false, status: 500, code: "commit_failed" }),
+      commit: async () => ({ ok: false, status: 404, code: "unknown_reservation" }),
     });
     const { default: worker } = await loadWorker();
     const resp = await worker.fetch(

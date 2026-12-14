@@ -207,8 +207,8 @@ function isErrorResult(message) {
  * closure — never a module global: handlers await I/O, another request
  * can run during the yield, and a shared mutable env (with its
  * authKind) would let one caller's authentication bleed into another's
- * tools. That is exactly how a browser token could have reached the
- * metered PDF tools.
+ * tools. That is exactly how one caller's credential could reach
+ * another caller's metered PDF tools.
  */
 function createMcpServer(requestEnv) {
   const env = requestEnv || {};

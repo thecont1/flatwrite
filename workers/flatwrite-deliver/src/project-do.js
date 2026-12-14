@@ -43,6 +43,7 @@ import {
   authorizeOp,
   commitOp,
   releaseHold,
+  isCommitOutcomeUnknown,
   toBillingError,
   BillingError,
 } from '../../creds-billing.js';
@@ -215,7 +216,7 @@ export class ProjectDO {
       Number.isFinite(Number(hold.units)) && Number(hold.units) > 0 ? Number(hold.units) : 1,
       budgetCapMicros(project),
     );
-    if (committed === null) return { outcome: 'pending', project };
+    if (isCommitOutcomeUnknown(committed)) return { outcome: 'pending', project };
     if (committed.ok !== true) {
       await releaseHold(this.env, hold);
       const next = { ...project, deliveryHold: null };
@@ -650,19 +651,21 @@ export class ProjectDO {
       return jsonResponse(404, { error: 'no such project', code: 'NOT_FOUND' });
     }
 
-    // State guard BEFORE any side effect. deliverProject() rejects a
-    // non-OPEN project, and checking here keeps a second delivery from
-    // reaching the wallet at all.
-    if (project.state !== STATES.OPEN) {
+    const ownership = mutationOwnershipResponse(project, request, body);
+    if (ownership) return ownership;
+    const era = this.walletEraGuard(project);
+    if (era) return era;
+
+    // State guard BEFORE any side effect. DELIVERED is the one state
+    // allowed through the read-only artifact check below: a client that
+    // lost the success response must be able to replay the exact same
+    // bytes and recover the settled receipt without touching the wallet.
+    if (project.state !== STATES.OPEN && project.state !== STATES.DELIVERED) {
       return jsonResponse(409, {
         error: `project is ${project.state}`,
         code: 'ILLEGAL_TRANSITION',
       });
     }
-    const ownership = mutationOwnershipResponse(project, request, body);
-    if (ownership) return ownership;
-    const era = this.walletEraGuard(project);
-    if (era) return era;
 
     // Validate the transition inputs BEFORE any metering or storage:
     // deliverProject would reject renderedAt=-1, but only after money
@@ -698,6 +701,45 @@ export class ProjectDO {
     const validatedBytes = decoded.bytes;
     const measuredSha256 = await sha256Hex(validatedBytes);
     const measuredPages = decoded.pageCount;
+
+    if (project.state === STATES.DELIVERED) {
+      // The artifact digest is the delivery's idempotency key. An exact
+      // replay is not a second delivery: it performs no pass, no bucket
+      // write, no authorize and no commit — it returns the settlement
+      // already recorded on the ledger. Different bytes remain the old
+      // 409 second-delivery refusal.
+      const recordedPdf = await this.state.storage.get(KEY_PDF);
+      const event = getBillableEvent(project);
+      if (!event || !recordedPdf || recordedPdf.stored !== true || recordedPdf.sha256 !== measuredSha256) {
+        return jsonResponse(409, {
+          error: `project is ${project.state}`,
+          code: 'ILLEGAL_TRANSITION',
+        });
+      }
+      let retentionArmed = false;
+      try {
+        retentionArmed = typeof this.state.storage.getAlarm === 'function'
+          && (await this.state.storage.getAlarm()) !== null;
+      } catch {
+        retentionArmed = false;
+      }
+      return jsonResponse(200, {
+        project: summarise(project),
+        retentionArmed,
+        event,
+        receipt: {
+          eventId: event.eventId,
+          micros: event.micros,
+          formatted: formatMicrosAmount(event.micros, project.rate.currency),
+          duplicate: true,
+        },
+        pdf: recordedPdf,
+        url: this.env.PUBLIC_BASE_URL
+          ? `${String(this.env.PUBLIC_BASE_URL).replace(/\/+$/, '')}/v1/projects/${encodeURIComponent(project.id)}/document.pdf`
+          : null,
+        rail: 'creds',
+      });
+    }
 
     // A recorded delivery hold means an earlier attempt's commit
     // outcome is UNKNOWN — holds are only cleared on definitive
@@ -890,22 +932,12 @@ export class ProjectDO {
     } else {
       // Hold reuse: no fresh quote or budget gate — the reservation
       // already covers exactly these units, and a quote outage must
-      // not block the settlement replay. The rate SNAPSHOT refresh is
-      // best-effort only: deliverProject's budget guard prices from
-      // it, and a stale-high rate after a rate-card cut would reject
-      // a settlement the wallet would happily complete.
-      try {
-        const currentMicrosPerUnit = await quoteOp(this.env, BILLING_OP, 1);
-        if (currentMicrosPerUnit !== project.rate.microsPerUnit) {
-          project = {
-            ...project,
-            rate: { microsPerUnit: currentMicrosPerUnit, currency: project.rate.currency },
-          };
-        }
-      } catch {
-        // Quote unavailable — the stored snapshot stands; the commit's
-        // maxMicros cap is the real budget enforcement either way.
-      }
+      // not block the settlement replay. The rate snapshot must not be
+      // refreshed either: the first commit may already have landed with
+      // only its response lost, and a card increase since then must not
+      // trip deliverProject's local guard before the wallet can return
+      // that settled duplicate. The commit still carries maxMicros, so
+      // a commit that never landed cannot overrun the budget.
     }
 
     // ── the bytes ────────────────────────────────────────────────────
@@ -988,13 +1020,13 @@ export class ProjectDO {
     // Awaited before any release for the same hold. The wallet prices
     // the commit itself, so the project budget rides along as a hard
     // cap: a rate-card move between the quote above and this commit
-    // can never debit past it. A NULL result means the commit call
-    // failed in transport — the outcome is unknown and the wallet may
-    // have settled it, so the hold and the stored bytes stay: a retry
-    // reuses the same reservationId and commits dedup on it. Only a
-    // definitive ok:false releases the hold and removes the bytes.
+    // can never debit past it. An unknown outcome — transport null OR
+    // an infrastructure 5xx — means the wallet may have settled it, so
+    // the hold and the stored bytes stay: a retry reuses the same
+    // reservationId and commits dedup on it. Only a definitive ok:false
+    // releases the hold and removes the bytes.
     const committed = await commitOp(this.env, hold, BILLING_OP, units, budgetCapMicros(project));
-    if (committed === null) {
+    if (isCommitOutcomeUnknown(committed)) {
       return jsonResponse(503, {
         error: 'creds.im billing commit outcome is unknown — retry the same delivery; it cannot be charged twice',
         code: 'BILLING_UNAVAILABLE',
@@ -1321,7 +1353,13 @@ export class ProjectDO {
     } catch {
       return false;
     }
-    if (pdf) await this.state.storage.delete(KEY_PDF);
+    if (pdf) {
+      try {
+        await this.state.storage.delete(KEY_PDF);
+      } catch {
+        return false;
+      }
+    }
     return true;
   }
 }

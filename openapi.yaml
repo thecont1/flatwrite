@@ -735,10 +735,13 @@ paths:
         Stores the rendered PDF and settles the project against the
         caller's creds.im wallet: authorize → store → commit, all inside
         one request. The charge is the wallet's own number from the rate
-        card (a commit is idempotent on the reservation, so a retried
-        delivery cannot double-charge). A failed commit releases the
-        reservation, removes the stored bytes, and returns 503 — the
-        project stays OPEN.
+        card, with the project budget passed as the wallet-side
+        `maxMicros` cap. A commit is idempotent on the reservation, so a
+        retried delivery cannot double-charge. A definitive commit
+        rejection releases the reservation, removes the stored bytes, and
+        leaves the project OPEN. A 503 instead means the outcome is
+        unknown: the bytes and reservation are kept and the caller should
+        retry the byte-identical delivery.
 
         The body must carry the rendered PDF as base64 (`bytesBase64` —
         a complete, readable PDF: `%PDF-x.y` header, `%%EOF`/`startxref`
@@ -746,7 +749,13 @@ paths:
         actually rendered (re-priced if it differs from the opened
         revision), optional `style` overrides, and `renderedAt`. On
         success the response's `url` is a signed, expiring download link
-        for the artifact.
+        for the artifact. Replaying the byte-identical PDF after a
+        successful delivery recovers the same event and receipt read-only
+        (`receipt.duplicate: true`) without another wallet mutation.
+        Byte-identical means the original captured bytes, not a fresh
+        rerender of the same markdown (PDF metadata timestamps usually
+        make those bytes differ); different bytes are a second-delivery
+        409.
       parameters:
         - name: projectId
           in: path
@@ -800,7 +809,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
         '409':
-          description: Project is not OPEN or ownership conflict
+          description: Project is not OPEN (except a byte-identical delivery replay), the artifact differs, or ownership conflict
           content:
             application/json:
               schema:
@@ -812,7 +821,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
         '503':
-          description: creds.im billing unavailable or commit failed — nothing delivered, nothing charged
+          description: creds.im billing unavailable or commit outcome unknown — retry the byte-identical delivery; it cannot double-charge
           content:
             application/json:
               schema:
@@ -1414,7 +1423,7 @@ components:
             eventId: { type: string }
             micros: { type: integer, description: Charged amount in micro-USD }
             formatted: { type: string }
-            duplicate: { type: boolean, description: True when a retried delivery settled the same reservation }
+            duplicate: { type: boolean, description: True when this response recovered an existing settlement rather than taking a new charge }
         pdf:
           type: object
           properties:
