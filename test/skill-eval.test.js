@@ -217,7 +217,10 @@ const call = async (name, args) => (await tools.get(name).handler(args)).structu
 
 beforeAll(async () => {
   renderServer = createRenderService();
-  billingServer = createBillingService({});
+  // Pin the wallet: the factory also reads the developer's shell env,
+  // and an exported BILLING_BALANCE_MICROS must never decide whether a
+  // skill evaluation can afford its own deliveries.
+  billingServer = createBillingService({ BILLING_BALANCE_MICROS: 1_000_000_000 });
   await new Promise((r) => renderServer.listen(0, r));
   await new Promise((r) => billingServer.listen(0, r));
   const server = fakeServer();

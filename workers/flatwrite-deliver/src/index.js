@@ -107,6 +107,20 @@ async function signDownloadToken(projectId, expires, secret) {
   return [...new Uint8Array(mac)].map((b) => b.toString(16).padStart(2, '0')).join('');
 }
 
+/** Bake a short-lived download token into an artifact URL, so the
+ * buyer can open it in a browser. Without a signing secret the URL
+ * stays key-gated. Returns the input unchanged when there is nothing
+ * to sign with. */
+async function signArtifactUrl(env, projectId, rawUrl) {
+  if (!rawUrl) return rawUrl;
+  const secret = downloadSecret(env);
+  if (!secret) return rawUrl;
+  const expires = Date.now() + 15 * 60 * 1000;
+  const token = await signDownloadToken(projectId, expires, secret);
+  const separator = rawUrl.includes('?') ? '&' : '?';
+  return `${rawUrl}${separator}expires=${expires}&token=${token}`;
+}
+
 async function verifyDownloadToken(projectId, expires, token, secret) {
   if (!secret || !token || !expires) return false;
   const exp = Number(expires);
@@ -196,14 +210,18 @@ async function forward(env, projectId, action, method, body, auth) {
     delete publicBody.now;
     delete publicBody.ttlMs;
   }
+  // The forwarding fields ride the query string and a header, NOT the
+  // JSON body: the DO applies the same 16 MiB cap the public edge does,
+  // and inflating the body with trusted fields would make a payload
+  // that passed the public cap fail the DO's. The client bytes cross
+  // both hops unchanged. (The DO still accepts them in the body — tests
+  // drive it directly — but the worker never sends them there.)
+  const headers = { 'Content-Type': 'application/json' };
+  if (auth && auth.key) headers['X-Billing-Key'] = auth.key;
   const request = new Request(`https://do.internal/${action}${query}`, {
     method,
-    headers: { 'Content-Type': 'application/json' },
-    body: publicBody === undefined ? undefined : JSON.stringify({
-      ...publicBody,
-      accountId: auth && auth.accountId,
-      billingKey: auth && auth.key,
-    }),
+    headers,
+    body: publicBody === undefined ? undefined : JSON.stringify(publicBody),
   });
   const response = await stub.fetch(request);
   const text = await response.text();
@@ -322,6 +340,13 @@ export default {
         const include = url.searchParams.get('include');
         const target = include === 'markdown' ? 'status?include=markdown' : 'status';
         const result = await forward(env, projectId, target, 'GET', undefined, auth);
+        // A delivered project carries its settled artifact for recovery;
+        // the URL gets the same short-lived download token a delivery
+        // response would, so a caller whose delivery reply was lost can
+        // still hand the buyer an openable link.
+        if (result.status === 200 && result.payload && result.payload.artifact && result.payload.artifact.url) {
+          result.payload.artifact.url = await signArtifactUrl(env, projectId, result.payload.artifact.url);
+        }
         return jsonResponse(result.status, result.payload);
       }
 
@@ -338,7 +363,24 @@ export default {
       }
 
       if (action === 'abandon' && method === 'POST') {
-        const body = await readJson(request).catch(() => ({}));
+        // Abandon takes no input, so an EMPTY body is valid — but a body
+        // that fails to parse is not the same request. Silently treating
+        // a truncated upload as the empty one would discard the markdown
+        // and pending ledger behind a request the client never finished
+        // sending; malformed JSON is a typed rejection instead.
+        const raw = await readCappedText(request).catch(() => null);
+        let body = {};
+        if (raw === null) {
+          return jsonResponse(400, { error: 'request body could not be read', code: 'INVALID_INPUT' });
+        }
+        if (raw.trim()) {
+          try {
+            const parsed = JSON.parse(raw);
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) body = parsed;
+          } catch {
+            return jsonResponse(400, { error: 'request body is not valid JSON', code: 'INVALID_INPUT' });
+          }
+        }
         const result = await forward(env, projectId, 'abandon', 'POST', body, auth);
         return jsonResponse(result.status, result.payload);
       }
@@ -351,13 +393,7 @@ export default {
         // the buyer can open it in a browser (see the document route
         // above). Without a signing secret the URL stays key-gated.
         if (result.status === 200 && result.payload && result.payload.url) {
-          const secret = downloadSecret(env);
-          if (secret) {
-            const expires = Date.now() + 15 * 60 * 1000;
-            const token = await signDownloadToken(projectId, expires, secret);
-            const separator = result.payload.url.includes('?') ? '&' : '?';
-            result.payload.url = `${result.payload.url}${separator}expires=${expires}&token=${token}`;
-          }
+          result.payload.url = await signArtifactUrl(env, projectId, result.payload.url);
         }
         return jsonResponse(result.status, result.payload);
       }

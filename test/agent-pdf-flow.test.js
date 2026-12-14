@@ -71,7 +71,12 @@ beforeAll(async () => {
   // the metered path runs without the sibling creds-billing repo. A
   // download-token secret makes the delivered artifact URL openable
   // without credentials, the way a signed URL works in production.
-  billingServer = createBillingService({ DOWNLOAD_TOKEN_SECRET: "test-download-secret" });
+  billingServer = createBillingService({
+    DOWNLOAD_TOKEN_SECRET: "test-download-secret",
+    // Pin the wallet: the factory also reads the developer's shell env,
+    // and an exported balance must never decide the flow's affordability.
+    BILLING_BALANCE_MICROS: 1_000_000_000,
+  });
 
   await new Promise((resolve) => renderServer.listen(0, resolve));
   await new Promise((resolve) => billingServer.listen(0, resolve));
@@ -180,7 +185,7 @@ describe("the metered PDF tools", () => {
     await tools.get("abandon_project").handler({ projectId });
   }, 30000);
 
-  test("render_pdf delivers a PDF and a receipt, and bills exactly once", async () => {
+  test("render_pdf delivers once, bills once, and recovers the settled artifact without rerendering", async () => {
     const opened = await tools.get("open_project").handler({ markdown: MARKDOWN });
     const projectId = opened.structuredContent.projectId;
 
@@ -202,25 +207,29 @@ describe("the metered PDF tools", () => {
     expect(data.receipt.eventId).toMatch(/^evt_/);
     expect(data.receipt.rail).toBe("creds");
 
-    // The ledger holds exactly one billable event, and a second delivery
-    // of DIFFERENT bytes is refused. The markdown must differ here, not
-    // just the wall clock: an exact byte-identical re-delivery is a
-    // replay, which is deliberately ACCEPTED (read-only, duplicate
-    // receipt) — and Chromium embeds creation timestamps with seconds
-    // precision, so two renders of the same markdown landing in the same
-    // wall-clock second are byte-identical. Different content makes the
-    // digest mismatch — and with it the 409 — deterministic.
+    // The ledger holds exactly one billable event.
     const status = await fetch(`${billingUrl}/v1/projects/${projectId}`, {
       headers: CREDS_HEADERS,
     }).then((r) => r.json());
     expect(status.event).toBeTruthy();
     expect(status.pending.billable).toBe(true);
 
+    // A second render_pdf does not render at all: the project can never
+    // take a second delivery by design, so the tool recovers the settled
+    // artifact instead — the caller's way back from a lost delivery
+    // response. Even a markdown change cannot alter that (a new document
+    // means a new project), and the original artifact comes back
+    // byte-identical because nothing was re-rendered or re-delivered.
     const again = await tools.get("render_pdf").handler({
       projectId,
       markdown: `${MARKDOWN}\n\nA late addition.`,
     });
-    expect(again.structuredContent.ok).toBe(false);
+    expect(again.structuredContent.ok).toBe(true);
+    expect(again.structuredContent.alreadyDelivered).toBe(true);
+    expect(again.structuredContent.receipt.duplicate).toBe(true);
+    expect(again.structuredContent.receipt.eventId).toBe(data.receipt.eventId);
+    expect(again.structuredContent.artifact.sha256).toBe(data.artifact.sha256);
+    expect(again.structuredContent.artifact.url).toContain("/document.pdf");
   }, 30000);
 
   test("render_pdf retries the byte-identical delivery when settlement is ambiguous", async () => {

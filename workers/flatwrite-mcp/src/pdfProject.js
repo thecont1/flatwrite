@@ -131,7 +131,22 @@ async function callService(url, path, body, headers = {}, method = "POST") {
       },
     };
   }
-  const text = await response.text();
+  let text;
+  try {
+    // The body read is transport too: a connection that closes after
+    // the headers arrive rejects here, and for a delivery post that is
+    // precisely the lost-response case the retries exist for — it must
+    // surface as a retryable 503, never as an exception out of the tool.
+    text = await response.text();
+  } catch (err) {
+    return {
+      status: 503,
+      payload: {
+        error: `the service at ${url} dropped the response body: ${String((err && err.message) || err)}`,
+        code: "SERVICE_UNAVAILABLE",
+      },
+    };
+  }
   let payload = null;
   try {
     payload = text ? JSON.parse(text) : null;
@@ -245,6 +260,9 @@ export function registerPdfProjectTools(server, env) {
         ok: true,
         current: (res.payload && res.payload.project) || {},
         markdown: (res.payload && res.payload.markdown) || "",
+        settlementPending: !!(res.payload && res.payload.settlementPending),
+        artifact: (res.payload && res.payload.artifact) || null,
+        event: (res.payload && res.payload.event) || null,
       };
     }
     if (res.status === 404) {
@@ -418,6 +436,46 @@ export function registerPdfProjectTools(server, env) {
     const current = lookedUp.current;
     const currentMarkdown = lookedUp.markdown;
 
+    /* Recovery before rendering — bytes that cannot be delivered must
+     * never be rendered. A DELIVERED project cannot take a second
+     * delivery by design, so the only honest answer is the artifact the
+     * caller already paid for: no render, no charge. This is the path
+     * back from a lost delivery response — the caller does not need the
+     * original bytes because the settlement is already durable. */
+    if (current.state === "DELIVERED") {
+      const artifact = lookedUp.artifact || {};
+      const event = lookedUp.event || {};
+      return okResult(
+        {
+          projectId,
+          alreadyDelivered: true,
+          artifact: {
+            url: artifact.url || null,
+            sha256: artifact.sha256 || null,
+            pages: artifact.pageCount != null ? artifact.pageCount : null,
+          },
+          receipt: {
+            eventId: event.eventId || null,
+            micros: event.micros != null ? event.micros : null,
+            duplicate: true,
+          },
+        },
+        "Project already delivered — this is the settled artifact, recovered without rendering or charging again. Open a new project to change the document.",
+      );
+    }
+    /* A delivery hold means a commit outcome is still unknown and the
+     * project resolves it on its own schedule: rendering now would burn
+     * a full render on bytes that can only ever be refused. Tell the
+     * caller to wait — the next call either recovers the settled
+     * artifact above or finds the hold released and delivers normally. */
+    if (lookedUp.settlementPending) {
+      return errorResult(
+        "DELIVERY_IN_PROGRESS",
+        "a delivery of this project is still settling — its outcome resolves on its own and cannot be charged twice. Retry render_pdf later: once settled, the call returns the artifact without rendering or charging again.",
+        { retryable: true },
+      );
+    }
+
     const replacement = typeof args.markdown === "string" && args.markdown !== "" ? args.markdown : undefined;
     const rendered = await callService(cfg.renderUrl, "/render", {
       markdown: replacement !== undefined ? replacement : currentMarkdown,
@@ -448,6 +506,19 @@ export function registerPdfProjectTools(server, env) {
       deliverHeaders(cfg),
     );
 
+    if (delivered.status >= 500) {
+      // Every attempt's outcome is unknown — the charge may have
+      // landed. The caller must NOT assume failure: the project resolves
+      // the settlement on its own, and a later render_pdf either
+      // recovers the artifact (no rendering, no second charge) or finds
+      // the hold released and delivers normally.
+      const payload = delivered.payload || {};
+      return errorResult(
+        payload.code || "BILLING_UNAVAILABLE",
+        `${payload.error || "the delivery outcome is unknown"}. Do not assume the delivery failed: retry render_pdf later — if the settlement landed, the call returns the artifact without rendering or charging again.`,
+        { retryable: true },
+      );
+    }
     if (delivered.status >= 400) {
       const payload = delivered.payload || {};
       return deliverErrorResult(payload);

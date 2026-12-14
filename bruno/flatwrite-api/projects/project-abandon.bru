@@ -22,7 +22,10 @@ body:json {
 
 tests {
   test("returns an abandon result or a structured error", function() {
-    expect([200, 400, 401, 404, 409]).to.include(res.getStatus());
+    // 503 is legitimate here: abandoning a project with a crashed
+    // delivery resolves its wallet hold first, and an unconfirmable
+    // settlement is retryable — the alarm keeps resolving it either way.
+    expect([200, 400, 401, 404, 409, 503]).to.include(res.getStatus());
     const body = res.getBody();
     if (res.getStatus() === 200) {
       expect(body).to.have.property('billed').that.equals(false);

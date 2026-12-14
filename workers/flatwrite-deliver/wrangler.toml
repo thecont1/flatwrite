@@ -53,6 +53,17 @@ entrypoint = "BillingRPC"
 # R2 — the delivered PDF bytes. Short retention: the object is deleted
 # when the project is abandoned, when it expires, or when its retention
 # window closes. The DO alarm drives the expiry path.
+#
+# DEPLOYMENT ORDER MATTERS. This bucket and the key shape
+# (projects/<id>/document.pdf) are shared with the legacy flatwrite-billing
+# worker this one replaces: the migrations above are a continuous chain so
+# deploying this worker transfers the existing ProjectDO namespace — live
+# objects, pending retention alarms and all — rather than starting empty.
+# Decommission flatwrite-billing once this deployment is healthy. While
+# BOTH deployments exist, a legacy retention alarm firing for a project id
+# that a new paid project reuses would delete bytes the new delivery just
+# wrote — the DO namespace transfer is what makes that impossible, and it
+# only holds if the old worker no longer serves.
 # ---------------------------------------------------------------------------
 [[r2_buckets]]
 binding = "PDF_BUCKET"

@@ -425,8 +425,8 @@ bun run build
 | `FLATWRITE_RENDER_BASE_URL` | no | `https://flatwrite.creds.im/v1/render` | Override for self-hosted upstream. |
 | `FLATWRITE_ASSIST_BASE_URL` | no | `https://flatwrite.creds.im/v1/assist` | Override for the assist endpoint. |
 | `FLATWRITE_CREDS_KEY` | for PDF tools | `FLATWRITE_BILLING_API_KEY` | Caller `creds_live_…` key forwarded as Bearer to render/deliver for metered PDF tools. |
-| `FLATWRITE_DELIVER_URL` | no | `https://flatwrite.creds.im/v1/projects` | Deliver service URL. |
-| `FLATWRITE_RENDER_PDF_URL` | no | `https://flatwrite.creds.im/v1/render` | Render URL used by PDF tools. |
+| `FLATWRITE_DELIVER_URL` | no | `https://flatwrite.creds.im` | Deliver service ORIGIN — the PDF tools append `/v1/projects…` themselves, so an override must not carry a path. |
+| `FLATWRITE_RENDER_PDF_URL` | no | `http://127.0.0.1:8788` | Base URL of the PDF renderer (see `scripts/render-service.mjs`); it must serve `POST /layout` and `POST /render`. The tools append those paths — this is not the HTML render endpoint. |
 | `FLATWRITE_TRANSPORT` | no | `stdio` | Set to `streamable-http` for HTTP mode. |
 | `FLATWRITE_PORT` | no | `3000` | Bind port for HTTP mode. |
 
@@ -503,11 +503,16 @@ The endpoint is `http://localhost:3000/mcp`. In production, this runs at `https:
   "mcpServers": {
     "flatwrite-render": {
       "type": "streamable-http",
-      "url": "https://flatwrite.creds.im/mcp"
+      "url": "https://flatwrite.creds.im/mcp",
+      "headers": {
+        "Authorization": "Bearer creds_live_your_key"
+      }
     }
   }
 }
 ```
+
+The hosted Worker authenticates every call — without the Bearer header the connection fails before MCP initialization.
 
 ### Hermes config
 
@@ -516,11 +521,13 @@ mcpServers:
   flatwrite-render:
     type: streamable-http
     url: https://flatwrite.creds.im/mcp
+    headers:
+      Authorization: Bearer creds_live_your_key
 ```
 
 ### Browser callers
 
-Browser-based callers cannot use `X-Api-Key` (the Worker rejects it when an `Origin` header is present), and there is no anonymous token. flatwrite.md's own pages use the same-origin `/api/agent-render` and `/api/agent-assist` proxies, which attach the site's funded `creds_live_…` key server-side — `webmcp.js` and the assist panel handle this automatically. External browser MCP clients need their own creds.im key and must not send an `Origin` header the Worker trusts for auth (Origin is only used for CORS).
+Browser-based callers cannot use the metered API directly: every browser POST carries an `Origin` the Worker cannot distinguish from a cross-site one, creds-key responses deliberately carry no `Access-Control-Allow-Origin`, and there is no anonymous token. flatwrite.md's own pages use the same-origin `/api/agent-render` and `/api/agent-assist` proxies, which attach the site's funded `creds_live_…` key server-side — `webmcp.js` and the assist panel handle this automatically. External clients must connect server-side (the stdio server, or a non-browser HTTP client to `https://flatwrite.creds.im/mcp` with their own `creds_live_…` key) — there is no supported cross-origin browser flow.
 
 ---
 
@@ -736,6 +743,25 @@ Set the `API_KEY` secret on each Worker:
 ```bash
 bunx wrangler secret put API_KEY
 ```
+
+**The metered PDF tools have two more prerequisites, without which
+`open_project`/`render_pdf` fail even though `/mcp` initializes and
+authenticates fine:**
+
+1. **flatwrite-deliver must be deployed** — it owns `/v1/projects*` on
+   `flatwrite.creds.im`, which is where the tools' default `DELIVER_URL`
+   already points. Deploy `workers/flatwrite-deliver` first and in the
+   order its `wrangler.toml` documents (the Durable Object namespace
+   migration takes over from the legacy flatwrite-billing worker, which
+   must then be decommissioned).
+2. **`RENDER_PDF_URL` must point at a real PDF render service** — the
+   committed default is the loopback `http://127.0.0.1:8788`, correct
+   only for local development against `scripts/render-service.mjs`. A
+   hosted Worker reaching loopback answers `SERVICE_UNAVAILABLE` for
+   every `/layout` and `/render` call. Until the Browser Rendering
+   service exists in production (see `PLAN-agent-pdf.md`), the hosted
+   PDF tools cannot render — verify with a real `open_project`, not just
+   `/mcp` initialization.
 
 ### Deploying the main site (flatwrite.md apex + www)
 

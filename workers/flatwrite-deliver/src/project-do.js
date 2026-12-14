@@ -388,6 +388,12 @@ export class ProjectDO {
     return `projects/${projectId}/document.pdf`;
   }
 
+  /** The public artifact URL, when the deployment publishes one. */
+  artifactUrl(project) {
+    if (!this.env.PUBLIC_BASE_URL) return null;
+    return `${String(this.env.PUBLIC_BASE_URL).replace(/\/+$/, '')}/v1/projects/${encodeURIComponent(project.id)}/document.pdf`;
+  }
+
   /* ── HTTP surface (called by the worker, and by tests) ───────────── */
 
   async fetch(request) {
@@ -460,9 +466,14 @@ export class ProjectDO {
         code: 'INVALID_INPUT',
       });
     }
-    const callerAccountId = typeof body.accountId === 'string' && body.accountId.trim()
-      ? body.accountId.trim()
-      : undefined;
+    // Query first, body as fallback — the worker forwards tenancy on the
+    // query string so the capped body carries client bytes only; direct
+    // DO callers (tests) keep using the body field.
+    const queryAccount = new URL(request.url).searchParams.get('accountId');
+    const callerAccountId = namedAccountId(queryAccount)
+      || (typeof body.accountId === 'string' && body.accountId.trim()
+        ? body.accountId.trim()
+        : undefined);
 
     const existing = await this.load();
     if (existing) {
@@ -526,9 +537,7 @@ export class ProjectDO {
     // One canonical account id, trimmed once, used for the ledger
     // lookup, the stored project, and every later spend — a raw
     // " acct_x " must not gate against one ledger and spend from another.
-    const accountId = typeof body.accountId === 'string' && body.accountId.trim()
-      ? body.accountId.trim()
-      : 'anonymous';
+    const accountId = callerAccountId || 'anonymous';
 
     const now = Number.isFinite(Number(body.now)) ? Number(body.now) : Date.now();
     const ttlMs = Number.isFinite(Number(body.ttlMs)) ? Number(body.ttlMs) : undefined;
@@ -686,7 +695,29 @@ export class ProjectDO {
     // deliverable or backdate the bill.
     const now = Date.now();
     if (isExpired(project, now)) {
-      return jsonResponse(410, { error: 'project has expired', code: 'PROJECT_EXPIRED' });
+      // An outstanding delivery hold means a commit outcome is unknown,
+      // and the expiry alarm can still settle it into DELIVERED — a 410
+      // here would tell the caller their PAID delivery died. Resolve
+      // before answering: a settled hold falls through to the replay
+      // path below (the exact bytes recover the receipt read-only), a
+      // still-unknown outcome stays retryable, and only a cleared hold
+      // makes expiry an honest answer.
+      if (project.state === STATES.OPEN && project.deliveryHold) {
+        const resolution = await this.resolveDeliveryHold(project);
+        if (resolution.outcome === 'pending') {
+          await this.scheduleNextAlarm(project).catch(() => {});
+          return jsonResponse(503, {
+            error: 'delivery settlement is unresolved — retry the same delivery; it cannot be charged twice',
+            code: 'BILLING_UNAVAILABLE',
+          });
+        }
+        project = resolution.project;
+        if (project.state !== STATES.DELIVERED) {
+          return jsonResponse(410, { error: 'project has expired', code: 'PROJECT_EXPIRED' });
+        }
+      } else {
+        return jsonResponse(410, { error: 'project has expired', code: 'PROJECT_EXPIRED' });
+      }
     }
 
     // ── validate and measure the artifact FIRST ──────────────────────
@@ -904,9 +935,42 @@ export class ProjectDO {
           rate: { microsPerUnit: currentMicrosPerUnit, currency: project.rate.currency },
         };
       }
+    } else {
+      // Hold reuse: no fresh quote or budget gate — the reservation
+      // already covers exactly these units, and a quote outage must
+      // not block the settlement replay. The rate snapshot must not be
+      // refreshed either: the first commit may already have landed with
+      // only its response lost, and a card increase since then must not
+      // trip deliverProject's local guard before the wallet can return
+      // that settled duplicate. The commit still carries maxMicros, so
+      // a commit that never landed cannot overrun the budget.
+    }
 
-      // The worker injects the caller's creds_live_ key as billingKey.
-      const billingKey = typeof body.billingKey === 'string' ? body.billingKey : '';
+    // ── validate the billable transition BEFORE reserving or staging ──
+    // deliverProject is pure — its budget invariant and input validation
+    // cost nothing to run here, and running them here means a rejection
+    // fails cheaply: no wallet hold created, no bytes staged, nothing
+    // for terminal cleanup to sweep. Computed but NOT yet persisted:
+    // the wallet commit must still land before the project may read
+    // DELIVERED, or a failed commit would hand out a free PDF.
+    const result = deliverProject(project, {
+      now,
+      // A hold replay settles the revision the reservation was opened
+      // for — its recorded renderedAt, not whatever this retry claims.
+      // A new delivery takes the validated body value.
+      renderedAt: reusingHold
+        ? heldRenderedAt(hold)
+        : (Number.isFinite(Number(body.renderedAt)) ? Number(body.renderedAt) : undefined),
+    });
+
+    if (!reusingHold) {
+      // The worker injects the caller's creds_live_ key as billingKey —
+      // in a header so it never inflates the size-capped body; the body
+      // field remains as the fallback direct-DO callers (tests) use.
+      const headerKey = request.headers.get('X-Billing-Key');
+      const billingKey = typeof headerKey === 'string' && headerKey
+        ? headerKey
+        : (typeof body.billingKey === 'string' ? body.billingKey : '');
       if (!billingKey) {
         return jsonResponse(400, {
           error: 'deliver requires the caller billing key (billingKey)',
@@ -929,15 +993,11 @@ export class ProjectDO {
         },
       };
       await this.save(project);
-    } else {
-      // Hold reuse: no fresh quote or budget gate — the reservation
-      // already covers exactly these units, and a quote outage must
-      // not block the settlement replay. The rate snapshot must not be
-      // refreshed either: the first commit may already have landed with
-      // only its response lost, and a card increase since then must not
-      // trip deliverProject's local guard before the wallet can return
-      // that settled duplicate. The commit still carries maxMicros, so
-      // a commit that never landed cannot overrun the budget.
+      // Arm recovery NOW, before the byte staging below: while the hold
+      // stands unresolved the next deadline is 60s out, and an isolate
+      // death mid-upload must not leave the settlement waiting on the
+      // 24h expiry alarm. scheduleNextAlarm keeps any earlier deadline.
+      await this.scheduleNextAlarm(project).catch(() => {});
     }
 
     // ── the bytes ────────────────────────────────────────────────────
@@ -980,20 +1040,6 @@ export class ProjectDO {
       pdfMeta.stored = true;
       await this.state.storage.put(KEY_PDF, pdfMeta);
     }
-
-    // ── the billable transition ──────────────────────────────────────
-    // Computed (pure) but NOT yet persisted: the wallet commit must
-    // land before the project may read DELIVERED, or a failed commit
-    // would hand out a free PDF.
-    const result = deliverProject(project, {
-      now,
-      // A hold replay settles the revision the reservation was opened
-      // for — its recorded renderedAt, not whatever this retry claims.
-      // A new delivery takes the validated body value.
-      renderedAt: reusingHold
-        ? heldRenderedAt(hold)
-        : (Number.isFinite(Number(body.renderedAt)) ? Number(body.renderedAt) : undefined),
-    });
 
     // ── settle: commit the reservation at the actual units ───────────
     // Mark the commit as SUBMITTED before the RPC leaves: the marker
@@ -1209,6 +1255,25 @@ export class ProjectDO {
       event: getBillableEvent(project),
     };
     if (include === 'markdown') payload.markdown = project.markdown;
+    /* Settlement recovery is owner data too: a delivery whose commit
+     * outcome is still unknown is flagged so the caller waits instead
+     * of rerendering, and a DELIVERED project exposes its settled
+     * artifact — the recovery path for a caller whose delivery response
+     * was lost. The URL is the key-gated document route; the worker
+     * bakes a short-lived download token into it on the way out, the
+     * same as it does for delivery responses. */
+    if (project.deliveryHold) payload.settlementPending = true;
+    if (project.state === STATES.DELIVERED) {
+      const pdfMeta = await this.state.storage.get(KEY_PDF);
+      if (pdfMeta && pdfMeta.stored === true) {
+        payload.artifact = {
+          sha256: pdfMeta.sha256,
+          pageCount: pdfMeta.pageCount,
+          size: pdfMeta.size,
+          url: this.artifactUrl(project),
+        };
+      }
+    }
     return jsonResponse(200, payload);
   }
 

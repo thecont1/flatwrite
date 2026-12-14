@@ -49,7 +49,7 @@ After changing `openapi.yaml`:
 2. Diff `bruno/.openapi-import` against `bruno/flatwrite-api`.
 3. Port intentional operation/schema changes — `bruno:lint` fails until the collection covers every OpenAPI operation exactly once.
 4. Run `bun run bruno:lint`.
-5. With `FW_API_KEY` set to a `creds_live_…` key (or the operator key), run the relevant requests.
+5. With `FW_API_KEY` set to a funded `creds_live_…` key, run the relevant requests. The project routes (`/v1/projects…`) REQUIRE a creds key — the Deliver Worker rejects the operator key with `401` before the project handler — and delivery additionally needs a funded wallet. The operator key is only an alternative on the render/assist/extract surfaces that accept it.
 
 ## Secret handling
 

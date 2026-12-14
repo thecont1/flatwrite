@@ -474,7 +474,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/ProjectOpenResponse'
+                $ref: '#/components/schemas/ProjectReopenResponse'
         '201':
           description: Project opened
           content:
@@ -707,7 +707,7 @@ paths:
                   formula: { type: string }
                   breakdown: { type: object }
                   counts: { type: object }
-                  pageCountSource: { type: string, enum: [measured, estimated] }
+                  pageCountSource: { type: string, enum: [measured, estimated, paginated] }
                   rate: { $ref: '#/components/schemas/MoneyRate' }
                   estimate: { $ref: '#/components/schemas/MoneyQuote' }
         '400':
@@ -735,19 +735,24 @@ paths:
       summary: Deliver the PDF — the one billable event
       description: |
         Stores the rendered PDF and settles the project against the
-        caller's creds.im wallet: authorize → store → commit, all inside
-        one request. The charge is the wallet's own number from the rate
-        card, with the project budget passed as the wallet-side
-        `maxMicros` cap. A commit is idempotent on the reservation, so a
-        retried delivery cannot double-charge. A definitive commit
-        rejection releases the reservation, removes the stored bytes, and
-        leaves the project OPEN. A 503 instead means the outcome is
-        unknown: the bytes and reservation are kept and the caller should
-        retry the byte-identical delivery.
+        caller's creds.im wallet: validate → authorize → store → commit,
+        all inside one request. The charge is the wallet's own number
+        from the rate card, with the project budget passed as the
+        wallet-side `maxMicros` cap. A commit is idempotent on the
+        reservation, so a retried delivery cannot double-charge. A
+        definitive commit rejection releases the reservation, removes the
+        stored bytes, and leaves the project OPEN. A 503 instead means
+        the outcome is unknown: the bytes and reservation are kept while
+        the settlement resolves on the project's own schedule. Do not
+        re-render — retry the byte-identical delivery (or, on the MCP
+        surface, call `render_pdf` again); once resolved, a settled
+        delivery is recovered read-only and a released one retries
+        normally, and neither path charges twice.
 
         The body must carry the rendered PDF as base64 (`bytesBase64` —
         a complete, readable PDF: `%PDF-x.y` header, `%%EOF`/`startxref`
-        tail, and an uncompressed page tree), the document `markdown`
+        tail, and a page tree the server can count), the document
+        `markdown`
         actually rendered (re-priced if it differs from the opened
         revision), optional `style` overrides, and `renderedAt`. On
         success the response's `url` is a signed, expiring download link
@@ -1377,7 +1382,7 @@ components:
         rate: { $ref: '#/components/schemas/MoneyRate' }
         estimate: { $ref: '#/components/schemas/MoneyQuote' }
         budget: { type: object }
-        pageCountSource: { type: string, enum: [measured, estimated] }
+        pageCountSource: { type: string, enum: [measured, estimated, paginated] }
         units: { type: number }
         baseUnits: { type: number }
         counters: { type: object }
@@ -1387,6 +1392,12 @@ components:
         expiresAt: { type: integer, format: int64 }
         deliveredAt: { type: integer, format: int64, nullable: true }
         endedAt: { type: integer, format: int64, nullable: true }
+    ProjectReopenResponse:
+      type: object
+      required: [project, created]
+      properties:
+        project: { $ref: '#/components/schemas/ProjectSummary' }
+        created: { type: boolean, enum: [false], description: Always false — an idempotent re-open never creates or re-prices }
     ProjectOpenResponse:
       type: object
       required: [project, rate, estimate, budget]
@@ -1412,6 +1423,26 @@ components:
         pending: { type: object }
         event: { type: object, nullable: true, description: The billable event once delivered }
         markdown: { type: string, description: Present only with ?include=markdown for the owning account }
+        settlementPending:
+          type: boolean
+          description: >
+            Present and true only while a delivery commit outcome is unknown. The project
+            resolves the settlement on its own schedule — the caller must wait and retry
+            rather than re-render or re-deliver: once resolved, either the project is
+            DELIVERED (the artifact below is the recovery) or the hold was released and a
+            fresh delivery may proceed. The reservation cannot be charged twice.
+        artifact:
+          type: object
+          description: >
+            Present only when the project is DELIVERED — the settled artifact, so a caller
+            whose delivery response was lost recovers it without re-rendering or a second
+            charge. The URL carries a short-lived download token when the deployment signs
+            one; otherwise it is gated on the owner's creds key.
+          properties:
+            sha256: { type: string }
+            pageCount: { type: integer }
+            size: { type: integer }
+            url: { type: string, nullable: true }
     ProjectDeliverResponse:
       type: object
       required: [project, event, receipt]

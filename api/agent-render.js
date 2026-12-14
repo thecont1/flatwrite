@@ -44,6 +44,27 @@ function json(res, status, obj) {
   res.end(JSON.stringify(obj));
 }
 
+// A foreign web page can POST here with Content-Type: text/plain — a
+// "simple" request no CORS preflight ever blocks — and the response
+// being unreadable to it does not matter: the site's wallet is already
+// spent. Reject anything that is verifiably a cross-site browser call
+// BEFORE it costs rate-limit budget or money. Non-browser clients (the
+// Bruno collection, scripts) send neither Sec-Fetch-Site nor Origin and
+// pass, as documented; the site's own pages are same-origin and pass.
+function isCrossSiteBrowserRequest(req) {
+  const sfs = req.headers['sec-fetch-site'];
+  if (sfs) return String(sfs).trim().toLowerCase() === 'cross-site';
+  const origin = req.headers.origin;
+  if (origin) {
+    try {
+      return new URL(String(origin)).host !== String(req.headers.host || '');
+    } catch {
+      return true;
+    }
+  }
+  return false;
+}
+
 module.exports = async function handleAgentRender(req, res) {
   if (req.method !== 'POST') {
     return json(res, 405, { error: 'POST only' });
@@ -51,6 +72,10 @@ module.exports = async function handleAgentRender(req, res) {
 
   const credsKey = process.env.FLATWRITE_CREDS_KEY;
   if (!credsKey) return json(res, 500, { error: 'Server misconfigured' });
+
+  if (isCrossSiteBrowserRequest(req)) {
+    return json(res, 403, { error: 'Cross-site browser requests are not accepted' });
+  }
 
   const ip = getClientIp(req);
   const { allowed, remaining, resetMs } = limiter.check(ip);

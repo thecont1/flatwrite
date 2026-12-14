@@ -155,6 +155,13 @@ function requireBudgetAmount(value) {
   if (!Number.isFinite(amount) || amount < 0) {
     throw new ProjectError('INVALID_INPUT', 'budgetAmount must be a non-negative integer (minor units)');
   }
+  // The ledger carries micros, so the budget must SURVIVE conversion:
+  // a finite-but-huge input (1e305 passes the check above) multiplies
+  // into Infinity and poisons the project — later mutations, including
+  // the budget correction itself, then reject on the wallet-era guard.
+  if (!Number.isSafeInteger(amount * MICROS_PER_MINOR)) {
+    throw new ProjectError('INVALID_INPUT', 'budgetAmount is too large to represent in micro-USD');
+  }
   return amount;
 }
 
@@ -458,8 +465,13 @@ function recordPass(project, options) {
   // would take the running total past the budget is refused, the way a
   // cab stops when the card declines. There is no mid-ride
   // renegotiation — the caller raises the budget or delivers what it has.
-  if (project.budget.units !== null && units > project.budget.units) {
-    const priced = quoteMicros(units, project.rate.microsPerUnit, { currency: project.rate.currency });
+  // Admission is judged on the ROUNDED micro price — the amount the
+  // wallet would actually charge — not the raw derived unit cap: the two
+  // disagree by sub-micro rounding, and the unit comparison could refuse
+  // a total whose rounded price is exactly the budget, an error that
+  // would read "$0.01 exceeds a $0.01 budget".
+  const priced = quoteMicros(units, project.rate.microsPerUnit, { currency: project.rate.currency });
+  if (project.budget.units !== null && priced.micros > project.budget.micros) {
     throw new ProjectError(
       'BUDGET_EXCEEDED',
       `this pass would take the project to ${priced.formatted}, past its ${project.budget.formatted} budget; ` +

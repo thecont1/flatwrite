@@ -53,9 +53,12 @@ Two paths, dispatched by surface:
 - `X-Api-Key` — long-lived operator key, server-to-server only, unmetered.
   Rejected if the request carries an `Origin` header.
 
-There is no anonymous browser-token path: flatwrite.md's own pages reach
-the API through the same-origin `/api/agent-render` proxy, which holds
-the site's funded key server-side.
+There is no anonymous browser-token path. flatwrite.md's own pages reach
+the RENDER API through the same-origin `/api/agent-render` proxy, which
+holds the site's funded key server-side — that proxy forwards JSON to
+`/v1/render` only, so this repository provides no same-origin browser
+path for extraction; extraction in the browser is local (WASM), and the
+metered `/v1/extract` API is a server-to-server surface.
 
 ## CORS
 

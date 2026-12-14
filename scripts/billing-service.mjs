@@ -263,7 +263,12 @@ export function createBillingService(env = {}) {
 
   const binding = fakeNamespace(ProjectDO);
   const billing = fakeBilling({
-    BILLING_BALANCE_MICROS: env.BILLING_BALANCE_MICROS ?? process.env.FLATWRITE_BILLING_BALANCE_MICROS,
+    // Explicit factory override first, then either environment spelling
+    // — the harness's own name unprefixed, or the documented prefixed
+    // one. `??` keeps an explicit 0 distinct from "unset".
+    BILLING_BALANCE_MICROS: env.BILLING_BALANCE_MICROS
+      ?? process.env.BILLING_BALANCE_MICROS
+      ?? process.env.FLATWRITE_BILLING_BALANCE_MICROS,
   });
 
   /* Local configuration comes from the environment; the BILLING

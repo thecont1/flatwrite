@@ -18,8 +18,6 @@ const CORPUS_DIR = path.join(ROOT, 'test', 'fixtures', 'extract-corpus');
 const GOLDEN_DIR = path.join(ROOT, 'test', 'fixtures', 'extract-golden');
 const BASE = process.env.EXTRACT_BASE_URL || 'https://flatwrite.creds.im';
 const TIMEOUT_MS = 30_000;
-const RETRIES_AFTER_FIRST = 2;
-
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -34,23 +32,6 @@ async function fetchWithTimeout(url, options, timeoutMs = TIMEOUT_MS) {
   }
 }
 
-async function fetchWithRetries(label, url, options) {
-  let lastError;
-  for (let attempt = 0; attempt <= RETRIES_AFTER_FIRST; attempt += 1) {
-    try {
-      return await fetchWithTimeout(url, options);
-    } catch (error) {
-      lastError = error;
-      if (attempt < RETRIES_AFTER_FIRST) {
-        const waitMs = 1000 * (attempt + 1);
-        console.warn(`${label}: attempt ${attempt + 1} failed (${error.message}); retrying in ${waitMs}ms`);
-        await sleep(waitMs);
-      }
-    }
-  }
-  throw lastError;
-}
-
 const API_KEY = process.argv.includes('--api-key')
   ? process.argv[process.argv.indexOf('--api-key') + 1]
   : process.env.EXTRACT_API_KEY || '';
@@ -62,7 +43,13 @@ async function extractFile(filename, bytes) {
   for (let rateLimitRetries = 0; rateLimitRetries < 6; rateLimitRetries += 1) {
     const form = new FormData();
     form.append('file', new Blob([bytes]), filename);
-    const response = await fetchWithRetries(filename, `${BASE}/v1/extract`, {
+    // ONE attempt, no automatic network retry: /v1/extract is metered
+    // and has no request-level deduplication, so a retry after a lost
+    // response would authorize and commit a second time — paying again
+    // for a conversion the first attempt may already have settled. The
+    // per-file catch in main reports the failure instead. (The 429 retry
+    // below is safe: the worker rate-limits before any billing.)
+    const response = await fetchWithTimeout(`${BASE}/v1/extract`, {
       method: 'POST',
       headers: {
         // No Origin header: X-Api-Key is server-to-server only by design.
@@ -75,6 +62,13 @@ async function extractFile(filename, bytes) {
       console.warn(`[${filename}] extract rate limited; waiting 62s for the sliding window`);
       await sleep(62_000);
       continue;
+    }
+    // Auth and billing failures are environmental — a missing key or an
+    // empty wallet — not conversion behavior. Saving one as a golden
+    // fixture would poison the corpus: later runs skip the file even
+    // after the wallet is funded. Fail the capture instead.
+    if (response.status === 401 || response.status === 402 || response.status === 403) {
+      throw new Error(`[${filename}] credential/billing failure HTTP ${response.status}: ${text.slice(0, 200)}`);
     }
     let body;
     try {

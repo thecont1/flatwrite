@@ -448,9 +448,13 @@ async function main() {
             key: funded.plaintext,
             body: { id: projectId, markdown: '# Deliver check\n\nA short document.\n' },
         });
-        row('deliver open → 201 with estimate', openProject.status === 201
+        row('deliver open → 201 with estimate', (openProject.status === 201 || openProject.status === 200)
             && openProject.json && openProject.json.project && openProject.json.project.id === projectId
-            && openProject.json.estimate && typeof openProject.json.estimate.micros === 'number',
+            // A fresh open carries pricing at the top level; an idempotent
+            // re-open of the same OPEN project answers 200 with the pricing
+            // inside the project shape. Both are valid responses.
+            && (openProject.json.estimate || openProject.json.project.estimate)
+            && typeof (openProject.json.estimate || openProject.json.project.estimate).micros === 'number',
             `status=${openProject.status} body=${JSON.stringify(openProject.json).slice(0, 250)}`);
         const projectStatus = await req('GET', `${BASE_DELIVER}/v1/projects/${projectId}`, { key: funded.plaintext });
         row('deliver status → 200', projectStatus.status === 200,

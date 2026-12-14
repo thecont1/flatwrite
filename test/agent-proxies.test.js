@@ -139,3 +139,80 @@ for (const [name, path, limit] of [
     });
   });
 }
+
+for (const [name, path] of [
+  ["agent-render", "../api/agent-render.js"],
+  ["agent-assist", "../api/agent-assist.js"],
+]) {
+  describe(`api/${name} cross-site browser rejection`, () => {
+    // A foreign page can POST valid JSON as text/plain without any CORS
+    // preflight; the spend lands even though the page cannot read the
+    // response. Cross-site browser requests must die before the wallet
+    // is touched, while same-origin pages and non-browser clients (the
+    // Bruno collection, scripts — neither header present) pass.
+    async function upstreamCalls() {
+      let calls = 0;
+      globalThis.fetch = async () => {
+        calls += 1;
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      };
+      return () => calls;
+    }
+
+    test("Sec-Fetch-Site: cross-site is 403 and never reaches upstream", async () => {
+      const handler = loadProxy(path, {});
+      const getCalls = await upstreamCalls();
+      const res = mockRes();
+      await handler(mockReq({ headers: { "sec-fetch-site": "cross-site" } }), res);
+      expect(res._status).toBe(403);
+      expect(getCalls()).toBe(0);
+    });
+
+    test("a foreign Origin without fetch metadata is 403 and never reaches upstream", async () => {
+      const handler = loadProxy(path, {});
+      const getCalls = await upstreamCalls();
+      const res = mockRes();
+      await handler(mockReq({
+        headers: { origin: "https://evil.example", host: "flatwrite.md" },
+      }), res);
+      expect(res._status).toBe(403);
+      expect(getCalls()).toBe(0);
+    });
+
+    test("same-origin pages pass", async () => {
+      const handler = loadProxy(path, {});
+      const res = mockRes();
+      await handler(mockReq({
+        headers: {
+          origin: "https://flatwrite.md",
+          host: "flatwrite.md",
+          "sec-fetch-site": "same-origin",
+        },
+      }), res);
+      expect(res._status).toBe(200);
+    });
+
+    test("same-site sibling origin passes the fetch-metadata gate", async () => {
+      const handler = loadProxy(path, {});
+      const res = mockRes();
+      await handler(mockReq({
+        headers: {
+          origin: "https://www.flatwrite.md",
+          host: "flatwrite.md",
+          "sec-fetch-site": "same-site",
+        },
+      }), res);
+      expect(res._status).toBe(200);
+    });
+
+    test("non-browser clients sending neither header pass", async () => {
+      const handler = loadProxy(path, {});
+      const res = mockRes();
+      await handler(mockReq({ headers: { host: "flatwrite.md" } }), res);
+      expect(res._status).toBe(200);
+    });
+  });
+}

@@ -6289,7 +6289,12 @@
       throw { code: "BAD_RESPONSE", message: "Assist returned non-JSON (" + res.status + ")" };
     }
     if (!res.ok || !data.ok) {
-      var err = (data && data.error) || {};
+      var rawErr = data && data.error;
+      // Proxy and upstream errors disagree in shape: the assist envelope
+      // nests { code, message, retryable } while some hops return a bare
+      // string. Normalize rather than losing the rate-limit message and
+      // the retry affordance behind a generic ASSIST_FAILED.
+      var err = typeof rawErr === "string" ? { message: rawErr } : (rawErr || {});
       throw {
         code: err.code || "ASSIST_FAILED",
         message: err.message || ("Assist failed (" + res.status + ")"),

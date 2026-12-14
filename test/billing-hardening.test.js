@@ -310,6 +310,50 @@ describe("delivery ordering and validation", () => {
     expect(billing.calls.commit).toHaveLength(1);
   });
 
+  test("the status of a DELIVERED project carries its artifact for recovery, signed like a delivery", async () => {
+    const billing = fakeBilling();
+    const { call } = await httpHarness({
+      BILLING: billing,
+      DOWNLOAD_TOKEN_SECRET: "status-secret",
+      PUBLIC_BASE_URL: "https://flatwrite.creds.im",
+    });
+    await openProject(call, "rec_status");
+    expect((await deliver(call, "rec_status")).status).toBe(200);
+
+    const status = await call("/v1/projects/rec_status", { headers: CREDS_HEADERS });
+    expect(status.status).toBe(200);
+    const body = await status.json();
+    expect(body.artifact).toBeTruthy();
+    expect(body.artifact.pageCount).toBe(1);
+    expect(typeof body.artifact.sha256).toBe("string");
+    // The recovery URL is openable, not degraded to the key-gated form —
+    // the same fresh download token a delivery response bakes in.
+    expect(body.artifact.url).toContain("/document.pdf");
+    expect(body.artifact.url).toContain("token=");
+    expect(body.artifact.url).toContain("expires=");
+    expect(body.event).toBeTruthy();
+    expect(body.settlementPending).toBeUndefined();
+  });
+
+  test("the status flags a pending settlement so the caller waits instead of rerendering", async () => {
+    const billing = fakeBilling();
+    const realCommit = billing.commit.bind(billing);
+    billing.commit = async (...args) => {
+      await realCommit(...args);
+      throw new Error("rpc down");
+    };
+    const { call } = await httpHarness({ BILLING: billing });
+    await openProject(call, "rec_pending");
+    expect((await deliver(call, "rec_pending")).status).toBe(503);
+
+    const status = await call("/v1/projects/rec_pending", { headers: CREDS_HEADERS });
+    expect(status.status).toBe(200);
+    const body = await status.json();
+    expect(body.settlementPending).toBe(true);
+    expect(body.artifact).toBeUndefined();
+    expect(body.event).toBe(null);
+  });
+
   test("public project mutations ignore caller-supplied clock controls", async () => {
     const { call } = await httpHarness();
     const before = Date.now();
@@ -727,6 +771,70 @@ describe("crash-safe settlement", () => {
     expect(billing.calls.release).toHaveLength(0);
   });
 
+  test("a commit success without chargedMicros is unknown, never a fabricated receipt", async () => {
+    // The wallet contract always carries chargedMicros on success, so a
+    // bare { ok: true } is a malformed response — ambiguous by the same
+    // rule as a 5xx. Treating it as definitive would record the LOCAL
+    // estimate as the receipt, fabricating a charge the wallet never
+    // confirmed. The delivery must hold and retry the same reservation;
+    // when the substantiated duplicate arrives it settles exactly once.
+    const billing = fakeBilling();
+    const realCommit = billing.commit.bind(billing);
+    let obscureOnce = true;
+    billing.commit = async (reservationId, accountId, request) => {
+      const result = await realCommit(reservationId, accountId, request);
+      if (obscureOnce) {
+        obscureOnce = false;
+        return { ok: true };
+      }
+      return result;
+    };
+    const { call, env } = await httpHarness({ BILLING: billing });
+    await openProject(call, "amb_phantom");
+
+    const first = await deliver(call, "amb_phantom");
+    expect(first.status).toBe(503);
+    expect(env.PDF_BUCKET.objects.size).toBe(1);
+    expect(billing.calls.release).toHaveLength(0);
+    const held = await env.PROJECT_DO.instances.get("amb_phantom").load();
+    expect(held.deliveryHold).toBeTruthy();
+    expect(held.state).toBe("OPEN");
+
+    const retry = await deliver(call, "amb_phantom");
+    expect(retry.status).toBe(200);
+    const body = await retry.json();
+    expect(body.receipt.micros).toBe(MICROS_PER_UNIT);
+    expect(body.receipt.duplicate).toBe(true);
+    expect(billing.calls.commit).toHaveLength(2);
+    expect(billing.calls.release).toHaveLength(0);
+  });
+
+  test("a non-integer or negative chargedMicros is likewise not a substantiated charge", async () => {
+    for (const bad of [399.5, -1, "500", null]) {
+      const billing = fakeBilling();
+      const realCommit = billing.commit.bind(billing);
+      let obscureOnce = true;
+      billing.commit = async (reservationId, accountId, request) => {
+        const result = await realCommit(reservationId, accountId, request);
+        if (obscureOnce) {
+          obscureOnce = false;
+          return { ok: true, chargedMicros: bad };
+        }
+        return result;
+      };
+      const { call } = await httpHarness({ BILLING: billing });
+      await openProject(call, `amb_bad_${String(bad)}`.replace(/[^a-zA-Z0-9_]/g, ""));
+
+      const first = await deliver(call, `amb_bad_${String(bad)}`.replace(/[^a-zA-Z0-9_]/g, ""));
+      expect(first.status).toBe(503);
+      expect(billing.calls.release).toHaveLength(0);
+
+      const retry = await deliver(call, `amb_bad_${String(bad)}`.replace(/[^a-zA-Z0-9_]/g, ""));
+      expect(retry.status).toBe(200);
+      expect((await retry.json()).receipt.micros).toBe(MICROS_PER_UNIT);
+    }
+  });
+
   test("a committed retry survives a post-commit rate-card move", async () => {
     let quoteRate = MICROS_PER_UNIT;
     let commitRate = MICROS_PER_UNIT;
@@ -995,6 +1103,93 @@ describe("crash-safe settlement", () => {
     expect(billing.calls.release).toHaveLength(1);
     expect(billing.calls.release[0].reservationId).toBe("res_unsubmitted");
     expect(env.PDF_BUCKET.objects.has(key)).toBe(false);
+  });
+
+  test("an expired retry RESOLVES the held commit instead of answering 410 for a paid delivery", async () => {
+    // The commit debits wallet-side and the response is lost, then the
+    // project outlives its TTL before the client retries. A blanket 410
+    // would tell the caller their paid delivery died while the expiry
+    // alarm was still going to settle it — so the delivery path must
+    // resolve the hold first: the settled charge completes the delivery
+    // and the exact replay recovers its receipt.
+    const billing = fakeBilling();
+    const realCommit = billing.commit.bind(billing);
+    let failCommits = true;
+    billing.commit = async (reservationId, accountId, request) => {
+      const result = await realCommit(reservationId, accountId, request);
+      if (failCommits) throw new Error("rpc down");
+      return result;
+    };
+    const { call, env } = await httpHarness({ BILLING: billing });
+    await openProject(call, "exp_held");
+    expect((await deliver(call, "exp_held")).status).toBe(503);
+
+    // Outlive the TTL with the hold still outstanding.
+    const instance = env.PROJECT_DO.instances.get("exp_held");
+    const stored = await instance.state.storage.get("project");
+    await instance.state.storage.put("project", { ...stored, expiresAt: Date.now() - 1000 });
+
+    // The outage ends; the resolution replay dedups the settled charge.
+    failCommits = false;
+    const retry = await deliver(call, "exp_held");
+    expect(retry.status).toBe(200);
+    const body = await retry.json();
+    expect(body.receipt.duplicate).toBe(true);
+    expect(body.receipt.micros).toBe(MICROS_PER_UNIT);
+    expect(env.PDF_BUCKET.objects.size).toBe(1);
+    expect(billing.calls.release).toHaveLength(0);
+  });
+
+  test("an expired retry with a still-unknown outcome stays retryable, never 410", async () => {
+    const billing = fakeBilling();
+    const realCommit = billing.commit.bind(billing);
+    billing.commit = async (...args) => {
+      await realCommit(...args);
+      throw new Error("rpc down");
+    };
+    const { call, env } = await httpHarness({ BILLING: billing });
+    await openProject(call, "exp_pending");
+    expect((await deliver(call, "exp_pending")).status).toBe(503);
+
+    const instance = env.PROJECT_DO.instances.get("exp_pending");
+    const stored = await instance.state.storage.get("project");
+    await instance.state.storage.put("project", { ...stored, expiresAt: Date.now() - 1000 });
+
+    const retry = await deliver(call, "exp_pending");
+    expect(retry.status).toBe(503);
+    expect((await retry.json()).code).toBe("BILLING_UNAVAILABLE");
+    // Everything is kept: the bytes, the reservation, the hold.
+    expect(env.PDF_BUCKET.objects.size).toBe(1);
+    expect(billing.calls.release).toHaveLength(0);
+    const held = await instance.load();
+    expect(held.deliveryHold).toBeTruthy();
+    expect(held.state).toBe("OPEN");
+  });
+
+  test("an expired retry answers an honest 410 once the hold clears unsettled", async () => {
+    // Nothing landed wallet-side (transport died before the RPC), and
+    // the replay is definitively rejected — only THEN is expiry the
+    // truth: no charge exists, the reservation is released, the bytes
+    // are purged.
+    const billing = fakeBilling();
+    let first = true;
+    billing.commit = async () => {
+      if (first) { first = false; throw new Error("rpc down"); }
+      return { ok: false, status: 402, code: "budget_exceeded" };
+    };
+    const { call, env } = await httpHarness({ BILLING: billing });
+    await openProject(call, "exp_cleared");
+    expect((await deliver(call, "exp_cleared")).status).toBe(503);
+
+    const instance = env.PROJECT_DO.instances.get("exp_cleared");
+    const stored = await instance.state.storage.get("project");
+    await instance.state.storage.put("project", { ...stored, expiresAt: Date.now() - 1000 });
+
+    const retry = await deliver(call, "exp_cleared");
+    expect(retry.status).toBe(410);
+    expect((await retry.json()).code).toBe("PROJECT_EXPIRED");
+    expect(billing.calls.release).toHaveLength(1);
+    expect(env.PDF_BUCKET.objects.size).toBe(0);
   });
 });
 

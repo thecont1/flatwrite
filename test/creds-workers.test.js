@@ -271,6 +271,55 @@ describe("render worker — creds.im metering", () => {
     expect(billing.calls.release).toHaveLength(1);
   });
 
+  test("upstream 200 with a dropped body → release, no commit — nobody pays for a render they never got", async () => {
+    fetchHandler = async (url) => {
+      if (url === "https://flatwrite.md/api/render") {
+        // Headers arrive fine; the body read fails mid-stream — exactly
+        // the truncated-response case. Committing on the status alone
+        // would charge for a render the caller never receives.
+        const stream = new ReadableStream({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode('{"head":'));
+            controller.error(new Error("socket closed mid-body"));
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+    };
+    const billing = fakeBilling();
+    const worker = await loadWorker();
+    const resp = await worker.fetch(renderReq(CREDS_HEADERS), env(billing));
+    expect(resp.status).toBe(502);
+    expect(billing.calls.authorize).toHaveLength(1);
+    expect(billing.calls.commit).toHaveLength(0);
+    expect(billing.calls.release).toHaveLength(1);
+  });
+
+  test("upstream 200 with an unparseable body → release, no commit", async () => {
+    fetchHandler = async (url) => {
+      if (url === "https://flatwrite.md/api/render") {
+        return new Response("<html>not json at all</html>", { status: 200 });
+      }
+    };
+    const billing = fakeBilling();
+    const worker = await loadWorker();
+    const resp = await worker.fetch(renderReq(CREDS_HEADERS), env(billing));
+    expect(billing.calls.commit).toHaveLength(0);
+    expect(billing.calls.release).toHaveLength(1);
+  });
+
+  test("upstream 200 with a deliverable body still commits exactly once", async () => {
+    const billing = fakeBilling();
+    const worker = await loadWorker();
+    const resp = await worker.fetch(renderReq(CREDS_HEADERS), env(billing));
+    expect(resp.status).toBe(200);
+    expect(billing.calls.commit).toHaveLength(1);
+    expect(billing.calls.release).toHaveLength(0);
+  });
+
   test("definitive commit rejection → release + billing error, rendered result not delivered", async () => {
     const billing = fakeBilling({
       commit: async () => ({ ok: false, status: 404, code: "unknown_reservation" }),

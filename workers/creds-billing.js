@@ -152,7 +152,15 @@ export async function authorizeOp(env, presentedKey, op, quantity) {
  */
 export function isCommitOutcomeUnknown(result) {
   if (result == null) return true;
-  if (result.ok === true) return false;
+  if (result.ok === true) {
+    // A success that cannot substantiate its charge is not definitive:
+    // the wallet contract always carries chargedMicros, so a missing or
+    // malformed one means the response itself cannot be trusted — the
+    // same ambiguity rule as a 5xx. Recording a locally estimated amount
+    // instead would fabricate a receipt the wallet never confirmed.
+    const micros = result.chargedMicros;
+    return !(typeof micros === 'number' && Number.isSafeInteger(micros) && micros >= 0);
+  }
   const status = Number(result.status);
   return ![400, 401, 402, 403, 404].includes(status);
 }

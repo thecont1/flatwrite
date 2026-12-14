@@ -373,13 +373,44 @@ async function handleRender(req, env, opts = {}) {
     }, cors);
   }
 
-  // Settle the hold: commit on a successful render, release on any
-  // failure. settleOp retries an UNKNOWN commit outcome on the same
-  // reservation (commits dedup on reservationId); only a definitive
-  // rejection releases the hold — a null outcome may have settled,
-  // and the rendered result is never delivered unbilled either way.
+  // Read the body BEFORE any settlement decision: the render is only
+  // deliverable once its bytes are fully in hand. A connection that
+  // dies after the headers — or a success status carrying an unreadable
+  // or unparseable body — means the caller receives nothing, so the
+  // hold must be RELEASED, never committed: nobody pays for a render
+  // they did not get. (The upstream work itself is not metered to the
+  // caller; only a delivered result is.)
+  let rawText;
+  try {
+    rawText = await upstream.text();
+  } catch (e) {
+    if (hold) await releaseHold(env, hold);
+    return jsonResponse(502, {
+      error: 'Upstream render service dropped the response body',
+      code: 'UPSTREAM_UNREACHABLE',
+      detail: e.message,
+    }, cors);
+  }
+
+  const forwardedHeaders = pickForwardedHeaders(upstream);
+
+  // Try to parse upstream as JSON (success body or structured error)
+  let parsed;
+  let parseFailed = false;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    parseFailed = true;
+  }
+
+  // Settle the hold: commit only on a successful AND deliverable render,
+  // release on any failure. settleOp retries an UNKNOWN commit outcome
+  // on the same reservation (commits dedup on reservationId); only a
+  // definitive rejection releases the hold — a null outcome may have
+  // settled, and the rendered result is never delivered unbilled either
+  // way.
   if (hold) {
-    if (upstream.ok) {
+    if (upstream.ok && !parseFailed) {
       const committed = await settleOp(env, hold, 'render', 1);
       if (committed === null) {
         return billingErrorResponse(toBillingError(committed), cors);
@@ -393,14 +424,7 @@ async function handleRender(req, env, opts = {}) {
     }
   }
 
-  const forwardedHeaders = pickForwardedHeaders(upstream);
-
-  // Try to parse upstream as JSON (success body or structured error)
-  let parsed;
-  const rawText = await upstream.text();
-  try {
-    parsed = JSON.parse(rawText);
-  } catch {
+  if (parseFailed) {
     return jsonResponse(
       upstream.status || 500,
       {

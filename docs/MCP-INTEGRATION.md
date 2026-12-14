@@ -15,6 +15,8 @@ This document describes the Model Context Protocol (MCP) server integrations ava
 - `FLATWRITE_CREDS_KEY` - caller `creds_live_…` key forwarded to the deliver service for metered PDF tools (falls back to `FLATWRITE_BILLING_API_KEY`)
 - `FLATWRITE_RENDER_BASE_URL` / `FLATWRITE_ASSIST_BASE_URL` / `FLATWRITE_DELIVER_URL` / `FLATWRITE_RENDER_PDF_URL` - optional endpoint overrides
 
+**The metered PDF tools also need a running PDF renderer.** `FLATWRITE_RENDER_PDF_URL` defaults to the loopback `http://127.0.0.1:8788` — the base URL of a service exposing `POST /layout` and `POST /render` (start one with `bun scripts/render-service.mjs` from this repo). Valid keys alone are not enough: without a renderer at that address, `open_project` and every layout check fail even though the server connects and authenticates fine. The public HTML render endpoint (`/v1/render`) is NOT a substitute — it serves a different pipeline. On a remote/hosted deployment, point `FLATWRITE_RENDER_PDF_URL` at the deployed render service.
+
 **Available Tools**:
 - `render_markdown` - Render markdown to FlatWrite-styled HTML
 - `render_markdown_from_url` - Fetch markdown from a URL and render it
