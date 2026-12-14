@@ -10,6 +10,10 @@ compatibility_date = "2026-06-24"
 # ---------------------------------------------------------------------------
 routes = [
   { pattern = "flatwrite.creds.im/v1/projects*", zone_name = "creds.im" },
+  # /health is outside /v1/projects* and needs its own pattern — without
+  # it the anonymous health endpoint the worker implements is unreachable
+  # in production and deploy verification has no unauthenticated probe.
+  { pattern = "flatwrite.creds.im/health", zone_name = "creds.im" },
 ]
 
 # ---------------------------------------------------------------------------

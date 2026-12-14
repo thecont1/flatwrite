@@ -702,6 +702,10 @@ This means **adding a new tool is a single edit in `mcpShared.ts`** — the mani
 
 ## 14. Build & deployment
 
+> **For the production cutover** — order, secrets inventory, verification
+> gates, legacy cleanup and rotation — use `docs/DEPLOYMENT.md`. This
+> section covers the development-facing build mechanics.
+
 ### Building the MCP server and generating manifests
 
 ```bash
