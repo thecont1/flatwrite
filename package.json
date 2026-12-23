@@ -36,7 +36,7 @@
     "dompurify": "3.5.0",
     "marked": "14.1.4",
     "pdf-lib": "^1.17.1",
-    "sanitize-html": "^2.18.0",
+    "sanitize-html": "^2.18.2",
     "spectrum-ts": "^5.2.0",
     "tesseract.js": "7.0.0",
     "tesseract.js-core": "7.0.0"
