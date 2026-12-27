@@ -233,6 +233,7 @@ describe("api/fetch-document.js", () => {
     mockSimpleDocumentFetch({ headers: { "content-type": "text/html; charset=utf-8" }, body: "<html></html>" });
     const res = await invoke({ url: "https://example.com/page" });
     expect(res._status).toBe(415);
+    expect(res._body.code).toBe("HTML_PAGE");
     expect(res._body.error).toBe("This URL points to an HTML page. Only document files (PDF, DOCX, PPTX, XLSX, etc.) can be imported locally with AnyDoc.");
   });
 
