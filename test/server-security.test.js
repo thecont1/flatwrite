@@ -232,6 +232,39 @@ describe("/api/s stub gating (FW_STUB_SHARES + NODE_ENV)", () => {
   });
 });
 
+describe("SPA fallback and API containment", () => {
+  test("deep link path serves the SPA", async () => {
+    const res = await fetch(`${BASE}/example.com/article/123?x=1`);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toContain("text/html");
+    const body = await res.text();
+    expect(body).toContain("FlatWrite");
+  });
+
+  test("HEAD deep link serves headers without a body", async () => {
+    const res = await fetch(`${BASE}/example.com/article`, { method: "HEAD" });
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toContain("text/html");
+    expect(await res.text()).toBe("");
+  });
+
+  test("unknown /api and /api/* paths return JSON 404", async () => {
+    for (const path of ["/api", "/api/definitely-missing", "/api/sx"]) {
+      const res = await fetch(`${BASE}${path}`);
+      expect(res.status).toBe(404);
+      expect(res.headers.get("content-type")).toContain("application/json");
+      expect(await res.json()).toEqual({ error: "not_found" });
+    }
+  });
+
+  test("encoded traversal cannot escape public/", async () => {
+    const res = await fetch(`${BASE}/..%2F..%2Fetc%2Fpasswd`);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toContain("text/html");
+    expect(await res.text()).not.toContain("root:x:0:0");
+  });
+});
+
 describe("/api/s source hardening", () => {
   /* Static checks on public/server.js source so a future refactor
      can't silently remove the allowlist or exact-path match. */
