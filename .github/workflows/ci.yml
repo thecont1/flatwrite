@@ -44,3 +44,22 @@ jobs:
         env:
           FW_E2E_PORT: '4173'
         run: bunx playwright test test/e2e/pdf-pipeline.spec.js
+
+  webpage-import-e2e:
+    name: Webpage import e2e
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+      - name: Install Chromium for Playwright
+        run: bunx playwright install --with-deps chromium
+      - name: Run webpage-import + URL-import + security specs
+        # All upstream fetches are route-mocked; no live third-party
+        # network dependence. Kept separate from the PDF pipeline job so
+        # failures signal distinctly.
+        env:
+          FW_E2E_PORT: '4173'
+        run: bunx playwright test test/e2e/webpage-import.spec.js test/e2e/import-url.spec.js test/e2e/security.spec.js
