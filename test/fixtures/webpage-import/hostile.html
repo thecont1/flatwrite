@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Hostile Fixture</title>
+<meta http-equiv="refresh" content="0;url=https://evil.example/steal">
+<script>window.__pwned = true;</script>
+</head>
+<body onload="window.__loaded = true">
+<main>
+<article>
+<h1>Hostile fixture</h1>
+<p onclick="window.__clicked = true">Visible prose survives cleanup while event handlers do not.</p>
+<a href="javascript:alert(1)">Bad scheme</a>
+<a href="JaVaScRiPt:alert(2)">Obfuscated scheme</a>
+<a href="&#106;avascript:alert(3)">Entity scheme</a>
+<a href=" data:text/html,<script>alert(4)</script>">Data link</a>
+<a href="https://safe.example/path?q=1&amp;x=2">Safe link</a>
+<img src="data:image/svg+xml;base64,PHN2ZyBvbmxvYWQ9YWxlcnQoNSk+" alt="Tracking pixel" onerror="window.__img = true">
+<svg onload="window.__svg = true"><circle r="1"/></svg>
+<iframe src="https://evil.example/frame"></iframe>
+<p>Enough remaining text keeps the article extractable after hostile nodes are removed.</p>
+</article>
+</main>
+</body>
+</html>

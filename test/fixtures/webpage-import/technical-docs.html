@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Technical Docs Fixture</title></head>
+<body>
+<main>
+<article>
+<h1>Technical documentation fixture</h1>
+<p>Prose contains an entity-encoded example: &lt;div class="example"&gt; stays text.</p>
+<p>Inline code <code>const x = &lt;Tag /&gt;;</code> and a <a href="/docs/api">relative API link</a>.</p>
+<pre><code class="language-jsx">function App() {
+  return &lt;main&gt;&lt;h1&gt;Hello&lt;/h1&gt;&lt;/main&gt;;
+}</code></pre>
+<pre><code>    indented code
+    keeps leading spaces
+      nested indent</code></pre>
+<div class="highlight"><pre><span class="line"><span class="ln">1</span> const answer = 42;</span>
+<span class="line"><span class="ln">2</span> export default answer;</span></pre></div>
+<button class="copy-button" aria-label="Copy code">Copy</button>
+<table>
+  <thead><tr><th>API</th><th>Result</th><th>Notes</th></tr></thead>
+  <tbody>
+    <tr><td rowspan="2">read()</td><td>ok</td><td>first row</td></tr>
+    <tr><td>ok</td><td>spanned continuation</td></tr>
+    <tr><td colspan="2">write()</td><td>spans two columns</td></tr>
+  </tbody>
+</table>
+<p>Final paragraph keeps the fixture article-shaped for extraction tests.</p>
+</article>
+</main>
+</body>
+</html>

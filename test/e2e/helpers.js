@@ -6,6 +6,49 @@ const SYNTHETIC = fs.readFileSync(path.join(ROOT, 'test/fixtures/pagination.md')
 const IMPORT_CSV = fs.readFileSync(path.join(ROOT, 'test/fixtures/extract-corpus/csv.csv'));
 const IMPORT_SOURCE_URL = 'https://example.com/download';
 const IMPORT_FILENAME = 'csv.csv';
+const WEBPAGE_FIXTURE_DIR = path.join(ROOT, 'test/fixtures/webpage-import');
+
+function webpageFixture(name) {
+  return fs.readFileSync(path.join(WEBPAGE_FIXTURE_DIR, name));
+}
+
+/* Mirrors the /api/fetch-webpage success contract: raw octet-stream body plus
+   the X-Flatwrite-* metadata headers the browser converter consumes. Error
+   responses use the same { ok:false, code, error } JSON shape as the real
+   endpoint so client-side machine-code mapping stays under test. */
+function fulfillFetchWebpage(route, {
+  status = 200,
+  body,
+  sourceUrl,
+  sourceContentType = 'text/html; charset=utf-8',
+  kind = 'html',
+  code,
+  error,
+  retryAfter,
+} = {}) {
+  if (status !== 200) {
+    const payload = { ok: false, code: code || 'UPSTREAM_ERROR', error: error || 'Could not fetch the URL.' };
+    if (retryAfter) payload.retryAfter = retryAfter;
+    return route.fulfill({
+      status,
+      contentType: 'application/json',
+      body: JSON.stringify(payload),
+    });
+  }
+  return route.fulfill({
+    status: 200,
+    contentType: 'application/octet-stream',
+    headers: {
+      'X-Flatwrite-Source-Url': sourceUrl,
+      'X-Flatwrite-Source-Content-Type': sourceContentType,
+      'X-Flatwrite-Webpage-Kind': kind,
+      'X-Flatwrite-Upstream-Status': '200',
+      'X-Flatwrite-Redirect-Count': '0',
+      'Cache-Control': 'no-store',
+    },
+    body,
+  });
+}
 
 function fulfillFetchDocument(route, { status = 200, body = IMPORT_CSV, sourceUrl = IMPORT_SOURCE_URL } = {}) {
   if (status !== 200) {
@@ -215,7 +258,10 @@ module.exports = {
   IMPORT_CSV,
   IMPORT_FILENAME,
   IMPORT_SOURCE_URL,
+  WEBPAGE_FIXTURE_DIR,
   fulfillFetchDocument,
+  fulfillFetchWebpage,
+  webpageFixture,
   loadFixture,
   paginatedPageCount,
   printedPageCount,

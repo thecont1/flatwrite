@@ -1,0 +1,12 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Fixture App</title></head>
+<body>
+<div id="root"><h1>Loading fixture…</h1><p>One short visible string before JavaScript renders the application.</p></div>
+<script>
+  const state = { ready: false };
+  document.getElementById('root').innerHTML = '<main><article><h1>Rendered later</h1><p>' + 'dynamic content '.repeat(500) + '</p></article></main>';
+  state.ready = true;
+</script>
+</body>
+</html>
