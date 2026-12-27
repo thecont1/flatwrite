@@ -4,7 +4,24 @@
     "pdfInspector": "1.26.1",
     "tesseract": "7.0.0",
     "tesseractCore": "7.0.0",
-    "eng": "1.0.0"
+    "eng": "1.0.0",
+    "readability": "0.6.0",
+    "turndown": "7.2.5",
+    "turndownPluginGfm": "1.0.2"
+  },
+  "webpageImport": {
+    "readability": {
+      "dir": "vendor/readability-0.6.0",
+      "script": "vendor/readability-0.6.0/Readability.js"
+    },
+    "turndown": {
+      "dir": "vendor/turndown-7.2.5",
+      "script": "vendor/turndown-7.2.5/turndown.js"
+    },
+    "turndownPluginGfm": {
+      "dir": "vendor/turndown-plugin-gfm-1.0.2",
+      "script": "vendor/turndown-plugin-gfm-1.0.2/turndown-plugin-gfm.js"
+    }
   },
   "anydoc": {
     "dir": "vendor/anydoc-0.2.4",
