@@ -13,8 +13,9 @@
     "directory": "public",
     "binding": "ASSETS",
     // SPA fallback: unknown paths serve /index.html with 200 (navigation
-    // requests), matching the Vercel deployment's `/* /index.html 200`
-    // proxy rule from public/_redirects.
+    // requests), matching the Vercel deployment's catch-all rewrite in
+    // vercel.json. public/_redirects only carries the .well-known
+    // passthroughs — it has no SPA rule.
     "not_found_handling": "single-page-application",
     // Only API paths invoke the Worker; every other request is served
     // directly by the static assets layer (with _redirects/_headers
@@ -29,6 +30,11 @@
   //   DUSTEBIN_BASE_URL    — paste bin base URL for /api/share + /api/s
   //   FLATWRITE_CREDS_KEY  — funded creds_live_ key for /api/agent-render
   //                        and /api/agent-assist (same as Vercel)
+  //   WEBPAGE_IMPORT_ENABLED=0 — kill switch: /api/fetch-webpage returns
+  //                        503 DISABLED (optional; default enabled)
+  //   FLATWRITE_PUBLIC_HOST — extra hostname treated as a self-target for
+  //                        /api/fetch-webpage (optional; flatwrite.md and
+  //                        the request Host are always self-targets)
   // Conversion is browser-local or in-process in the extract Worker; no
   // upstream extract-service secrets are used here.
   "compatibility_flags": [

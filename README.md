@@ -9,7 +9,7 @@ FlatWrite turns markdown and common documents into polished pages you can edit, 
 - **Write markdown** in a clean editor with a formatting toolbar.
 - **Convert documents to markdown** in your browser: PDF, Word, PowerPoint, Excel, CSV, OpenDocument, RTF, and EPUB files.
 - **Extract text from images** with on-device OCR.
-- **Import from a URL** when the document is already on the web.
+- **Import from a URL** when the document is already on the web — paste any public URL into **Load**, or prefix a page URL with `flatwrite.md/` (for example `flatwrite.md/example.com/article`) to open it straight in the editor.
 - **Edit, View, and Read** — write in Edit, style and paginate in View, then focus on the finished document in Read.
 - **Tidy tables** before printing: sort, hide, move, add, and edit rows or columns.
 - **Style the document** with eight bundled fonts plus size, weight, line-spacing, page-size, orientation, margin, column, footer, and zoom controls.
@@ -19,7 +19,7 @@ FlatWrite turns markdown and common documents into polished pages you can edit, 
 
 ## Privacy
 
-Local files are converted in your browser; their bytes do not leave your device. URL imports may be fetched through FlatWrite's server, but conversion still happens in your browser and the fetched document is not stored.
+Local files are converted in your browser; their bytes do not leave your device. URL imports are fetched through FlatWrite's server — use them only for publicly accessible pages, and avoid URLs containing private tokens or temporary signatures — but conversion still happens in your browser and the fetched page is not stored.
 
 Sharing is the deliberate exception: the markdown and style settings are sent to the paste service FlatWrite uses so the link can be opened elsewhere. Shared links may expire, so do not treat them as private or permanent storage.
 

@@ -1088,6 +1088,140 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/FetchDocumentErrorResponse'
+  /api/fetch-webpage:
+    post:
+      operationId: fetchWebpage
+      tags: [extract]
+      summary: Fetch a webpage URL for browser-local Markdown conversion
+      description: |
+        Fetches a public webpage URL server-side and returns the raw HTML (or
+        Markdown) bytes. The server does not convert the page; the browser runs
+        Readability + Turndown locally after downloading the response. This is
+        the byte-fetch half of webpage import; HTML pages that fail extraction
+        are reported client-side, not by this endpoint.
+
+        The initial URL and every redirect hop are validated against SSRF
+        rules: `http`/`https` only, no credentials in the URL, no localhost,
+        and no RFC1918, loopback, link-local, CGNAT, IPv6 ULA, multicast,
+        benchmarking, or reserved addresses, plus a DNS-rebinding guard.
+        Redirects are followed manually (maximum 5 hops). The upstream timeout
+        is 20 seconds and the downloaded page is capped at 4 MiB. Raw upstream
+        error bodies are never forwarded. URLs that point back at FlatWrite
+        itself are rejected as `SELF_TARGET`. The feature can be disabled
+        entirely with `WEBPAGE_IMPORT_ENABLED=0` (503 `DISABLED`).
+
+        This endpoint is rate-limited but unauthenticated: callers never
+        present credentials for it.
+      security: []
+      servers:
+        - url: https://flatwrite.md
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/FetchWebpageRequest'
+            example:
+              url: https://example.com/articles/a-very-long-read
+      responses:
+        '200':
+          description: Raw webpage bytes for client-side Readability/Turndown conversion
+          headers:
+            X-Flatwrite-Source-Url:
+              schema: { type: string }
+              description: Final source URL after redirects
+            X-Flatwrite-Source-Content-Type:
+              schema: { type: string }
+              description: Content-Type reported by the upstream response
+            X-Flatwrite-Webpage-Kind:
+              schema:
+                type: string
+                enum: [html, markdown]
+              description: Classified response kind used by the client to pick the conversion path
+            X-Flatwrite-Upstream-Status:
+              schema: { type: integer }
+              description: HTTP status returned by the upstream server
+            X-Flatwrite-Redirect-Count:
+              schema: { type: integer }
+              description: Number of redirects followed to reach the final URL
+            Cache-Control:
+              schema: { type: string }
+              description: Always `no-store`
+            X-RateLimit-Limit:
+              schema: { type: integer }
+              description: Per-minute request cap for this caller IP
+            X-RateLimit-Remaining:
+              schema: { type: integer }
+              description: Remaining requests in the current window
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        '400':
+          description: Invalid/missing URL, SSRF rejection, or FlatWrite self-target
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FetchWebpageErrorResponse'
+        '404':
+          description: Source URL returned 404
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FetchWebpageErrorResponse'
+        '405':
+          description: Method not allowed (POST only)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FetchWebpageErrorResponse'
+        '413':
+          description: Request body too large or webpage exceeds the 4 MiB cap
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FetchWebpageErrorResponse'
+        '415':
+          description: URL serves an unsupported content type (not HTML or Markdown)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FetchWebpageErrorResponse'
+        '429':
+          description: Rate limit exceeded (20 requests per minute per caller IP)
+          headers:
+            Retry-After:
+              schema: { type: integer }
+              description: Seconds until the next request is allowed
+            X-RateLimit-Limit:
+              schema: { type: integer }
+              description: Per-minute request cap for this caller IP
+            X-RateLimit-Remaining:
+              schema: { type: integer }
+              description: Remaining requests in the current window
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FetchWebpageErrorResponse'
+        '502':
+          description: Upstream fetch failure, non-404 upstream error, redirect failure, or DNS failure
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FetchWebpageErrorResponse'
+        '503':
+          description: Webpage import disabled via WEBPAGE_IMPORT_ENABLED=0
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FetchWebpageErrorResponse'
+        '504':
+          description: Upstream fetch timed out
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FetchWebpageErrorResponse'
 components:
   securitySchemes:
     CredsKeyAuth:
@@ -1307,6 +1441,45 @@ components:
         ok:
           type: boolean
           enum: [false]
+        error:
+          type: string
+          description: Human-readable error message.
+        retryAfter:
+          type: integer
+          format: int32
+          nullable: true
+          description: Seconds until the next request is allowed (rate-limit responses only).
+    FetchWebpageRequest:
+      type: object
+      required: [url]
+      properties:
+        url:
+          type: string
+          format: uri
+          description: Public HTTP(S) URL of the webpage to fetch (max 4096 characters).
+    FetchWebpageErrorResponse:
+      type: object
+      required: [ok, code, error]
+      properties:
+        ok:
+          type: boolean
+          enum: [false]
+        code:
+          type: string
+          enum:
+            - INVALID_REQUEST
+            - INVALID_URL
+            - PRIVATE_TARGET
+            - SELF_TARGET
+            - METHOD_NOT_ALLOWED
+            - PAYLOAD_TOO_LARGE
+            - TOO_LARGE
+            - UNSUPPORTED_CONTENT
+            - RATE_LIMITED
+            - UPSTREAM_ERROR
+            - DISABLED
+            - TIMEOUT
+          description: Machine-readable error code.
         error:
           type: string
           description: Human-readable error message.

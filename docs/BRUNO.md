@@ -4,7 +4,7 @@ The canonical usage guide is [`bruno/README.md`](../bruno/README.md).
 
 ## Coverage
 
-`bruno/flatwrite-api` covers every operation in `openapi.yaml` (17 requests,
+`bruno/flatwrite-api` covers every operation in `openapi.yaml` (18 requests,
 enforced by `bruno:lint`):
 
 - **render**: `POST /v1/render`, `OPTIONS /v1/render`
@@ -14,7 +14,7 @@ enforced by `bruno:lint`):
   `POST …/passes`, `POST …/budget`, `POST …/deliver`, `POST …/estimate`,
   `POST …/abandon`
 - **mcp**: `POST /mcp`
-- **api (flatwrite.md)**: `POST /api/fetch-document`, `POST /api/import-url` (410)
+- **api (flatwrite.md)**: `POST /api/fetch-document`, `POST /api/fetch-webpage`, `POST /api/import-url` (410)
 
 Path parameters are written OpenAPI-style (`{projectId}`) so the lint
 operation check matches `openapi.yaml` exactly — substitute a real id before

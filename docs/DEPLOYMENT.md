@@ -182,3 +182,30 @@ Procedure:
    still deploys clean and the site still renders.
 6. The plaintext exposure window closes when the ISSUER revokes the old
    value, not when the secret is deleted — step 3 is the one that matters.
+
+## 7. Webpage import (`/api/fetch-webpage`)
+
+The webpage-import feature ships inside the apex app — no new Worker, no
+new secret. `api/fetch-webpage.js` runs wherever the other `/api/*`
+handlers run (Vercel serverless + the `flatwrite` Workers mirror via
+`worker/index.js`), is unauthenticated and rate-limited per IP, and the
+HTML→Markdown conversion happens in the visitor's browser on vendored
+assets.
+
+- **Secrets:** none required. Do not add one — the endpoint is designed
+  to be callable anonymously.
+- **Kill switch:** set `WEBPAGE_IMPORT_ENABLED=0` in the deployment
+  environment (Vercel env var / `wrangler secret` or `[vars]` on the
+  mirror) to make every request return `503 DISABLED` without a redeploy
+  of code. The deep-link and Load-modal paths surface this as a normal
+  import error.
+- **Smoke verification after deploy:**
+  1. `curl -X POST https://flatwrite.md/api/fetch-webpage -H
+     'content-type: application/json' -d '{"url":"https://example.com"}'`
+     returns `200` with `content-type: application/octet-stream` and
+     `x-flatwrite-webpage-kind: html`.
+  2. Open `https://flatwrite.md/example.com/` in a browser — the editor
+     should load the page's extracted article Markdown.
+  3. `curl -X POST https://flatwrite.md/api/fetch-webpage …` with a
+     `flatwrite.md` URL returns `400 SELF_TARGET`.
+  4. With the kill switch set, the same curl returns `503 DISABLED`.
