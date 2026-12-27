@@ -192,6 +192,14 @@ describe('frontmatter helpers', () => {
     expect(extractTitle('body', null, 'https://example.com/x')).toBe('example.com');
     expect(extractTitle('body', null, 'not a url')).toBe('not a url');
   });
+
+  test('extractTitle ignores # lines inside fenced code and frontmatter', () => {
+    const md = '```markdown\n# fake heading\n```\n\n# Real Title\n';
+    expect(extractTitle(md, null, 'https://example.com/x')).toBe('Real Title');
+    const fm = '---\ntitle: FM Title\n---\n```\n# fake\n```\n# Body H1\n';
+    expect(extractTitle(fm, null, 'https://example.com/x')).toBe('Body H1');
+    expect(extractTitle('```\n# only fake\n```\nbody', null, 'https://example.com/x')).toBe('example.com');
+  });
 });
 
 function fakeAnydoc({ format = 'docx', markdown = 'converted\n', throwCode = null } = {}) {
