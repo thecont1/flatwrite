@@ -22,6 +22,7 @@ const handleAgentRender = require("./api/agent-render");
 const handleAgentAssist = require("./api/agent-assist");
 const handleImportUrl = require("./api/import-url");
 const handleFetchDocument = require("./api/fetch-document");
+const handleFetchWebpage = require("./api/fetch-webpage");
 const { readBody } = require("./core/io");
 
 const MIME = {
@@ -89,11 +90,25 @@ async function handleFetch(req, res) {
 }
 
 /* ── Static file server ─────────────────────────────────────────────────── */
-function serveStatic(req, res) {
-  const url = req.url.split("?")[0];
-  const filePath = path.join(__dirname, "public", url === "/" ? "index.html" : url);
+function safePublicPath(urlPath) {
+  let decoded;
+  try {
+    decoded = decodeURIComponent(urlPath);
+  } catch {
+    return null;
+  }
+  const publicRoot = path.resolve(__dirname, "public");
+  const rel = decoded === "/" ? "index.html" : decoded.replace(/^\/+/, "");
+  const filePath = path.resolve(publicRoot, rel);
+  if (filePath !== publicRoot && !filePath.startsWith(publicRoot + path.sep)) return null;
+  return filePath;
+}
 
-  if (fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
+function serveStatic(req, res) {
+  const urlPath = req.url.split("?")[0];
+  const filePath = safePublicPath(urlPath);
+
+  if (filePath && fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
     const ext = path.extname(filePath);
     res.setHeader("Content-Type", MIME[ext] || "application/octet-stream");
     fs.createReadStream(filePath).pipe(res);
@@ -117,9 +132,16 @@ function serveStatic(req, res) {
 module.exports = async function handler(req, res) {
   const url = req.url.split("?")[0];
 
-  /* API routes */
-  if (url === "/api/share"  && req.method === "POST") return handleShare(req, res);
-  if (url === "/api/s"      && req.method === "GET")  return handleFetch(req, res);
+  /* API routes — every method reaches a handler/router decision so unknown
+     API paths never fall through to the SPA. */
+  if (url === "/api/share") {
+    if (req.method === "POST") return handleShare(req, res);
+    return json(res, 405, { error: "Method not allowed" });
+  }
+  if (url === "/api/s") {
+    if (req.method === "GET") return handleFetch(req, res);
+    return json(res, 405, { error: "Method not allowed" });
+  }
   if (url === "/api/render") {
     if (req.method === "POST") return handleRender(req, res);
     return json(res, 405, { error: "POST only" });
@@ -132,9 +154,17 @@ module.exports = async function handler(req, res) {
     // across every runtime serving this route.
     return handleFetchDocument(req, res);
   }
+  if (url === "/api/fetch-webpage") {
+    // Same all-methods contract as fetch-document: the canonical handler
+    // owns the 405 body shape.
+    return handleFetchWebpage(req, res);
+  }
   if (url === "/api/import-url") {
     if (req.method === "POST") return handleImportUrl(req, res);
     return json(res, 405, { error: "POST only" });
+  }
+  if (url === "/api" || url.startsWith("/api/")) {
+    return json(res, 404, { error: "not_found" });
   }
 
   /* Static files */
