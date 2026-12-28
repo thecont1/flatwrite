@@ -475,7 +475,7 @@ convertWebpageBytes({ bytes, contentType, finalUrl, kind, domContext, libs }) ->
 
 Here `libs` is the dependency-injected `{ Readability, TurndownService, turndownPluginGfm }` triple: browser callers obtain it from `loadWebpageConverterAssets()`, while Bun tests may import/require the pinned npm packages directly. `domContext` carries the DOM implementation/parser so browser tests and `linkedom` do not depend on hidden globals.
 
-Conversion failures use a structured error class with stable codes rather than opaque strings: `CHALLENGE_PAGE`, `THIN_CONTENT`, `EMPTY_EXTRACTION`, `MALFORMED_CONTENT`, `OUTPUT_TOO_LARGE`, and `CONVERSION_FAILED`. UX copy maps those codes without parsing English messages. Warning strings are stable machine-readable tokens such as `data-uri-images-dropped`, `presentation-mathml-approximated`, and `table-flattened`.
+Conversion failures use a structured error class with stable codes rather than opaque strings: `CHALLENGE_PAGE`, `THIN_CONTENT`, `EMPTY_EXTRACTION`, `MALFORMED_CONTENT`, `OUTPUT_TOO_LARGE`, `TABLE_TOO_LARGE`, and `CONVERSION_FAILED`. UX copy maps those codes without parsing English messages. Warning strings are stable machine-readable tokens such as `data-uri-images-dropped`, `presentation-mathml-approximated`, and `table-flattened`.
 
 #### Pipeline
 
@@ -511,7 +511,7 @@ Conversion failures use a structured error class with stable codes rather than o
     - hyphen bullets;
     - inlined links;
     - GFM tables/strikethrough/task-list support;
-    - explicit degradation for colspan/rowspan tables: flatten or duplicate spanned content predictably and record a warning rather than dropping cells silently;
+    - explicit degradation for colspan/rowspan tables: flatten or duplicate spanned content predictably and record a warning rather than dropping cells silently; reject expansion beyond the 20,000-cell budget with `TABLE_TOO_LARGE` instead of allocating an unbounded grid;
     - a custom `<pre><code>` rule that reconstructs line-oriented markup and `<br>` newlines where necessary, preserves whitespace, and extracts language hints from common class conventions;
     - escaping that prevents entity-encoded HTML-looking text nodes from becoming live raw HTML in the Markdown output, without corrupting inline code, fenced code, or TeX. The expected implementation wraps Turndown's escaper for non-code text and escapes `<` after the built-in Markdown escaping; do not post-process the whole document with a naive regex afterward.
 13. Protect TeX during Turndown conversion. Turndown's normal Markdown escaper doubles backslashes in ordinary text nodes, which would recreate the same corrupted-math class of bug markdown.new produced. The step-7 sentinel tokens therefore pass through extraction and Turndown as inert alphanumeric-only text and are replaced only after conversion: inline math becomes `\(...\)`, display math becomes `\[...\]` with the blank lines Markdown needs around a block construct, and the captured TeX body itself is restored verbatim. Never apply a blanket backslash-unescape pass to non-math content.
@@ -543,7 +543,7 @@ Extend `public/url-routing.js` with a pure function:
 parseEmbeddedWebpageTarget({ pathname, search, hash }) -> targetUrl | null
 ```
 
-Export it for unit tests and expose it through the existing `window.FlatwriteUrlRouting` browser global. Because `url-routing.js` and `app.js` are hand-edited scripts behind immutable cache headers, bump their query versions in `public/index.html` (currently `url-routing.js?v=1` and `app.js?v=145`) in the same commit and update cache-version assertions, including `test/export-parity.test.js` where applicable; do not rely on HTML no-cache behavior to invalidate them.
+Export it for unit tests and expose it through the existing `window.FlatwriteUrlRouting` browser global. Because `url-routing.js` and `app.js` are hand-edited scripts behind immutable cache headers, bump their query versions in `public/index.html` (currently `url-routing.js?v=3` and `app.js?v=150`) in the same commit and update cache-version assertions, including `test/export-parity.test.js` where applicable; do not rely on HTML no-cache behavior to invalidate them.
 
 Boot order in `public/app.js`:
 
@@ -576,7 +576,7 @@ Deployment routing work:
   ```
 
   Validate on a preview deployment that root `/`, canonical deep links, existing static files, known API functions, and unknown `/api/*` paths all keep their intended behavior. Existing `vercel.json` uses legacy `routes` plus `headers`; current Vercel routing allows these properties together, but the preview result is the authority.
-- For Cloudflare, keep `not_found_handling: single-page-application` and `run_worker_first: ['/api/*']` behavior under test.
+- For Cloudflare, keep `not_found_handling: single-page-application` and `run_worker_first: ['/api', '/api/*']` behavior under test.
 
 **Done when:** unit tests cover every URL grammar case and e2e tests prove direct navigation to canonical and compatibility URLs reaches the importer without invoking share loading.
 
@@ -629,7 +629,7 @@ Error copy requirements:
 - `UNSUPPORTED_CONTENT`: explain that the URL is not a webpage or Markdown/plain-text page; when a PDF/Office/media document target is involved, direct the user to the normal manual document-import flow rather than pretending the deep link supports it.
 - `TIMEOUT`/`UPSTREAM_ERROR`: suggest checking the URL or trying later.
 - `INVALID_URL`/`SELF_TARGET`: explain what part of the URL cannot be imported without exposing internal validation detail.
-- `TOO_LARGE`/`OUTPUT_TOO_LARGE`: say the fetched page or converted Markdown exceeds FlatWrite's current import size limit; do not silently truncate either one.
+- `TOO_LARGE`/`OUTPUT_TOO_LARGE`: say the fetched page or converted Markdown exceeds FlatWrite's current import size limit; do not silently truncate either one. `TABLE_TOO_LARGE`: say a table in the page is too large to import cleanly.
 - `RATE_LIMITED`: ask the user to wait briefly; use the `retryAfter` JSON field/`Retry-After` value when available.
 - `DISABLED`: say webpage import is temporarily unavailable, not that the user did anything wrong.
 - challenge detection: say the site returned a verification/bot-check page rather than article content.
@@ -800,6 +800,15 @@ Findings recorded during measurement:
 - **react.dev serves `text/plain` Markdown** via content negotiation. `declaredWebpageKind`/`classifyWebpagePrefix` were adjusted so `text/plain` defers to the body sniff (HTML-looking → html, otherwise → markdown) and text-extension URLs served as `application/octet-stream` classify as markdown. Unit tests updated; live result is a clean 15.9 KB Markdown passthrough with frontmatter.
 - **Scroll output quality verified**: correct article title and body, author byline, book credit, comments link, article tags; zero hits for trending/ads/subscribe/sign-in/related-articles/share-chrome/JSON-LD/CAPTCHA patterns.
 - Lazy converter-asset load already runs concurrently with the endpoint fetch in `fetchWebpageConversion` — no serial dependency.
+
+Post-review validation rerun (same date, 3 conversion runs/URL after the CodeRabbit hardening): endpoint/conversion medians were example.com 136/1.0 ms, MDN 116/12.0 ms, react.dev 360/0.2 ms, Wikipedia 564/68.3 ms, Scroll 925/8.8 ms, redirect example 263/0.4 ms; fixture medians were 0.6–1.4 ms. Scroll deep-link cold/warm totals were 1,027/564 ms with identical 6,559-character Markdown output. The warm figure is now meaningful because both navigations share one explicit browser context.
+
+Follow-up hardening after that rerun:
+
+- `computeMarkdownMask` now uses a linear active-opener map/stack for inline code instead of rescanning the suffix for every unmatched backtick run. The former 256 KiB closing-search cap is gone, so long legitimate inline spans stay masked; small-mask parity was differential-checked against the prior scanner, and regressions cover dense unmatched runs, mixed-length nested runs, and spans beyond the old cap.
+- The Load modal's direct probe now has its own `AbortController`. Closing the modal or starting a newer Fetch attempt aborts the probe network request, while the existing epoch/generation guards still reject stale callbacks.
+- `/api/fetch-webpage` cancellation scaffolding now wraps the whole handler and observes `res.close` before request-body reading. The upstream deadline still arms only immediately before target validation, preserving the 20 s upstream budget semantics; `req.close`/`req.aborted` remain attached only after validation because Node can emit `req.close` when the request body merely completes.
+- Cloudflare preview verification with `wrangler dev` passed: exact `/api` (with or without query), unknown `/api/*` for GET and POST, and `/api/sx` return `404 application/json` + `{"error":"not_found"}`; known `/api/fetch-webpage` still returns its method/SSRF JSON contracts; `/` and canonical deep links return the SPA; the served index references `url-routing.js?v=3` and `app.js?v=150`; `wrangler deploy --dry-run` passes. Vercel preview verification remains a separate pre-merge gate.
 
 ### Phase 11 — Deployment and rollback
 
