@@ -223,6 +223,42 @@ describe("webpage-import conversion", () => {
     expect(base && base.getAttribute("href")).toBe("https://fixture.example/section/articles/");
   });
 
+  test("nested tables convert each cell once and preserve cell markdown", async () => {
+    let turndownCalls = 0;
+    class CountingTurndownService extends TurndownService {
+      turndown(input) {
+        turndownCalls += 1;
+        return super.turndown(input);
+      }
+    }
+    const table = '<table><tr><th>Outer A</th><th>Outer B</th></tr><tr><td>plain</td><td><table><tr><th>Inner H</th></tr><tr><td><a href="/nested">Nested link</a> <em>now</em><br>second</td></tr></table></td></tr></table>';
+    const html = '<!doctype html><html><head><title>Nested table</title></head><body><main><article><h1>Nested table fixture</h1><p>' + 'Enough coherent prose for extraction. '.repeat(12) + '</p>' + table + '</article></main></body></html>';
+    const result = await convertWebpageBytes({
+      bytes: new TextEncoder().encode(html),
+      contentType: "text/html",
+      finalUrl: "https://fixture.example/nested-table",
+      kind: "html",
+      domContext: domContext(),
+      libs: { Readability, TurndownService: CountingTurndownService, turndownPluginGfm },
+    });
+    expect(result.markdown).toContain('| plain | \\| Inner H \\|<br>\\| --- \\|<br>\\| [Nested link](https://fixture.example/nested) *now*<br>second \\| |');
+    expect(turndownCalls).toBe(1);
+  });
+
+  test("padded table grids are budgeted before matrix construction", async () => {
+    const rows = '<tr>' + '<td>x</td>'.repeat(50) + '</tr>'
+      + Array.from({ length: 400 }, () => '<tr><td>x</td></tr>').join('');
+    const html = '<!doctype html><html><head><title>Padded table</title></head><body><main><article><h1>Padded table</h1><p>' + 'Enough coherent prose for extraction. '.repeat(12) + '</p><table>' + rows + '</table></article></main></body></html>';
+    await expect(convertWebpageBytes({
+      bytes: new TextEncoder().encode(html),
+      contentType: "text/html",
+      finalUrl: "https://fixture.example/padded-table",
+      kind: "html",
+      domContext: domContext(),
+      libs: LIBS,
+    })).rejects.toMatchObject({ code: "TABLE_TOO_LARGE" });
+  });
+
   test("expanded table grids are budgeted", async () => {
     const rows = Array.from({ length: 500 }, () => '<tr><td rowspan="50" colspan="50">x</td></tr>').join('');
     const html = '<!doctype html><html><head><title>Large table</title></head><body><main><article><h1>Large table</h1><p>' + 'Enough coherent prose for extraction. '.repeat(12) + '</p><table><tr><th>A</th></tr>' + rows + '</table></article></main></body></html>';

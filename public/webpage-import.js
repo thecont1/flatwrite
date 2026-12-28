@@ -652,6 +652,9 @@ function tableToMarkdown(table, warnings, convertCell) {
   if (hasSpan) warnings.add('table-spans-flattened');
   const columnCount = Math.max(...texts.map((row) => row.length), 0);
   if (!columnCount) return '';
+  if (texts.length * columnCount > MAX_EXPANDED_TABLE_CELLS) {
+    fail('TABLE_TOO_LARGE', 'A table in this page is too large to import cleanly.');
+  }
   const matrix = texts.map((row) => {
     const out = row.slice(0, columnCount);
     while (out.length < columnCount) out.push('');
@@ -741,6 +744,7 @@ function codeLanguage(node) {
 }
 
 function configureTurndown(libs, state) {
+  const tableCellContent = new WeakMap();
   const service = new libs.TurndownService({
     headingStyle: 'atx',
     hr: '---',
@@ -781,7 +785,14 @@ function configureTurndown(libs, state) {
   service.addRule('flatwriteTable', {
     filter: 'table',
     replacement(content, node) {
-      return tableToMarkdown(node, state.warnings, (cell) => service.turndown(cell.innerHTML || ''));
+      return tableToMarkdown(node, state.warnings, (cell) => tableCellContent.get(cell) || '');
+    },
+  });
+  service.addRule('flatwriteTableCell', {
+    filter: ['th', 'td'],
+    replacement(content, node) {
+      tableCellContent.set(node, content);
+      return content;
     },
   });
   return service;

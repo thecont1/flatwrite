@@ -543,7 +543,7 @@ Extend `public/url-routing.js` with a pure function:
 parseEmbeddedWebpageTarget({ pathname, search, hash }) -> targetUrl | null
 ```
 
-Export it for unit tests and expose it through the existing `window.FlatwriteUrlRouting` browser global. Because `url-routing.js` and `app.js` are hand-edited scripts behind immutable cache headers, bump their query versions in `public/index.html` (currently `url-routing.js?v=3` and `app.js?v=150`) in the same commit and update cache-version assertions, including `test/export-parity.test.js` where applicable; do not rely on HTML no-cache behavior to invalidate them.
+Export it for unit tests and expose it through the existing `window.FlatwriteUrlRouting` browser global. Because `url-routing.js` and `app.js` are hand-edited scripts behind immutable cache headers, bump their query versions in `public/index.html` (currently `url-routing.js?v=3` and `app.js?v=151`) in the same commit and update cache-version assertions, including `test/export-parity.test.js` where applicable; do not rely on HTML no-cache behavior to invalidate them.
 
 Boot order in `public/app.js`:
 
@@ -808,7 +808,8 @@ Follow-up hardening after that rerun:
 - `computeMarkdownMask` now uses a linear active-opener map/stack for inline code instead of rescanning the suffix for every unmatched backtick run. The former 256 KiB closing-search cap is gone, so long legitimate inline spans stay masked; small-mask parity was differential-checked against the prior scanner, and regressions cover dense unmatched runs, mixed-length nested runs, and spans beyond the old cap.
 - The Load modal's direct probe now has its own `AbortController`. Closing the modal or starting a newer Fetch attempt aborts the probe network request, while the existing epoch/generation guards still reject stale callbacks.
 - `/api/fetch-webpage` cancellation scaffolding now wraps the whole handler and observes `res.close` before request-body reading. The upstream deadline still arms only immediately before target validation, preserving the 20 s upstream budget semantics; `req.close`/`req.aborted` remain attached only after validation because Node can emit `req.close` when the request body merely completes.
-- Cloudflare preview verification with `wrangler dev` passed: exact `/api` (with or without query), unknown `/api/*` for GET and POST, and `/api/sx` return `404 application/json` + `{"error":"not_found"}`; known `/api/fetch-webpage` still returns its method/SSRF JSON contracts; `/` and canonical deep links return the SPA; the served index references `url-routing.js?v=3` and `app.js?v=150`; `wrangler deploy --dry-run` passes. Vercel preview verification remains a separate pre-merge gate.
+- Review follow-up hardening: a superseded deep-link conversion now settles and dismisses its job only while that job still owns `embeddedWebpageImport`, preserving replacement jobs and the newer import generation. Table conversion reuses Turndown's already-computed cell content instead of recursively reconverting cells, and padded table grids are checked against `TABLE_TOO_LARGE` before matrix construction. Current cache keys are `app.js?v=151` and `webpage-import.js?v=4`.
+- Cloudflare preview verification with `wrangler dev` passed: exact `/api` (with or without query), unknown `/api/*` for GET and POST, and `/api/sx` return `404 application/json` + `{"error":"not_found"}`; known `/api/fetch-webpage` still returns its method/SSRF JSON contracts; `/` and canonical deep links return the SPA; the then-current served index referenced `url-routing.js?v=3` and `app.js?v=150`; `wrangler deploy --dry-run` passes. Vercel preview verification remains a separate pre-merge gate.
 
 ### Phase 11 — Deployment and rollback
 

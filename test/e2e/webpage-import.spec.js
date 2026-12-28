@@ -518,6 +518,69 @@ test('successful modal import retires a pending deep-link job', async ({ page })
   expect(md).not.toContain('deterministic extraction matters');
 });
 
+test('superseded deep-link conversion dismisses its toast without cancelling the newer import', async ({ page }) => {
+  const mdSource = [
+    '---',
+    'title: Native Notes',
+    'custom: keepme',
+    '---',
+    '',
+    '# Native Notes',
+    '',
+    'Body copy that stays exactly as authored.',
+    '',
+  ].join('\n');
+  let extractRequested;
+  const extractRequestedPromise = new Promise(resolve => { extractRequested = resolve; });
+  let releaseExtract;
+  const extractGate = new Promise(resolve => { releaseExtract = resolve; });
+  await page.route(/\/extract-core\.js(?:\?.*)?$/, async route => {
+    extractRequested();
+    await extractGate;
+    return route.continue();
+  });
+
+  let releaseManual;
+  const manualGate = new Promise(resolve => { releaseManual = resolve; });
+  const manualUrl = 'https://example.com/manual-late.html';
+  const manualBody = [
+    '<!doctype html><html><head><title>Manual Late Page</title></head><body><main><article>',
+    '<h1>Manual Late Page</h1>',
+    '<p>', 'manual late conversion sentinel prose for extraction. '.repeat(12), '</p>',
+    '</article></main></body></html>',
+  ].join('');
+  await mockFetchWebpage(page, async route => {
+    const target = route.request().postDataJSON().url;
+    if (target === MARKDOWN_URL) {
+      return fulfillFetchWebpage(route, {
+        body: mdSource,
+        sourceUrl: MARKDOWN_URL,
+        sourceContentType: 'text/markdown; charset=utf-8',
+        kind: 'markdown',
+      });
+    }
+    await manualGate;
+    return fulfillFetchWebpage(route, { body: manualBody, sourceUrl: manualUrl });
+  });
+
+  await page.goto(MARKDOWN_DEEP_LINK, { waitUntil: 'domcontentloaded' });
+  await extractRequestedPromise;
+  await page.waitForSelector('.fw-toast-persistent', { timeout: 15000 });
+
+  await openLoadModal(page, manualUrl);
+  await page.click('#load-modal-insert');
+  await expect(page.locator('#load-url-status')).toContainText('Fetching', { timeout: 15000 });
+
+  releaseExtract();
+  await expect(page.locator('.fw-toast-persistent')).toHaveCount(0, { timeout: 8000 });
+  expect(await editorValue(page)).not.toContain('custom: keepme');
+
+  releaseManual();
+  await page.waitForSelector('#load-modal-overlay', { state: 'hidden' });
+  await waitForEditorText(page, 'manual late conversion sentinel');
+  await expect(page.locator('.fw-toast-persistent')).toHaveCount(0);
+});
+
 test('real edit during a deep-link retry invalidates the late retry response', async ({ page }) => {
   let attempt = 0;
   let releaseRetry;

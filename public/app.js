@@ -1356,7 +1356,7 @@
      Webpage import — /api/fetch-webpage + browser-local conversion
      ========================================================================== */
 
-  var WEBPAGE_IMPORT_MODULE_URL = "./webpage-import.js?v=3";
+  var WEBPAGE_IMPORT_MODULE_URL = "./webpage-import.js?v=4";
   var WEBPAGE_IMPORT_MAX_BYTES = 2 * 1024 * 1024 + 16 * 1024;
 
   function webpageAbortError() {
@@ -2310,7 +2310,15 @@
       ephemeral: true,
       isCurrent: jobOwnsImport,
     });
-    if (!applied) return;
+    if (!applied) {
+      if (!job.settled && embeddedWebpageImport === job) {
+        job.settled = true;
+        job.state = "superseded";
+        embeddedWebpageImport = null;
+        if (job.status) job.status.dismiss();
+      }
+      return;
+    }
     if (job.settled || embeddedWebpageImport !== job || job.state !== "pending") return;
     if (job.generation !== currentImportGeneration) {
       job.settled = true;
