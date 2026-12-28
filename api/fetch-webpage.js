@@ -175,7 +175,48 @@ function sendValidationError(res, validated) {
   sendError(res, err.status, err.code, err.message);
 }
 
-module.exports = async function handleFetchWebpage(req, res) {
+function createCancellationScope(req, res) {
+  const controller = new AbortController();
+  let timeout = null;
+  let cleanedUp = false;
+
+  const responseUnfinished = () => !res || (res.writableFinished !== true && res.writableEnded !== true);
+  const onClientClose = () => {
+    if (responseUnfinished()) controller.abort();
+  };
+  const addCloseListener = (emitter, event) => {
+    if (emitter && typeof emitter.on === 'function') emitter.on(event, onClientClose);
+  };
+  const removeCloseListener = (emitter, event) => {
+    if (!emitter) return;
+    if (typeof emitter.off === 'function') emitter.off(event, onClientClose);
+    else if (typeof emitter.removeListener === 'function') emitter.removeListener(event, onClientClose);
+  };
+
+  addCloseListener(res, 'close');
+
+  const scope = {
+    controller,
+    deadline: null,
+    addCloseListener,
+    armDeadline() {
+      if (scope.deadline !== null) return;
+      scope.deadline = Date.now() + UPSTREAM_TIMEOUT_MS;
+      timeout = setTimeout(() => controller.abort(), UPSTREAM_TIMEOUT_MS);
+    },
+    cleanup() {
+      if (cleanedUp) return;
+      cleanedUp = true;
+      if (timeout) clearTimeout(timeout);
+      removeCloseListener(req, 'close');
+      removeCloseListener(req, 'aborted');
+      removeCloseListener(res, 'close');
+    },
+  };
+  return scope;
+}
+
+async function handleFetchWebpageRequest(req, res, cancellation) {
   if (req.method !== 'POST') {
     return sendError(res, 405, 'METHOD_NOT_ALLOWED', 'POST only');
   }
@@ -240,25 +281,33 @@ module.exports = async function handleFetchWebpage(req, res) {
     return validated;
   };
 
-  const validated = await validateTarget(withoutFragment);
+  const { controller, addCloseListener } = cancellation;
+  cancellation.armDeadline();
+
+  let validated;
+  try {
+    validated = await validateTarget(withoutFragment);
+    if (Date.now() > cancellation.deadline) {
+      throw httpError(504, 'Webpage import timed out. Try again or check the URL.', 'TIMEOUT');
+    }
+  } catch (err) {
+    if (err && err.code === 'TIMEOUT') {
+      return sendError(res, err.status, err.code, err.message);
+    }
+    console.error('[fetch-webpage] initial validation failure:', err && (err.name || err.code || 'Error'));
+    return sendError(res, 502, 'UPSTREAM_ERROR', 'Could not fetch the URL.');
+  }
   if (!validated.ok) {
     return sendValidationError(res, validated);
   }
-
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), UPSTREAM_TIMEOUT_MS);
-  const deadline = Date.now() + UPSTREAM_TIMEOUT_MS;
-  const onClientClose = () => controller.abort();
-  if (req && typeof req.on === 'function') {
-    req.on('close', onClientClose);
-    req.on('aborted', onClientClose);
-  }
+  addCloseListener(req, 'close');
+  addCloseListener(req, 'aborted');
 
   let fetched;
   try {
     fetched = await fetchPublicUrl(validated, {
       signal: controller.signal,
-      deadline,
+      deadline: cancellation.deadline,
       maxBytes: MAX_WEBPAGE_BYTES,
       accept: WEBPAGE_ACCEPT,
       userAgent: WEBPAGE_USER_AGENT,
@@ -310,12 +359,6 @@ module.exports = async function handleFetchWebpage(req, res) {
     // hostname plus error class only — never the full URL or query string.
     console.error('[fetch-webpage] upstream fetch failure:', validated.url.hostname, err && (err.name || err.code || 'Error'));
     return sendError(res, 502, 'UPSTREAM_ERROR', 'Could not fetch the URL.');
-  } finally {
-    clearTimeout(timeout);
-    if (req && typeof req.off === 'function') {
-      req.off('close', onClientClose);
-      req.off('aborted', onClientClose);
-    }
   }
 
   const responseBody = fetched && fetched.body;
@@ -334,4 +377,14 @@ module.exports = async function handleFetchWebpage(req, res) {
   res.setHeader('X-Flatwrite-Redirect-Count', String(fetched.redirectCount || 0));
   res.setHeader('Cache-Control', 'no-store');
   res.end(responseBody);
+}
+
+
+module.exports = async function handleFetchWebpage(req, res) {
+  const cancellation = createCancellationScope(req, res);
+  try {
+    return await handleFetchWebpageRequest(req, res, cancellation);
+  } finally {
+    cancellation.cleanup();
+  }
 };

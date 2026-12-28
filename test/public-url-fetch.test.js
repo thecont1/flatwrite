@@ -149,4 +149,77 @@ describe("core/public-url-fetch redirect handling", () => {
       validationError: (validated) => httpError(400, validated.error, "PRIVATE_TARGET"),
     })).rejects.toMatchObject({ status: 400, code: "PRIVATE_TARGET" });
   });
+
+  test("fetchPublicUrl cancels the upstream body when admission fails", async () => {
+    const upstream = mockResponse({ headers: { "content-type": "text/html" }, chunks: ["x"] });
+    const body = streamBody(["x"]);
+    upstream.body = body;
+    global.fetch = async () => upstream;
+    const initial = await validatePublicUrl("https://example.com/admission");
+    await expect(fetchPublicUrl(initial, {
+      maxBytes: 1024,
+      admission: {
+        prepare: async () => {
+          throw httpError(415, "Unsupported content type", "UNSUPPORTED_CONTENT");
+        },
+      },
+    })).rejects.toMatchObject({ status: 415, code: "UNSUPPORTED_CONTENT" });
+    expect(body.cancelled()).toBe(true);
+  });
+
+  test("fetchPublicUrl cancels the upstream body when custom body reading fails", async () => {
+    const upstream = mockResponse({ chunks: ["x"] });
+    const body = streamBody(["x"]);
+    upstream.body = body;
+    global.fetch = async () => upstream;
+    const initial = await validatePublicUrl("https://example.com/body-failure");
+    await expect(fetchPublicUrl(initial, {
+      maxBytes: 1024,
+      readBody: async () => {
+        throw new Error("stream exploded");
+      },
+    })).rejects.toThrow("stream exploded");
+    expect(body.cancelled()).toBe(true);
+  });
+
+
+  test("fetchPublicUrl cancels the response body if the deadline expires just after fetch", async () => {
+    const realNow = Date.now;
+    const start = realNow();
+    let now = start;
+    Date.now = () => now;
+    const upstream = mockResponse({ chunks: ["x"] });
+    const body = streamBody(["x"]);
+    upstream.body = body;
+    global.fetch = async () => {
+      now = start + 10;
+      return upstream;
+    };
+    try {
+      const initial = await validatePublicUrl("https://example.com/expired-after-fetch");
+      await expect(fetchPublicUrl(initial, {
+        maxBytes: 1024,
+        deadline: start + 5,
+      })).rejects.toMatchObject({ status: 504, code: "TIMEOUT" });
+      expect(body.cancelled()).toBe(true);
+    } finally {
+      Date.now = realNow;
+    }
+  });
+
+  test("fetchPublicUrl cancels a redirect response when redirect validation throws", async () => {
+    const upstream = mockResponse({ status: 302, headers: { location: "/final" }, chunks: [] });
+    const body = streamBody([]);
+    upstream.body = body;
+    global.fetch = async () => upstream;
+    const initial = await validatePublicUrl("https://example.com/start");
+    await expect(fetchPublicUrl(initial, {
+      maxBytes: 1024,
+      validateUrl: async () => {
+        throw new Error("validation exploded");
+      },
+    })).rejects.toThrow("validation exploded");
+    expect(body.cancelled()).toBe(true);
+  });
+
 });

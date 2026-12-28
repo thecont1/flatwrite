@@ -2,6 +2,7 @@ import { describe, test, expect, beforeEach, afterEach } from "bun:test";
 const dns = require("dns");
 
 const MAX_WEBPAGE_BYTES = 4 * 1024 * 1024;
+const UPSTREAM_TIMEOUT_TEST_MS = 20_000;
 
 let ipCounter = 1;
 function nextIp() {
@@ -24,11 +25,29 @@ function mockReq({ method = "POST", headers = {}, body = null, ip, host } = {}) 
   return req;
 }
 
+function mockManualReq({ method = "POST", headers = {}, ip, host } = {}) {
+  const req = new (require("events").EventEmitter)();
+  req.method = method;
+  req.headers = Object.assign({}, headers);
+  if (host) req.headers.host = host;
+  req.socket = { remoteAddress: ip || nextIp() };
+  req.destroy = () => {};
+  return req;
+}
+
 function mockRes() {
-  const res = { _status: 200, _headers: {}, _rawBody: null, _body: null };
+  const emitter = new (require("events").EventEmitter)();
+  const res = { _status: 200, _headers: {}, _rawBody: null, _body: null, writableFinished: false, writableEnded: false };
+  res.on = emitter.on.bind(emitter);
+  res.off = emitter.off.bind(emitter);
+  res.removeListener = emitter.removeListener.bind(emitter);
+  res.listenerCount = emitter.listenerCount.bind(emitter);
+  res.emit = emitter.emit.bind(emitter);
   res.setHeader = (k, v) => { res._headers[k] = v; };
   res.end = (d) => {
     res._rawBody = d;
+    res.writableEnded = true;
+    res.writableFinished = true;
     if (typeof d === "string") {
       try { res._body = JSON.parse(d); } catch { res._body = d; }
     } else {
@@ -309,6 +328,7 @@ describe("api/fetch-webpage.js", () => {
     const get = await invoke(null, { method: "GET" });
     expect(get._status).toBe(405);
     expect(get._body.code).toBe("METHOD_NOT_ALLOWED");
+    expect(get.listenerCount("close")).toBe(0);
 
     const badJson = await invoke("not json");
     expect(badJson._status).toBe(400);
@@ -340,6 +360,82 @@ describe("api/fetch-webpage.js", () => {
     expect(last._body.code).toBe("RATE_LIMITED");
     expect(typeof last._body.retryAfter).toBe("number");
     expect(last._headers["Retry-After"]).toBe(String(last._body.retryAfter));
+  });
+
+
+  test("initial DNS validation counts toward the overall upstream deadline", async () => {
+    const realNow = Date.now;
+    let now = realNow();
+    Date.now = () => now;
+    dns.promises.lookup = async () => {
+      now += UPSTREAM_TIMEOUT_TEST_MS + 1;
+      return [{ address: "93.184.216.34", family: 4 }];
+    };
+    let fetchCalled = false;
+    mockFetchHandler(async () => {
+      fetchCalled = true;
+      return webpageResponse();
+    });
+    try {
+      const res = await invoke({ url: "https://example.com/slow-dns" });
+      expect(res._status).toBe(504);
+      expect(res._body.code).toBe("TIMEOUT");
+      expect(fetchCalled).toBe(false);
+    } finally {
+      Date.now = realNow;
+    }
+  });
+
+  test("response close during initial validation aborts before the upstream fetch", async () => {
+    dns.promises.lookup = async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      return [{ address: "93.184.216.34", family: 4 }];
+    };
+    const signals = [];
+    mockFetchHandler(async (url, opts) => {
+      signals.push(opts && opts.signal && opts.signal.aborted);
+      throw Object.assign(new Error("aborted"), { name: "AbortError" });
+    });
+    const req = mockReq({ body: { url: "https://example.com/closed-early" } });
+    const res = mockRes();
+    const pending = handler(req, res);
+    setTimeout(() => res.emit("close"), 5);
+    await pending;
+    expect(res.listenerCount("close")).toBe(0);
+    if (signals.length) expect(signals[0]).toBe(true);
+    expect(res._status).toBe(504);
+  });
+
+  test("response close during request-body reading aborts before validation finishes", async () => {
+    const signals = [];
+    mockFetchHandler(async (url, opts) => {
+      signals.push(opts && opts.signal && opts.signal.aborted);
+      throw Object.assign(new Error("aborted"), { name: "AbortError" });
+    });
+    const req = mockManualReq();
+    const res = mockRes();
+    const pending = handler(req, res);
+    res.emit("close");
+    req.emit("data", JSON.stringify({ url: "https://example.com/closed-during-body" }));
+    req.emit("end");
+    await pending;
+    expect(res.listenerCount("close")).toBe(0);
+    if (signals.length) expect(signals[0]).toBe(true);
+    expect(res._status).toBe(504);
+  });
+
+  test("request close caused by body completion does not abort a normal import", async () => {
+    mockSimpleFetch();
+    const req = mockManualReq();
+    const res = mockRes();
+    process.nextTick(() => {
+      req.emit("data", JSON.stringify({ url: "https://example.com/article" }));
+      req.emit("end");
+      req.emit("close");
+    });
+    await handler(req, res);
+    expect(res._status).toBe(200);
+    expect(res._headers["X-Flatwrite-Source-Url"]).toBe("https://example.com/article");
   });
 
   test("WEBPAGE_IMPORT_ENABLED kill switch returns DISABLED", async () => {

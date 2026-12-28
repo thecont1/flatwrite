@@ -497,7 +497,12 @@ async function fetchPublicUrl(validatedInitial, options = {}) {
         'User-Agent': userAgent,
       },
     });
-    assertDeadline();
+    try {
+      assertDeadline();
+    } catch (err) {
+      cancelUpstreamBody(upstream);
+      throw err;
+    }
 
     if (redirectStatuses.has(upstream.status)) {
       const location = responseHeader(upstream, 'location');
@@ -518,8 +523,14 @@ async function fetchPublicUrl(validatedInitial, options = {}) {
         cancelUpstreamBody(upstream);
         throw httpError(502, 'Source URL returned an invalid redirect', 'UPSTREAM_ERROR');
       }
-      const validated = await validateUrl(nextUrl);
-      assertDeadline();
+      let validated;
+      try {
+        validated = await validateUrl(nextUrl);
+        assertDeadline();
+      } catch (err) {
+        cancelUpstreamBody(upstream);
+        throw err;
+      }
       if (!validated.ok) {
         cancelUpstreamBody(upstream);
         throw validationError(validated);
@@ -560,25 +571,30 @@ async function fetchPublicUrl(validatedInitial, options = {}) {
     };
 
     let admissionResult;
-    if (options.admission && typeof options.admission.prepare === 'function') {
-      admissionResult = await options.admission.prepare(ctx);
-    }
-    assertDeadline();
-
     let bodyResult;
-    if (typeof options.readBody === 'function') {
-      bodyResult = await options.readBody(upstream, ctx);
-    } else {
-      bodyResult = {
-        body: await readBodyWithCap(upstream, {
-          maxBytes,
-          tooLargeStatus: 413,
-          tooLargeMessage,
-          tooLargeCode,
-        }),
-      };
+    try {
+      if (options.admission && typeof options.admission.prepare === 'function') {
+        admissionResult = await options.admission.prepare(ctx);
+      }
+      assertDeadline();
+
+      if (typeof options.readBody === 'function') {
+        bodyResult = await options.readBody(upstream, ctx);
+      } else {
+        bodyResult = {
+          body: await readBodyWithCap(upstream, {
+            maxBytes,
+            tooLargeStatus: 413,
+            tooLargeMessage,
+            tooLargeCode,
+          }),
+        };
+      }
+      assertDeadline();
+    } catch (err) {
+      cancelUpstreamBody(upstream);
+      throw err;
     }
-    assertDeadline();
 
     const body = Buffer.isBuffer(bodyResult) ? bodyResult : bodyResult.body;
     return {
