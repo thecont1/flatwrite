@@ -23,9 +23,9 @@
     if (isKnownRawUrl(url)) return "direct";
     var type = String(contentType || "").split(";", 1)[0].trim().toLowerCase();
     if (!type) return "probe";
-    if (type === "text/html" || type === "application/xhtml+xml") return "import";
+    if (type === "text/html" || type === "application/xhtml+xml" || type === "application/html") return "webpage";
     if (DIRECT_CONTENT_TYPES.test(type)) return "direct";
-    return "import";
+    return "document";
   }
 
   function resolveUrlTarget(target, baseUrl) {
@@ -49,10 +49,6 @@
      code block, or an inline code span. Newline bytes stay unmasked so line
      structure is preserved for the consumers.
      ========================================================================== */
-
-  /* Bound the inline-code closing search: real code spans are short, and an
-     unbounded scan per stray backtick tick is quadratic on hostile input. */
-  var CODE_SPAN_SEARCH_LIMIT = 262144;
 
   function computeMarkdownMask(src) {
     var n = src.length;
@@ -156,7 +152,13 @@
 
     /* Inline pass: backtick code spans, matched by equal-length runs. Only
        unmasked positions participate, so spans inside fenced code are
-       already covered. */
+       already covered. A second unmasked run of the same length closes the
+       first, so each length has at most one live opener. The stack keeps
+       openers in position order; closing an outer span pops and invalidates
+       nested unmatched openers, making the pass linear rather than rescanning
+       the suffix for every stray run. */
+    var activeCodeOpeners = new Map();
+    var codeOpenerStack = [];
     var i = 0;
     while (i < n) {
       if (mask[i] === 0 && src.charCodeAt(i) === 96 /* ` */) {
@@ -164,29 +166,20 @@
         var k = i;
         while (k < n && src.charCodeAt(k) === 96) k++;
         var ticks = k - runStart;
-        var j = k;
-        var limit = Math.min(n, j + CODE_SPAN_SEARCH_LIMIT);
-        var closed = false;
-        while (j < limit) {
-          if (mask[j] === 0 && src.charCodeAt(j) === 96) {
-            var k2 = j;
-            while (k2 < n && src.charCodeAt(k2) === 96) k2++;
-            if (k2 - j === ticks) {
-              mark(runStart, k2);
-              i = k2;
-              closed = true;
-              break;
-            }
-            j = k2;
-            continue;
+        if (activeCodeOpeners.has(ticks)) {
+          var opener = activeCodeOpeners.get(ticks);
+          mark(opener.start, k);
+          while (codeOpenerStack.length && codeOpenerStack[codeOpenerStack.length - 1].start >= opener.start) {
+            var stale = codeOpenerStack.pop();
+            if (activeCodeOpeners.get(stale.len) === stale) activeCodeOpeners.delete(stale.len);
           }
-          j++;
-        }
-        if (!closed) {
-          /* Unmatched backtick run is literal text — skip past the opener. */
           i = k;
           continue;
         }
+        var nextOpener = { len: ticks, start: runStart };
+        activeCodeOpeners.set(ticks, nextOpener);
+        codeOpenerStack.push(nextOpener);
+        i = k;
         continue;
       }
       i++;
@@ -210,11 +203,28 @@
      Markdown link rewriting (scanner, not one global regex)
      ========================================================================== */
 
+  var LINK_SCAN_WORK_FACTOR = 4;
+
+  function makeLinkScanState(n) {
+    return { used: 0, limit: n * LINK_SCAN_WORK_FACTOR + 1024, exhausted: false };
+  }
+
+  function scanStep(scan) {
+    if (!scan) return true;
+    scan.used++;
+    if (scan.used > scan.limit) {
+      scan.exhausted = true;
+      return false;
+    }
+    return true;
+  }
+
   /* Skip inline whitespace (spaces, tabs, single newlines) inside a link
      construct. Returns -1 on a masked byte, a blank line, or EOF-after-
      newline — all of which make the construct invalid. */
-  function skipLinkWs(src, i, n, mask) {
+  function skipLinkWs(src, i, n, mask, scan) {
     while (i < n) {
+      if (!scanStep(scan)) return -1;
       if (mask[i]) return -1;
       var c = src.charAt(i);
       if (c === " " || c === "\t") { i++; continue; }
@@ -222,7 +232,10 @@
         var j = i + 1;
         if (c === "\r" && src.charAt(j) === "\n") j++;
         var k = j;
-        while (k < n && (src.charAt(k) === " " || src.charAt(k) === "\t")) k++;
+        while (k < n && (src.charAt(k) === " " || src.charAt(k) === "\t")) {
+          if (!scanStep(scan)) return -1;
+          k++;
+        }
         if (k >= n || src.charAt(k) === "\n" || src.charAt(k) === "\r") return -1;
         i = k;
         continue;
@@ -234,13 +247,13 @@
 
   /* Parse an optional quoted/parenthesized link title starting at m.
      Returns the index just past the title, or -1. */
-  function scanLinkTitle(src, m, n, mask) {
+  function scanLinkTitle(src, m, n, mask, scan) {
     var q = src.charAt(m);
     if (q !== '"' && q !== "'" && q !== "(") return -1;
     var close = q === "(" ? ")" : q;
     var t = m + 1;
     while (t < n) {
-      if (mask[t]) return -1;
+      if (!scanStep(scan)) return -1;
       var c = src.charAt(t);
       if (c === "\\") { t += 2; continue; }
       if (c === close) return t + 1;
@@ -250,10 +263,34 @@
     return -1;
   }
 
+  function scanLabelCodeSpan(src, i, n, scan) {
+    var k = i;
+    while (k < n && src.charAt(k) === "`") {
+      if (!scanStep(scan)) return -1;
+      k++;
+    }
+    var ticks = k - i;
+    var j = k;
+    while (j < n) {
+      if (!scanStep(scan)) return -1;
+      var c = src.charAt(j);
+      if (c === "\n" || c === "\r") return -1;
+      if (c !== "`") { j++; continue; }
+      var end = j;
+      while (end < n && src.charAt(end) === "`") {
+        if (!scanStep(scan)) return -1;
+        end++;
+      }
+      if (end - j === ticks) return end;
+      j = end;
+    }
+    return k;
+  }
+
   /* Try to parse an inline link or image starting at i ('[' or '![').
      Returns { end, destStart, destEnd } or null. Only the destination byte
      range is ever replaced; every surrounding byte is preserved. */
-  function tryParseInlineLink(src, i, n, mask) {
+  function tryParseInlineLink(src, i, n, mask, scan) {
     var j = i;
     if (src.charAt(j) === "!") {
       j++;
@@ -265,9 +302,15 @@
     /* Link text: up to the first unescaped ']'. Nested '[' or a newline
        makes the construct ambiguous — leave it unchanged. */
     while (j < n) {
-      if (mask[j]) return null;
+      if (!scanStep(scan)) return null;
       var c = src.charAt(j);
       if (c === "\\") { j += 2; continue; }
+      if (c === "`") {
+        var codeEnd = scanLabelCodeSpan(src, j, n, scan);
+        if (codeEnd < 0) return null;
+        j = codeEnd;
+        continue;
+      }
       if (c === "]") break;
       if (c === "[" || c === "\n" || c === "\r") return null;
       j++;
@@ -277,13 +320,14 @@
     if (j >= n || src.charAt(j) !== "(") return null;
     j++;
 
-    j = skipLinkWs(src, j, n, mask);
+    j = skipLinkWs(src, j, n, mask, scan);
     if (j < 0 || j >= n) return null;
 
     var destStart, destEnd;
     if (src.charAt(j) === "<") {
       var k = j + 1;
       while (k < n && src.charAt(k) !== ">") {
+        if (!scanStep(scan)) return null;
         if (mask[k] || src.charAt(k) === "\n" || src.charAt(k) === "\r") return null;
         k++;
       }
@@ -297,6 +341,7 @@
       var k2 = j;
       var depth = 0;
       while (k2 < n) {
+        if (!scanStep(scan)) return null;
         if (mask[k2]) return null;
         var c2 = src.charAt(k2);
         if (c2 === "\\") { k2 += 2; continue; }
@@ -312,21 +357,21 @@
     }
 
     /* Optional whitespace + optional title + ')' */
-    var m = skipLinkWs(src, j, n, mask);
+    var m = skipLinkWs(src, j, n, mask, scan);
     if (m < 0) return null;
     if (src.charAt(m) === ")") {
       return { end: m + 1, destStart: destStart, destEnd: destEnd };
     }
-    var titleEnd = scanLinkTitle(src, m, n, mask);
+    var titleEnd = scanLinkTitle(src, m, n, mask, scan);
     if (titleEnd < 0) return null;
-    var e = skipLinkWs(src, titleEnd, n, mask);
+    var e = skipLinkWs(src, titleEnd, n, mask, scan);
     if (e < 0 || src.charAt(e) !== ")") return null;
     return { end: e + 1, destStart: destStart, destEnd: destEnd };
   }
 
   /* Try to parse a reference-style link definition at a line start:
      '[label]: destination "optional title"' followed by end-of-line. */
-  function tryParseReferenceDef(src, i, n, mask) {
+  function tryParseReferenceDef(src, i, n, mask, scan) {
     var j = i;
     var sp = 0;
     while (j < n && src.charAt(j) === " " && sp < 3) { j++; sp++; }
@@ -334,7 +379,7 @@
     if (j >= n || src.charAt(j) !== "[") return null;
     j++;
     while (j < n) {
-      if (mask[j]) return null;
+      if (!scanStep(scan)) return null;
       var c = src.charAt(j);
       if (c === "\\") { j += 2; continue; }
       if (c === "]") break;
@@ -345,13 +390,17 @@
     j++;
     if (j >= n || src.charAt(j) !== ":") return null;
     j++;
-    while (j < n && (src.charAt(j) === " " || src.charAt(j) === "\t")) j++;
+    while (j < n && (src.charAt(j) === " " || src.charAt(j) === "\t")) {
+      if (!scanStep(scan)) return null;
+      j++;
+    }
     if (j >= n || src.charAt(j) === "\n" || src.charAt(j) === "\r" || mask[j]) return null;
 
     var destStart, destEnd;
     if (src.charAt(j) === "<") {
       var k = j + 1;
       while (k < n && src.charAt(k) !== ">") {
+        if (!scanStep(scan)) return null;
         if (mask[k] || src.charAt(k) === "\n" || src.charAt(k) === "\r") return null;
         k++;
       }
@@ -362,6 +411,7 @@
     } else {
       var k2 = j;
       while (k2 < n) {
+        if (!scanStep(scan)) return null;
         if (mask[k2]) return null;
         var c2 = src.charAt(k2);
         if (c2 === " " || c2 === "\t" || c2 === "\n" || c2 === "\r") break;
@@ -375,12 +425,18 @@
 
     /* Rest of the line must be blank or a single valid title. */
     var m = j;
-    while (m < n && (src.charAt(m) === " " || src.charAt(m) === "\t")) m++;
+    while (m < n && (src.charAt(m) === " " || src.charAt(m) === "\t")) {
+      if (!scanStep(scan)) return null;
+      m++;
+    }
     if (m < n && src.charAt(m) !== "\n" && src.charAt(m) !== "\r") {
-      var titleEnd = scanLinkTitle(src, m, n, mask);
+      var titleEnd = scanLinkTitle(src, m, n, mask, scan);
       if (titleEnd < 0) return null;
       m = titleEnd;
-      while (m < n && (src.charAt(m) === " " || src.charAt(m) === "\t")) m++;
+      while (m < n && (src.charAt(m) === " " || src.charAt(m) === "\t")) {
+        if (!scanStep(scan)) return null;
+        m++;
+      }
       if (m < n && src.charAt(m) !== "\n" && src.charAt(m) !== "\r") return null;
     }
     return { end: m, destStart: destStart, destEnd: destEnd };
@@ -391,14 +447,19 @@
     var src = String(markdown);
     var n = src.length;
     var mask = computeMarkdownMask(src);
+    var scan = makeLinkScanState(n);
     var out = [];
     var i = 0;
     while (i < n) {
+      if (!scanStep(scan)) {
+        out.push(src.slice(i));
+        break;
+      }
       if (mask[i]) { out.push(src.charAt(i)); i++; continue; }
       var c = src.charAt(i);
       var atLineStart = i === 0 || src.charAt(i - 1) === "\n";
       if (atLineStart) {
-        var ref = tryParseReferenceDef(src, i, n, mask);
+        var ref = tryParseReferenceDef(src, i, n, mask, scan);
         if (ref) {
           var rdest = src.slice(ref.destStart, ref.destEnd);
           var rresolved = resolveUrlTarget(rdest, baseUrl);
@@ -412,7 +473,7 @@
         }
       }
       if (c === "[" || c === "!") {
-        var link = tryParseInlineLink(src, i, n, mask);
+        var link = tryParseInlineLink(src, i, n, mask, scan);
         if (link) {
           var dest = src.slice(link.destStart, link.destEnd);
           var resolved = resolveUrlTarget(dest, baseUrl);

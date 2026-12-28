@@ -12,13 +12,14 @@ describe('smart URL routing', () => {
     ['https://example.com/report.PDF?download=1', '', 'direct'],
     ['https://raw.githubusercontent.com/org/repo/main/README', '', 'direct'],
     ['https://github.com/org/repo/blob/main/README.md', '', 'direct'],
-    ['https://example.com/essay', 'text/html; charset=utf-8', 'import'],
+    ['https://example.com/essay', 'text/html; charset=utf-8', 'webpage'],
     ['https://example.com/essay', 'text/markdown', 'direct'],
     ['https://example.com/download', 'application/pdf', 'direct'],
     ['https://example.com/essay', '', 'probe'],
     ['https://example.com/page.html', '', 'probe'],
-    ['https://example.com/page.html', 'text/html', 'import'],
-    ['https://example.com/page.htm', 'text/html; charset=utf-8', 'import'],
+    ['https://example.com/page.html', 'text/html', 'webpage'],
+    ['https://example.com/page.htm', 'text/html; charset=utf-8', 'webpage'],
+    ['https://example.com/page.xhtml', 'application/html', 'webpage'],
     ['https://example.com/page.html', 'application/pdf', 'direct'],
   ];
 
@@ -294,4 +295,63 @@ describe('markdown scanner hardening', () => {
     const out = ensureMarkdownH1('Body', 'Line1\nLine2\tTabbed');
     expect(out).toBe('# Line1 Line2 Tabbed\n\nBody');
   });
+
+  test('rewrites valid links whose labels or titles contain inline code text', () => {
+    const md = '[use `code`](dest/page) and [x](dest/page "title with `code` inside")';
+    const out = rewriteMarkdownUrls(md, base);
+    expect(out).toContain('[use `code`](https://www.thecontrarian.in/essay/ayodhya/dest/page)');
+    expect(out).toContain('[x](https://www.thecontrarian.in/essay/ayodhya/dest/page "title with `code` inside")');
+  });
+
+  test('rewrites reference destinations when titles contain inline code text', () => {
+    const md = '[label][ref]\n\n[ref]: dest/page "title with `code` inside"';
+    const out = rewriteMarkdownUrls(md, base);
+    expect(out).toContain('[ref]: https://www.thecontrarian.in/essay/ayodhya/dest/page "title with `code` inside"');
+  });
+
+
+  test('rewrites reference destinations when labels contain inline code text', () => {
+    const md = '[label][ref `code`]\n\n[ref `code`]: dest/page';
+    const out = rewriteMarkdownUrls(md, base);
+    expect(out).toContain('[ref `code`]: https://www.thecontrarian.in/essay/ayodhya/dest/page');
+  });
+
+  test('still does not rewrite a link construct inside an inline code span', () => {
+    const md = '`[code](dest/page)` and [real](dest/page)';
+    const out = rewriteMarkdownUrls(md, base);
+    expect(out).toContain('`[code](dest/page)`');
+    expect(out).toContain('[real](https://www.thecontrarian.in/essay/ayodhya/dest/page)');
+  });
+
+  test('bounds aggregate scanning work for repeated malformed destinations', () => {
+    const hostile = '[a]('.repeat(8000);
+    const started = Date.now();
+    expect(rewriteMarkdownUrls(hostile, base)).toBe(hostile);
+    expect(Date.now() - started).toBeLessThan(500);
+  });
+
+  test('inline-code masking stays linear for dense unmatched backtick runs', () => {
+    const parts = [];
+    for (let run = 1; run <= 2400; run++) parts.push('`'.repeat(run) + 'x');
+    const hostile = parts.join('');
+    const started = Date.now();
+    expect(rewriteMarkdownUrls(hostile, base)).toBe(hostile);
+    expect(Date.now() - started).toBeLessThan(500);
+  });
+
+  test('inline code spans are not truncated by the former closing-search cap', () => {
+    const md = '`' + 'x'.repeat(270000) + '[inside](./code)`\n[real](./page)';
+    const out = rewriteMarkdownUrls(md, base);
+    expect(out).toContain('[inside](./code)');
+    expect(out).toContain('[real](https://www.thecontrarian.in/essay/ayodhya/page)');
+  });
+
+  test('closing a mixed-length outer span invalidates nested unmatched openers', () => {
+    const md = '`a `` [inside](./code) ` [outside](./page) `` [tail](./tail)';
+    const out = rewriteMarkdownUrls(md, base);
+    expect(out).toContain('[inside](./code)');
+    expect(out).toContain('[outside](https://www.thecontrarian.in/essay/ayodhya/page)');
+    expect(out).toContain('[tail](https://www.thecontrarian.in/essay/ayodhya/tail)');
+  });
+
 });

@@ -1356,7 +1356,7 @@
      Webpage import — /api/fetch-webpage + browser-local conversion
      ========================================================================== */
 
-  var WEBPAGE_IMPORT_MODULE_URL = "./webpage-import.js?v=2";
+  var WEBPAGE_IMPORT_MODULE_URL = "./webpage-import.js?v=3";
   var WEBPAGE_IMPORT_MAX_BYTES = 2 * 1024 * 1024 + 16 * 1024;
 
   function webpageAbortError() {
@@ -1388,6 +1388,9 @@
     }
     if (code === "TOO_LARGE" || code === "OUTPUT_TOO_LARGE") {
       return "The fetched page or converted Markdown exceeds FlatWrite's current import size limit.";
+    }
+    if (code === "TABLE_TOO_LARGE") {
+      return "A table in this page is too large to import cleanly.";
     }
     if (code === "RATE_LIMITED") {
       var wait = err && err.retryAfter ? " Try again in " + err.retryAfter + "s." : " Try again shortly.";
@@ -1524,8 +1527,13 @@
 
   async function applyWebpageConversion(result, opts) {
     opts = opts || {};
+    var stillCurrent = typeof opts.isCurrent === "function" ? opts.isCurrent : null;
     var title = await resolveWebpageTitle(result);
+    if (stillCurrent && !stillCurrent()) return null;
     var markdown = composeWebpageMarkdown(result, title);
+    if (stillCurrent && !stillCurrent()) return null;
+    if (typeof opts.beforeApply === "function") opts.beforeApply();
+    if (stillCurrent && !stillCurrent()) return null;
     if (opts.ephemeral) {
       setEphemeralEditorContent(markdown);
     } else {
@@ -2247,18 +2255,27 @@
   function abandonEmbeddedWebpageImport() {
     var job = embeddedWebpageImport;
     if (job) {
-      var wasPending = job.state === "pending";
       job.state = "abandoned";
       if (job.status) job.status.dismiss();
       if (job.controller) {
         try { job.controller.abort(); } catch (_) { /* already settled */ }
       }
-      /* Only a still-pending fetch needs its generation invalidated; a failed
-         job has no in-flight work, so bumping it would needlessly cancel an
-         unrelated concurrent import. */
-      if (wasPending) beginImport();
+      beginImport();
     }
     embeddedWebpageImport = null;
+    try { history.replaceState(null, "", "/"); } catch (_) { /* best-effort */ }
+  }
+
+  function supersedeEmbeddedWebpageImport() {
+    var job = embeddedWebpageImport;
+    if (!job) return;
+    job.settled = true;
+    job.state = "superseded";
+    embeddedWebpageImport = null;
+    if (job.status) job.status.dismiss();
+    if (job.controller) {
+      try { job.controller.abort(); } catch (_) { /* already settled */ }
+    }
     try { history.replaceState(null, "", "/"); } catch (_) { /* best-effort */ }
   }
 
@@ -2285,7 +2302,15 @@
       if (job.status) job.status.dismiss();
       return;
     }
-    var applied = await applyWebpageConversion(result, { ephemeral: true });
+    var jobOwnsImport = function () {
+      return !job.settled && embeddedWebpageImport === job &&
+        job.state === "pending" && job.generation === currentImportGeneration;
+    };
+    var applied = await applyWebpageConversion(result, {
+      ephemeral: true,
+      isCurrent: jobOwnsImport,
+    });
+    if (!applied) return;
     if (job.settled || embeddedWebpageImport !== job || job.state !== "pending") return;
     if (job.generation !== currentImportGeneration) {
       job.settled = true;
@@ -6051,6 +6076,8 @@
        this invocation cannot insert after the user dismisses the dialog. */
     var modalEpoch = 0;
     var activeWebpageAbort = null;
+    var activeProbeAbort = null;
+    var probeGeneration = 0;
     urlInput.value = options.url || "";
     status.textContent = options.status || "";
     status.className = options.error ? "load-url-status error" : "load-url-status";
@@ -6064,8 +6091,15 @@
       return epoch === modalEpoch && isCurrentImport(gen);
     }
 
+    function abortActiveProbe() {
+      if (!activeProbeAbort) return;
+      try { activeProbeAbort.abort(); } catch (_) { /* already settled */ }
+      activeProbeAbort = null;
+    }
+
     function close() {
       modalEpoch++;
+      abortActiveProbe();
       if (activeWebpageAbort) {
         try { activeWebpageAbort.abort(); } catch (_) { /* already settled */ }
         activeWebpageAbort = null;
@@ -6123,8 +6157,13 @@
           }
         }
         if (!importStillCurrent(epoch, thisGen)) return;
-        var applied = await applyWebpageConversion(result, { ephemeral: !!context.ephemeral });
-        if (!importStillCurrent(epoch, thisGen)) return;
+        var modalOwnsImport = function () { return importStillCurrent(epoch, thisGen); };
+        var applied = await applyWebpageConversion(result, {
+          ephemeral: !!context.ephemeral,
+          isCurrent: modalOwnsImport,
+          beforeApply: supersedeEmbeddedWebpageImport,
+        });
+        if (!applied || !importStillCurrent(epoch, thisGen)) return;
         if (context.ephemeral) {
           embeddedWebpageImport = null;
           history.replaceState(null, "", "/");
@@ -6281,7 +6320,13 @@
       // Capture the import generation when the request starts. If the user
       // kicks off a newer import while this probe is in flight, the stale
       // fallback must not supersede it.
+      abortActiveProbe();
       var fetchGen = currentImportGeneration;
+      var probeEpoch = modalEpoch;
+      var probeId = ++probeGeneration;
+      var probeStillCurrent = function () {
+        return probeEpoch === modalEpoch && probeId === probeGeneration && isCurrentImport(fetchGen);
+      };
       /* Ephemeral (deep-link retry) semantics apply only while the prefilled
          target URL is unchanged; editing it turns this into a normal import. */
       var context = {
@@ -6308,15 +6353,27 @@
       var filename = deriveFilenameFromUrl(url);
 
       var initialRoute = decideUrlRoute(url, "");
-      if (initialRoute === "import") {
+      if (initialRoute === "webpage") {
+        doImportWebpage(url, context);
+        return;
+      }
+      if (initialRoute === "document") {
         doImportRemoteDocument(url, context);
         return;
       }
 
       // Fetch once so extensionless URLs can be routed by response
       // Content-Type. Known raw/file URLs still remain on the direct path.
-      fetch(rewriteGitHubFetchUrl(url))
+      var probeController = typeof AbortController !== "undefined" ? new AbortController() : null;
+      activeProbeAbort = probeController;
+      fetch(rewriteGitHubFetchUrl(url), probeController ? { signal: probeController.signal } : undefined)
         .then(function (res) {
+          if (!probeStillCurrent()) {
+            if (res.body && typeof res.body.cancel === "function") {
+              res.body.cancel().catch(function () {});
+            }
+            return null;
+          }
           if (!res.ok) throw new Error("HTTP " + res.status);
           var contentType = res.headers.get("Content-Type") || "";
           if (isWebpageContentType(contentType)) {
@@ -6330,14 +6387,21 @@
             return null;
           }
           var route = decideUrlRoute(url, contentType);
-          if (route === "import") {
+          if (route === "webpage") {
+            if (res.body && typeof res.body.cancel === "function") {
+              res.body.cancel().catch(function () {});
+            }
+            doImportWebpage(url, context);
+            return null;
+          }
+          if (route === "document") {
             doImportRemoteDocument(url, context);
             return null;
           }
           return res.blob();
         })
         .then(function (blob) {
-          if (!blob) return;
+          if (!blob || !probeStillCurrent()) return;
           btnFetch.disabled = false;
           close();
           // Wrap the Blob in a File so the dispatcher's filename
@@ -6366,7 +6430,7 @@
           // direct-only because /api/fetch-document intentionally allows only
           // extract-core conversion types; HTML pages discovered this way are
           // retried once through /api/fetch-webpage by doImportRemoteDocument.
-          if (!isCurrentImport(fetchGen)) return;
+          if (!probeStillCurrent()) return;
           var fallbackRoute = window.FlatwriteExtractDrop
             ? window.FlatwriteExtractDrop.routeDroppedFile(filename)
             : routeDroppedFileInline(filename);
@@ -6380,6 +6444,9 @@
             + (detail ? " (" + detail + ")" : "");
           status.className = "load-url-status error";
           console.error("[load-url]", err);
+        })
+        .finally(function () {
+          if (activeProbeAbort === probeController) activeProbeAbort = null;
         });
     }
 

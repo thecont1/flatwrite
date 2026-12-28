@@ -347,6 +347,212 @@ test('deep-link toast Cancel aborts the import and strips the address bar', asyn
   expect(await editorValue(page)).toBe('');
 });
 
+
+test('stale direct probe cannot dispatch an import after the modal closes', async ({ page }) => {
+  const probeUrl = 'https://example.com/stale-probe';
+  let probeStarted;
+  const started = new Promise(resolve => { probeStarted = resolve; });
+  let releaseProbe;
+  const gate = new Promise(resolve => { releaseProbe = resolve; });
+  await page.route(probeUrl, async route => {
+    probeStarted();
+    await gate;
+    return route.fulfill({
+      status: 200,
+      contentType: 'text/html; charset=utf-8',
+      body: '<html><body>probe</body></html>',
+    });
+  });
+  const webCalls = await mockFetchWebpage(page);
+  const docCalls = await countRoute(page, /\/api\/fetch-document/);
+
+  await page.goto('/', { waitUntil: 'networkidle' });
+  await openLoadModal(page, probeUrl);
+  await page.click('#load-modal-insert');
+  await started;
+  await page.click('#load-modal-cancel');
+  await page.waitForSelector('#load-modal-overlay', { state: 'hidden' });
+
+  releaseProbe();
+  await page.waitForTimeout(800);
+  expect(await editorValue(page)).toBe('');
+  expect(webCalls).toHaveLength(0);
+  expect(docCalls.count).toBe(0);
+});
+
+test('closing the modal aborts an in-flight direct probe', async ({ page }) => {
+  const probeUrl = 'https://example.com/abortable-probe';
+  await page.addInitScript((target) => {
+    window.__probeAbortEvents = 0;
+    const originalFetch = window.fetch;
+    window.fetch = function (input, init) {
+      const requestUrl = typeof input === 'string' ? input : input && input.url;
+      if (requestUrl === target && init && init.signal) {
+        init.signal.addEventListener('abort', () => {
+          window.__probeAbortEvents += 1;
+        }, { once: true });
+      }
+      return originalFetch.apply(this, arguments);
+    };
+  }, probeUrl);
+
+  let probeStarted;
+  const started = new Promise(resolve => { probeStarted = resolve; });
+  let releaseProbe;
+  const gate = new Promise(resolve => { releaseProbe = resolve; });
+  await page.route(probeUrl, async route => {
+    probeStarted();
+    await gate;
+    try {
+      await route.fulfill({
+        status: 200,
+        contentType: 'text/html; charset=utf-8',
+        body: '<html><body>probe</body></html>',
+      });
+    } catch (_) {
+      // The browser may already have discarded the request after the abort.
+    }
+  });
+
+  await page.goto('/', { waitUntil: 'networkidle' });
+  await openLoadModal(page, probeUrl);
+  await page.click('#load-modal-insert');
+  await started;
+  await page.click('#load-modal-cancel');
+  await page.waitForSelector('#load-modal-overlay', { state: 'hidden' });
+
+  await page.waitForFunction(() => window.__probeAbortEvents === 1);
+  releaseProbe();
+});
+
+test('starting a newer probe aborts the previous direct probe', async ({ page }) => {
+  const firstUrl = 'https://example.com/first-probe';
+  const secondUrl = 'https://example.com/second-probe';
+  await page.addInitScript((target) => {
+    window.__firstProbeAbortEvents = 0;
+    const originalFetch = window.fetch;
+    window.fetch = function (input, init) {
+      const requestUrl = typeof input === 'string' ? input : input && input.url;
+      if (requestUrl === target && init && init.signal) {
+        init.signal.addEventListener('abort', () => {
+          window.__firstProbeAbortEvents += 1;
+        }, { once: true });
+      }
+      return originalFetch.apply(this, arguments);
+    };
+  }, firstUrl);
+
+  let firstStarted;
+  const started = new Promise(resolve => { firstStarted = resolve; });
+  let releaseFirst;
+  const firstGate = new Promise(resolve => { releaseFirst = resolve; });
+  await page.route(firstUrl, async route => {
+    firstStarted();
+    await firstGate;
+    try {
+      await route.fulfill({ status: 200, contentType: 'text/markdown', body: '# First' });
+    } catch (_) {
+      // The first request is expected to be aborted by the newer probe.
+    }
+  });
+  await page.route(secondUrl, route => route.fulfill({
+    status: 200,
+    contentType: 'text/html; charset=utf-8',
+    body: '<html><body>second probe</body></html>',
+  }));
+  const webCalls = await mockFetchWebpage(page, route => fulfillFetchWebpage(route, {
+    body: articleBody(),
+    sourceUrl: secondUrl,
+  }));
+
+  await page.goto('/', { waitUntil: 'networkidle' });
+  await openLoadModal(page, firstUrl);
+  await page.click('#load-modal-insert');
+  await started;
+
+  await page.fill('#load-url-input', secondUrl);
+  await page.press('#load-url-input', 'Enter');
+
+  await page.waitForFunction(() => window.__firstProbeAbortEvents === 1);
+  await page.waitForSelector('#load-modal-overlay', { state: 'hidden' });
+  await waitForEditorText(page, 'Local Indexing Notes');
+  expect(webCalls).toHaveLength(1);
+  expect(webCalls[0].url).toBe(secondUrl);
+  releaseFirst();
+});
+
+test('successful modal import retires a pending deep-link job', async ({ page }) => {
+  let releaseInitial;
+  const initialGate = new Promise(resolve => { releaseInitial = resolve; });
+  const manualUrl = 'https://example.com/manual.html';
+  const manualBody = [
+    '<!doctype html><html><head><title>Manual Imported Page</title></head><body><main><article>',
+    '<h1>Manual Imported Page</h1>',
+    '<p>', 'manual conversion sentinel prose for extraction. '.repeat(12), '</p>',
+    '</article></main></body></html>',
+  ].join('');
+  await mockFetchWebpage(page, async route => {
+    const target = route.request().postDataJSON().url;
+    if (target === ARTICLE_URL) {
+      await initialGate;
+      return fulfillFetchWebpage(route, { body: articleBody(), sourceUrl: ARTICLE_URL });
+    }
+    return fulfillFetchWebpage(route, { body: manualBody, sourceUrl: manualUrl });
+  });
+
+  await page.goto(ARTICLE_PATH, { waitUntil: 'domcontentloaded' });
+  await page.waitForSelector('.fw-toast-persistent', { timeout: 15000 });
+
+  await openLoadModal(page, manualUrl);
+  await page.click('#load-modal-insert');
+  await page.waitForSelector('#load-modal-overlay', { state: 'hidden' });
+  await waitForEditorText(page, 'manual conversion sentinel');
+
+  expect(new URL(page.url()).pathname).toBe('/');
+  await page.waitForFunction(() => !document.querySelector('.fw-toast-persistent'));
+
+  releaseInitial();
+  await page.waitForTimeout(900);
+  const md = await editorValue(page);
+  expect(md).toContain('manual conversion sentinel');
+  expect(md).not.toContain('deterministic extraction matters');
+});
+
+test('real edit during a deep-link retry invalidates the late retry response', async ({ page }) => {
+  let attempt = 0;
+  let releaseRetry;
+  const retryGate = new Promise(resolve => { releaseRetry = resolve; });
+  await mockFetchWebpage(page, async route => {
+    attempt++;
+    if (attempt === 1) {
+      return fulfillFetchWebpage(route, {
+        status: 502,
+        code: 'UPSTREAM_ERROR',
+        error: 'Could not fetch the URL.',
+      });
+    }
+    await retryGate;
+    return fulfillFetchWebpage(route, { body: articleBody(), sourceUrl: ARTICLE_URL });
+  });
+
+  await page.goto(ARTICLE_PATH, { waitUntil: 'domcontentloaded' });
+  await page.waitForSelector('#load-modal-overlay:not(.hidden)', { timeout: 20000 });
+  await page.click('#load-modal-insert');
+  await expect(page.locator('#load-url-status')).toContainText('Fetching', { timeout: 15000 });
+
+  await page.evaluate(() => {
+    const el = document.querySelector('#editor');
+    el.value = 'USER TYPED DURING RETRY';
+    el.dispatchEvent(new Event('input'));
+  });
+  expect(new URL(page.url()).pathname).toBe('/');
+
+  releaseRetry();
+  await page.waitForTimeout(900);
+  expect(await editorValue(page)).toBe('USER TYPED DURING RETRY');
+  expect(attempt).toBe(2);
+});
+
 /* --------------------------------------------------------------------------
    10. Dirty manual import requires confirmation
    -------------------------------------------------------------------------- */
