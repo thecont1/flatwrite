@@ -134,4 +134,106 @@ describe("webpage-import conversion", () => {
     });
     expect(result.markdown).toContain("café");
   });
+
+  test("code blocks preserve highlighted text, copy-control removal, and blank lines", async () => {
+    const html = '<!doctype html><html><head><title>Code fixture</title></head><body><main><article><h1>Code fixture</h1><p>' + 'Enough coherent prose for extraction. '.repeat(12) + '</p><pre><code class="language-js"><span class="hljs-comment">// keep this comment</span>\nconst a = 1;\n\n\n<span class="highlight-line">const b = 2;</span><span class="copy-button">Copy</span></code></pre></article></main></body></html>';
+    const result = await convertWebpageBytes({
+      bytes: new TextEncoder().encode(html),
+      contentType: "text/html",
+      finalUrl: "https://fixture.example/code",
+      kind: "html",
+      domContext: domContext(),
+      libs: LIBS,
+    });
+    expect(result.markdown).toContain("// keep this comment");
+    expect(result.markdown).toContain("const a = 1;\n\n\nconst b = 2;");
+    expect(result.markdown).not.toContain("Copy");
+  });
+
+  test("table cells preserve inline markdown, line breaks, and empty-cell positions", async () => {
+    const html = '<!doctype html><html><head><title>Table fixture</title></head><body><main><article><h1>Table fixture</h1><p>' + 'Enough coherent prose for extraction. '.repeat(12) + '</p><table><tr><th>A</th><th>B</th><th>C</th></tr><tr><td>one</td><td><a href="/docs">Read docs</a> <em>now</em> <code>a|b</code></td><td></td></tr><tr><td colspan="2">two<br>lines</td><td>three</td></tr></table></article></main></body></html>';
+    const result = await convertWebpageBytes({
+      bytes: new TextEncoder().encode(html),
+      contentType: "text/html",
+      finalUrl: "https://fixture.example/table",
+      kind: "html",
+      domContext: domContext(),
+      libs: LIBS,
+    });
+    expect(result.markdown).toContain("[Read docs](https://fixture.example/docs) *now* `a\\|b`");
+    expect(result.markdown).toContain("| one | [Read docs](https://fixture.example/docs) *now* `a\\|b` |  |");
+    expect(result.markdown).toContain("| two<br>lines |  | three |");
+  });
+
+  test("hidden challenge markup does not classify a visible article as a challenge", async () => {
+    const html = '<!doctype html><html><head><title>Legitimate article</title></head><body><main><article><h1>Legitimate article</h1><p>' + 'Legitimate article prose for extraction. '.repeat(40) + '</p><div style="display:none"><form class="captcha"><input type="password" name="captcha-token"></form></div></article></main></body></html>';
+    const result = await convertWebpageBytes({
+      bytes: new TextEncoder().encode(html),
+      contentType: "text/html",
+      finalUrl: "https://fixture.example/legitimate",
+      kind: "html",
+      domContext: domContext(),
+      libs: LIBS,
+    });
+    expect(result.markdown).toContain("Legitimate article");
+  });
+
+  test("xhtml responses are normalized through the HTML parser path", async () => {
+    const seenMimes = [];
+    const capturingDomContext = {
+      parseHTML(html, mime) {
+        seenMimes.push(mime);
+        return domContext().parseHTML(html, mime);
+      },
+    };
+    const html = '<!doctype html><html><head><title>XHTML fixture</title></head><body><main><article><h1>XHTML fixture</h1><p>' + 'Enough coherent prose for extraction. '.repeat(12) + '</p></article></main></body></html>';
+    const result = await convertWebpageBytes({
+      bytes: new TextEncoder().encode(html),
+      contentType: "application/xhtml+xml",
+      finalUrl: "https://fixture.example/xhtml",
+      kind: "html",
+      domContext: capturingDomContext,
+      libs: LIBS,
+    });
+    expect(result.markdown).toContain("Enough coherent prose");
+    expect(seenMimes.length).toBeGreaterThan(0);
+    expect(seenMimes.every((mime) => mime === "text/html")).toBe(true);
+  });
+
+  test("relative base href is normalized to an absolute URL before extraction", async () => {
+    const parsedDocs = [];
+    const capturingDomContext = {
+      parseHTML(html, mime) {
+        const doc = domContext().parseHTML(html, mime);
+        parsedDocs.push(doc);
+        return doc;
+      },
+    };
+    const html = '<!doctype html><html><head><base href="../articles/"><title>Relative base</title></head><body><main><article><h1>Relative base</h1><p>' + 'Enough coherent prose for extraction. '.repeat(12) + '</p><p><a href="next/page.html">Next</a></p></article></main></body></html>';
+    const result = await convertWebpageBytes({
+      bytes: new TextEncoder().encode(html),
+      contentType: "text/html",
+      finalUrl: "https://fixture.example/section/deep/page.html",
+      kind: "html",
+      domContext: capturingDomContext,
+      libs: LIBS,
+    });
+    expect(result.markdown).toContain("https://fixture.example/section/articles/next/page.html");
+    const base = parsedDocs[0] && parsedDocs[0].querySelector("base[href]");
+    expect(base && base.getAttribute("href")).toBe("https://fixture.example/section/articles/");
+  });
+
+  test("expanded table grids are budgeted", async () => {
+    const rows = Array.from({ length: 500 }, () => '<tr><td rowspan="50" colspan="50">x</td></tr>').join('');
+    const html = '<!doctype html><html><head><title>Large table</title></head><body><main><article><h1>Large table</h1><p>' + 'Enough coherent prose for extraction. '.repeat(12) + '</p><table><tr><th>A</th></tr>' + rows + '</table></article></main></body></html>';
+    await expect(convertWebpageBytes({
+      bytes: new TextEncoder().encode(html),
+      contentType: "text/html",
+      finalUrl: "https://fixture.example/large-table",
+      kind: "html",
+      domContext: domContext(),
+      libs: LIBS,
+    })).rejects.toMatchObject({ code: "TABLE_TOO_LARGE" });
+  });
+
 });

@@ -9,6 +9,7 @@ const NOISE_EXACT_CLASS_RE = /(^|[\s_-])(ln|line-number|line-num|lineno|line-no|
 const CHALLENGE_KEYWORD_RE = /captcha|unusual traffic|verify you are human|checking your browser|cloudflare ray id|request was blocked|access denied|are you a robot|bot verification|security check|please verify|not a robot/i;
 const CHALLENGE_STRUCTURE_RE = /captcha|recaptcha|hcaptcha|turnstile|cf-chl|cf-challenge|challenge-form|challenge-running|browser-verification|robot-check|are-you-a-robot/i;
 const MATH_CONTAINER_RE = /mathjax|katex|math-tex|math-inline|math-display|math-block/i;
+const MAX_EXPANDED_TABLE_CELLS = 20000;
 
 export class WebpageImportError extends Error {
   constructor(code, message, details = {}) {
@@ -119,6 +120,15 @@ function isHiddenElement(el) {
   return false;
 }
 
+function isEffectivelyHidden(el) {
+  let node = el;
+  while (node && node.nodeType === 1) {
+    if (isHiddenElement(node)) return true;
+    node = node.parentNode;
+  }
+  return false;
+}
+
 function visibleText(root) {
   const parts = [];
   function walk(node) {
@@ -139,6 +149,7 @@ function visibleText(root) {
 function hasChallengeStructure(doc) {
   const candidates = doc.querySelectorAll('iframe,input,form,div,span,section,aside');
   for (const el of Array.from(candidates)) {
+    if (isEffectivelyHidden(el)) continue;
     const tag = el.nodeName;
     if (tag === 'IFRAME') {
       const src = el.getAttribute('src') || '';
@@ -179,19 +190,22 @@ function analyzeChallenge(doc) {
   return { blocked, keyword, structural, textLength: compactLength };
 }
 
+function resolveBaseUrl(href, finalUrl) {
+  try {
+    const resolved = new URL(href, finalUrl);
+    if (resolved.protocol !== 'http:' && resolved.protocol !== 'https:') return null;
+    resolved.hash = '';
+    return resolved.toString();
+  } catch {
+    return null;
+  }
+}
+
 function computeBaseUrl(doc, finalUrl) {
   const baseEl = doc.querySelector('base[href]');
   if (baseEl) {
-    try {
-      const href = baseEl.getAttribute('href');
-      const resolved = new URL(href, finalUrl);
-      if (resolved.protocol === 'http:' || resolved.protocol === 'https:') {
-        resolved.hash = '';
-        return resolved.toString();
-      }
-    } catch {
-      // Invalid base URLs fall back to the final source URL.
-    }
+    const resolved = resolveBaseUrl(baseEl.getAttribute('href'), finalUrl);
+    if (resolved) return resolved;
   }
   return finalUrl;
 }
@@ -459,6 +473,9 @@ function isNoiseElement(el) {
   if (isHiddenElement(el)) return true;
   const className = el.getAttribute && el.getAttribute('class') || '';
   const label = `${el.id || ''} ${typeof el.className === 'string' ? el.className : ''} ${el.getAttribute('role') || ''}`;
+  if (el.nodeName === 'PRE' || el.nodeName === 'CODE' || closestTagName(el, ['PRE', 'CODE'])) {
+    return NOISE_EXACT_CLASS_RE.test(className) || NOISE_EXACT_CLASS_RE.test(el.id || '');
+  }
   return NOISE_CLASS_RE.test(label) || NOISE_EXACT_CLASS_RE.test(className);
 }
 
@@ -556,7 +573,7 @@ function dedupeFigureCaptions(root) {
 }
 
 function removeEmptyBlocks(root) {
-  const candidates = Array.from(root.querySelectorAll('p,div,section,article,li,blockquote,pre,td,th'));
+  const candidates = Array.from(root.querySelectorAll('p,div,section,article,li,blockquote,pre'));
   for (const el of candidates) {
     if ((el.textContent || '').trim()) continue;
     if (el.querySelector('img,audio,video,table,ul,ol,pre,code,math,picture,figure')) continue;
@@ -564,9 +581,29 @@ function removeEmptyBlocks(root) {
   }
 }
 
-function cellText(cell) {
-  const text = (cell.textContent || '').replace(/\s+/g, ' ').trim();
-  return text.replace(/\|/g, '\\|').replace(/</g, '\\<');
+function escapeTablePipes(text) {
+  let out = '';
+  let backslashes = 0;
+  for (const ch of String(text || '')) {
+    if (ch === '\\') {
+      out += ch;
+      backslashes += 1;
+      continue;
+    }
+    if (ch === '|' && backslashes % 2 === 0) out += '\\';
+    out += ch;
+    backslashes = 0;
+  }
+  return out;
+}
+
+function cellMarkdown(cell, convertCell) {
+  const converted = String(convertCell(cell) || '')
+    .replace(/\r\n?/g, '\n')
+    .trim()
+    .replace(/[ \t]*\n[ \t]*/g, '<br>')
+    .replace(/(?:<br>){2,}/g, '<br>');
+  return escapeTablePipes(converted);
 }
 
 function rowCells(row, table) {
@@ -577,10 +614,11 @@ function tableRows(table) {
   return Array.from(table.querySelectorAll('tr')).filter((row) => closestTagName(row, ['TABLE']) === table);
 }
 
-function tableToMarkdown(table, warnings) {
+function tableToMarkdown(table, warnings, convertCell) {
   const rows = tableRows(table);
   if (!rows.length) return '';
   let hasSpan = false;
+  let expandedCells = 0;
   const occupied = [];
   const texts = [];
   function ensure(row, col) {
@@ -595,7 +633,11 @@ function tableToMarkdown(table, warnings) {
       const rowspan = Math.max(1, Math.min(50, parseInt(cell.getAttribute('rowspan') || '1', 10) || 1));
       const colspan = Math.max(1, Math.min(50, parseInt(cell.getAttribute('colspan') || '1', 10) || 1));
       if (rowspan > 1 || colspan > 1) hasSpan = true;
-      const text = cellText(cell);
+      const text = cellMarkdown(cell, convertCell);
+      expandedCells += rowspan * colspan;
+      if (expandedCells > MAX_EXPANDED_TABLE_CELLS) {
+        fail('TABLE_TOO_LARGE', 'A table in this page is too large to import cleanly.');
+      }
       for (let r = 0; r < rowspan; r += 1) {
         for (let c = 0; c < colspan; c += 1) {
           ensure(rowIndex + r, col + c);
@@ -648,7 +690,42 @@ function collectPreText(node) {
     if (/^(DIV|P|LI|TR|H[1-6]|SECTION|ARTICLE)$/.test(tag)) out += '\n';
   }
   walk(node);
-  return out.replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n');
+  return out;
+}
+
+function fenceMarker(line) {
+  const match = String(line || '').match(/^ {0,3}(`{3,}|~{3,})/);
+  if (!match) return null;
+  return { char: match[1][0], length: match[1].length };
+}
+
+function collapseBlankLinesOutsideFences(markdown) {
+  const lines = String(markdown || '').split('\n');
+  const out = [];
+  let fence = null;
+  let blankRun = 0;
+  for (const line of lines) {
+    const marker = fenceMarker(line);
+    if (fence) {
+      out.push(line);
+      if (marker && marker.char === fence.char && marker.length >= fence.length) fence = null;
+      continue;
+    }
+    if (marker) {
+      fence = marker;
+      blankRun = 0;
+      out.push(line);
+      continue;
+    }
+    if (/^[ \t]*$/.test(line)) {
+      blankRun += 1;
+      if (blankRun === 1) out.push('');
+      continue;
+    }
+    blankRun = 0;
+    out.push(line);
+  }
+  return out.join('\n');
 }
 
 function codeLanguage(node) {
@@ -704,7 +781,7 @@ function configureTurndown(libs, state) {
   service.addRule('flatwriteTable', {
     filter: 'table',
     replacement(content, node) {
-      return tableToMarkdown(node, state.warnings);
+      return tableToMarkdown(node, state.warnings, (cell) => service.turndown(cell.innerHTML || ''));
     },
   });
   return service;
@@ -714,10 +791,19 @@ function configureTurndown(libs, state) {
    internal _fixRelativeUris would resolve article links against flatwrite.md
    (or the deep-link path) instead of the source page. Pin the document base
    to the final source URL unless the page declares its own <base href>,
-   which must win per HTML rules. */
+   which is first resolved to an absolute HTTP(S) URL so it can win per HTML
+   rules without inheriting flatwrite.md. */
 function ensureDocumentBase(doc, finalUrl) {
-  if (!doc || !doc.querySelector || doc.querySelector('base[href]')) return;
-  if (typeof doc.createElement !== 'function') return;
+  if (!doc || !doc.querySelector || typeof doc.createElement !== 'function') return;
+  const existing = doc.querySelector('base[href]');
+  if (existing) {
+    const resolved = resolveBaseUrl(existing.getAttribute('href'), finalUrl);
+    if (resolved) {
+      existing.setAttribute('href', resolved);
+      return;
+    }
+    removeNode(existing);
+  }
   const base = doc.createElement('base');
   base.setAttribute('href', finalUrl);
   const head = doc.head || (doc.getElementsByTagName && doc.getElementsByTagName('head')[0]);
@@ -727,20 +813,17 @@ function ensureDocumentBase(doc, finalUrl) {
   }
 }
 
-function parseHtml(domContext, html, contentType) {
+function parseHtml(domContext, html) {
   if (!domContext || typeof domContext.parseHTML !== 'function') {
     fail('CONVERSION_FAILED', 'No DOM parser is available for webpage conversion.');
   }
-  const isXhtml = /xhtml|xml/i.test(contentType || '');
   try {
-    const doc = domContext.parseHTML(html, isXhtml ? 'application/xhtml+xml' : 'text/html');
+    const doc = domContext.parseHTML(html, 'text/html');
     if (hasParserError(doc)) {
-      if (isXhtml) return domContext.parseHTML(html, 'text/html');
       fail('MALFORMED_CONTENT', 'The webpage HTML could not be parsed.');
     }
     return doc;
   } catch (error) {
-    if (isXhtml && !(error instanceof WebpageImportError)) return domContext.parseHTML(html, 'text/html');
     if (error instanceof WebpageImportError) throw error;
     fail('MALFORMED_CONTENT', 'The webpage HTML could not be parsed.');
   }
@@ -906,7 +989,7 @@ export async function convertWebpageBytes(options = {}) {
 
   const domContext = options.domContext || defaultDomContext();
   const libs = resolveLibs(options.libs);
-  const sourceDoc = parseHtml(domContext, decoded, contentType);
+  const sourceDoc = parseHtml(domContext, decoded);
   ensureDocumentBase(sourceDoc, finalUrl);
   const fallbackMetadata = extractFallbackMetadata(sourceDoc, finalUrl);
   const baseUrl = computeBaseUrl(sourceDoc, finalUrl);
@@ -948,12 +1031,12 @@ export async function convertWebpageBytes(options = {}) {
     fail('EMPTY_EXTRACTION', 'The webpage extraction produced no content.');
   }
 
-  const cleanupDoc = parseHtml(domContext, articleHtml, 'text/html');
+  const cleanupDoc = parseHtml(domContext, articleHtml);
   const cleanupRoot = cleanupDoc.body || cleanupDoc.documentElement;
   cleanExtractedRoot(cleanupRoot, baseUrl, warnings);
   let markdown = turndown.turndown(cleanupRoot);
   markdown = restoreMathSentinels(markdown, mathReplacements);
-  markdown = markdown.replace(/\n{3,}/g, '\n\n').trim();
+  markdown = collapseBlankLinesOutsideFences(markdown).trim();
   if (!markdown) fail('EMPTY_EXTRACTION', 'The webpage extraction produced no Markdown.');
   const markdownTextLength = markdown.replace(/\s+/g, '').length;
   if (markdownTextLength < 40) fail('EMPTY_EXTRACTION', 'The webpage extraction produced no useful Markdown.');
