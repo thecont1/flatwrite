@@ -197,7 +197,11 @@ async function main() {
   if (args.json) console.log(JSON.stringify(rows, null, 2));
   else printTable(rows);
   const skipped = rows.filter(row => row.conversion && row.conversion.skipped).length;
-  if (skipped) console.log(`conversion skipped for ${skipped}/${rows.length} row(s)`);
+  if (skipped) {
+    const summary = `conversion skipped for ${skipped}/${rows.length} row(s)`;
+    if (args.json) console.error(summary);
+    else console.log(summary);
+  }
 }
 
 main().catch(error => {

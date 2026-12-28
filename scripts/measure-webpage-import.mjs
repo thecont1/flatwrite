@@ -138,11 +138,11 @@ async function measureConversion(page, payload, runs) {
   }, { ...payload, runs });
 }
 
-async function measureDeepLink(browser, base, targetUrl, label) {
+async function measureDeepLink(context, base, targetUrl, label) {
   // targetUrl like https://scroll.in/article/... → deep link /scroll.in/article/...
   const u = new URL(targetUrl);
   const deepPath = '/' + u.host + u.pathname + u.search;
-  const page = await browser.newPage();
+  const page = await context.newPage();
   const t0 = performance.now();
   await page.goto(base + deepPath, { waitUntil: 'domcontentloaded' });
   // Wait for the deep-link import to populate the editor (non-empty).
@@ -229,8 +229,13 @@ async function main() {
   const deepLinks = [];
   if (args.deepLink && !args.fixturesOnly) {
     const scroll = LIVE_URLS.find(([, u]) => u.includes('scroll.in'))[1];
-    deepLinks.push(await measureDeepLink(browser, args.base, scroll, 'scroll-cold'));
-    deepLinks.push(await measureDeepLink(browser, args.base, scroll, 'scroll-warm'));
+    const deepLinkContext = await browser.newContext();
+    try {
+      deepLinks.push(await measureDeepLink(deepLinkContext, args.base, scroll, 'scroll-cold'));
+      deepLinks.push(await measureDeepLink(deepLinkContext, args.base, scroll, 'scroll-warm'));
+    } finally {
+      await deepLinkContext.close();
+    }
   }
 
   await browser.close();
