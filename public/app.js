@@ -4933,6 +4933,19 @@
         + 'body.engine-none main { padding: 2rem 1rem; }'
         /* Paged modes: body fills the iframe viewport */
         + 'body.engine-pagedjs, body.engine-vivliostyle { max-width: none; margin: 0; background: transparent !important; }'
+        /* _setPagedCanvasExtent pins body to the *scaled* flow extent while
+           .pagedjs_pages inside keeps its unscaled layout size (transform:
+           scale() does not affect layout overflow). Because docCss sets
+           overflow-x: hidden on body, the spec computes overflow-y as auto,
+           which turned body into a second nested scroll container: it
+           rendered its own native scrollbar next to the custom document
+           position indicator, and it swallowed the first few thousand pixels
+           of wheel scrolling (body.scrollTop) before the viewport scroller
+           moved at all. Clip both axes so body is not a scroll container:
+           overflow: clip where supported, overflow: hidden as fallback, and
+           hide body scrollbars outright for engines on the fallback path. */
+        + 'body.engine-pagedjs { overflow: hidden; overflow: clip; scrollbar-width: none; -ms-overflow-style: none; }'
+        + 'body.engine-pagedjs::-webkit-scrollbar { display: none; }'
         + '</style>'
         + (mode !== "read" ? '<style id="_fw_stripe">' + stripePlaceholderCss() + ' .pagedjs_sheet, .pagedjs_pagebox, .pagedjs_area { background: #fff !important; }</style>' : '')
         + '</head><body class="engine-' + renderEngineKey + '"><main><div class="fw-column-flow">' + renderedHTML + '</div></main>'
