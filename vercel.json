@@ -4,7 +4,15 @@
     { "src": "/api/agent-render", "dest": "/api/agent-render.js" },
     { "src": "/api/agent-assist", "dest": "/api/agent-assist.js" },
     { "src": "/api/fetch-document", "dest": "/api/fetch-document.js" },
-    { "src": "/api/import-url", "dest": "/api/import-url.js" }
+    { "src": "/api/fetch-webpage", "dest": "/api/fetch-webpage.js" },
+    { "src": "/api/import-url", "dest": "/api/import-url.js" },
+    { "src": "/api/share", "dest": "/api/share.js" },
+    { "src": "/api/s", "dest": "/api/s.js" },
+    { "src": "/api", "dest": "/api/not-found.js" },
+    { "src": "/api/(.*)", "dest": "/api/not-found.js" }
+  ],
+  "rewrites": [
+    { "source": "/((?!api(?:/|$)|[.]well-known(?:/|$)).*)", "destination": "/index.html" }
   ],
   "headers": [
     {

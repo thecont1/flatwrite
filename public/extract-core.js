@@ -256,15 +256,59 @@ export function parseFrontmatter(markdown) {
 }
 
 /**
+ * First ATX H1 outside code. Callers normally pass the post-frontmatter body,
+ * but a leading frontmatter block and fenced code are skipped defensively so
+ * a '#'-looking line inside ``` fences cannot become the document title.
+ */
+function firstAtxH1OutsideCode(markdown) {
+  const src = String(markdown || '');
+  const lines = src.split('\n');
+  let start = 0;
+  if (/^---[ \t]*\r?$/.test((lines[0] || '').replace(/\r$/, ''))) {
+    for (let i = 1; i < lines.length; i++) {
+      if (/^---[ \t]*\r?$/.test(lines[i].replace(/\r$/, ''))) {
+        start = i + 1;
+        break;
+      }
+    }
+  }
+  let fence = null;
+  for (let i = start; i < lines.length; i++) {
+    const line = lines[i].replace(/\r$/, '');
+    const fenceM = line.match(/^[ \t]{0,3}(`{3,}|~{3,})/);
+    if (fence) {
+      if (fenceM) {
+        const run = fenceM[1];
+        const rest = line.slice(fenceM[0].length);
+        if (run[0] === fence.ch && run.length >= fence.len && /^[ \t]*$/.test(rest)) {
+          fence = null;
+        }
+      }
+      continue;
+    }
+    if (fenceM) {
+      const run = fenceM[1];
+      const info = line.slice(fenceM[0].length);
+      if (run[0] === '~' || info.indexOf('`') === -1) {
+        fence = { ch: run[0], len: run.length };
+        continue;
+      }
+    }
+    const h1 = line.match(/^ {0,3}#\s+(.+?)\s*$/);
+    if (h1 && h1[1]) return h1[1];
+  }
+  return '';
+}
+
+/**
  * Best-effort title extraction: frontmatter title, first H1, source hostname,
  * then the source URL itself.
  */
 export function extractTitle(markdown, frontmatter, sourceUrl) {
   if (frontmatter && frontmatter.title) return frontmatter.title;
 
-  const bodyForH1 = typeof markdown === 'string' ? markdown : '';
-  const h1 = bodyForH1.match(/^\s*#\s+(.+?)\s*$/m);
-  if (h1 && h1[1]) return h1[1].trim();
+  const h1 = firstAtxH1OutsideCode(markdown);
+  if (h1) return h1;
 
   try {
     return new URL(sourceUrl).hostname;

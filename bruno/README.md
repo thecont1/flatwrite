@@ -2,7 +2,7 @@
 
 Two Bruno v4 collections cover FlatWrite's HTTP API and its WebMCP contracts.
 
-- `flatwrite-api`: the seven operations in `openapi.yaml`
+- `flatwrite-api`: the eight operations in `openapi.yaml`
 - `flatwrite-webmcp`: four verified HTTP adapters, one documented unsupported HTTP mapping, and nine browser-only stubs
 
 ## Install

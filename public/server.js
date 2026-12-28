@@ -19,6 +19,7 @@ const fs = require("fs");
 const path = require("path");
 const importUrlHandler = require("../api/import-url.js");
 const fetchDocumentHandler = require("../api/fetch-document.js");
+const fetchWebpageHandler = require("../api/fetch-webpage.js");
 
 const PORT = process.env.PORT || 3000;
 
@@ -77,6 +78,38 @@ function isValidShareKey(key) {
 }
 
 const SHARE_FIXTURES_DIR = path.resolve(__dirname, "test", "fixtures", "shares");
+const PUBLIC_DIR = __dirname;
+
+function sendJson(res, status, obj) {
+  res.writeHead(status, { "Content-Type": "application/json" });
+  res.end(JSON.stringify(obj));
+}
+
+function safePublicPath(urlPath) {
+  let decoded;
+  try {
+    decoded = decodeURIComponent(urlPath);
+  } catch {
+    return null;
+  }
+  const rel = decoded === "/" ? "index.html" : decoded.replace(/^\/+/, "");
+  const filePath = path.resolve(PUBLIC_DIR, rel);
+  if (filePath !== PUBLIC_DIR && !filePath.startsWith(PUBLIC_DIR + path.sep)) return null;
+  return filePath;
+}
+
+function sendIndexHtml(res, headOnly = false) {
+  const indexPath = path.join(PUBLIC_DIR, "index.html");
+  res.writeHead(200, {
+    "Content-Type": "text/html",
+    "Cache-Control": CACHE_HEADERS[".html"] || "no-cache",
+  });
+  if (headOnly) {
+    res.end();
+    return;
+  }
+  fs.createReadStream(indexPath).pipe(res);
+}
 
 const server = http.createServer(async (req, res) => {
   if (req.url === "/health") {
@@ -92,6 +125,10 @@ const server = http.createServer(async (req, res) => {
   }
   if (pathOnly === "/api/import-url") {
     await importUrlHandler(req, res);
+    return;
+  }
+  if (pathOnly === "/api/fetch-webpage") {
+    await fetchWebpageHandler(req, res);
     return;
   }
 
@@ -141,23 +178,42 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  let url = req.url.split("?")[0];
-  let filePath = path.join(__dirname, url === "/" ? "index.html" : url);
-  const ext = path.extname(filePath);
-  const contentType = MIME_TYPES[ext] || "application/octet-stream";
+  /* Unknown API paths must stay JSON failures, never the SPA. */
+  if (pathOnly === "/api" || pathOnly.startsWith("/api/")) {
+    sendJson(res, 404, { error: "not_found" });
+    return;
+  }
 
-  fs.readFile(filePath, (err, data) => {
-    if (err) {
-      res.writeHead(404);
-      res.end("Not found");
-      return;
-    }
+  if (req.method !== "GET" && req.method !== "HEAD") {
+    res.writeHead(404, { "Content-Type": "text/plain" });
+    res.end("Not found");
+    return;
+  }
+
+  const filePath = safePublicPath(pathOnly);
+  if (filePath && fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
+    const ext = path.extname(filePath);
+    const contentType = MIME_TYPES[ext] || "application/octet-stream";
     res.writeHead(200, {
       "Content-Type": contentType,
       "Cache-Control": CACHE_HEADERS[ext] || "no-cache",
     });
-    res.end(data);
-  });
+    if (req.method === "HEAD") {
+      res.end();
+      return;
+    }
+    fs.createReadStream(filePath).pipe(res);
+    return;
+  }
+
+  /* SPA fallback for deep links such as /example.com/article. */
+  if (fs.existsSync(path.join(PUBLIC_DIR, "index.html"))) {
+    sendIndexHtml(res, req.method === "HEAD");
+    return;
+  }
+
+  res.writeHead(404, { "Content-Type": "text/plain" });
+  res.end("Not found");
 });
 
 server.listen(PORT, () => {

@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Lazy Media Fixture</title></head>
+<body>
+<main>
+<article>
+<h1>Lazy media fixture</h1>
+<p>This article has enough prose for extraction while exercising media normalization.</p>
+<figure>
+  <picture>
+    <source srcset="/media/photo-800.webp 800w, /media/photo-1200.webp 1200w" sizes="100vw">
+    <img data-src="/media/photo-fallback.jpg" data-original="/media/photo-original.png"
+         src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" alt="Lazy photo" width="800" height="450">
+  </picture>
+  <figcaption>A lazy-loaded figure caption.</figcaption>
+</figure>
+<img src="//cdn.fixture.example/protocol-relative.png" alt="Protocol relative image">
+<img src="/images/root-relative.png" alt="Root relative image">
+<img data-src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==" alt="Data URI placeholder">
+<p>More prose follows the media block so the article remains coherent.</p>
+</article>
+</main>
+</body>
+</html>

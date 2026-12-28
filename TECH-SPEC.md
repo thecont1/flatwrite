@@ -8,7 +8,7 @@ FlatWrite has no always-on VM or container. The editor is a static browser appli
 
 | Plane | Responsibility | Implementation |
 |---|---|---|
-| Client | Editor, interactive conversion, OCR, tables, typography, pagination | Vanilla JS SPA, AnyDoc/pdf-inspector WASM, Tesseract.js, Paged.js, Vivliostyle |
+| Client | Editor, interactive conversion, OCR, webpage import, tables, typography, pagination | Vanilla JS SPA, AnyDoc/pdf-inspector WASM, Tesseract.js, vendored Readability + Turndown, Paged.js, Vivliostyle |
 | Edge APIs | Render, extract, assist, MCP, token minting, metered PDF delivery | Independent Cloudflare Workers on `*.flatwrite.md` (legacy) and `flatwrite.creds.im/v1/*` (creds.im surface) |
 | Apex host | Static app and `/api/*` adapters | Vercel production deployment plus a Cloudflare Workers mirror |
 | Share backend | Paste storage for share links | External Dustebin service configured by `DUSTEBIN_BASE_URL` |
@@ -117,18 +117,59 @@ Validation errors use the flat shape `{"error", "code"}`; conversion errors use 
 
 `POST /api/import-url` is permanently retired and returns `410 ENDPOINT_RETIRED` because fetching and server-side conversion are no longer conflated.
 
-Its replacement, `POST /api/fetch-document`, performs server-side fetch only:
+Two byte-fetch endpoints replace it. Both are SSRF-hardened, unauthenticated, rate-limited (20 requests/minute/IP), and return raw bytes as `application/octet-stream` with `Cache-Control: no-store`; neither stores fetched content or forwards upstream error bodies.
+
+### `POST /api/fetch-document` — remote documents
 
 - accepts `http`/`https` URLs;
 - blocks localhost, private, loopback, link-local, CGNAT, multicast, benchmarking, protocol-assignment, and IPv4-transition address ranges;
 - validates DNS resolution and revalidates every redirect hop, with a maximum of five redirects;
-- enforces a 25 MiB streaming cap, 60 second timeout, and 20 requests/minute/IP limit;
-- returns raw bytes as `application/octet-stream` with FlatWrite filename/source headers and `Cache-Control: no-store`;
-- never forwards upstream error bodies.
-
-A DNS time-of-check/time-of-use gap remains because neither portability layer exposes connection-level IP pinning. Mitigations are deny-by-default resolution, redirect revalidation, bounded responses, and the recommendation that strict deployments add platform-level egress filtering.
+- enforces a 25 MiB streaming cap, 60 second timeout;
+- returns raw bytes with FlatWrite filename/source headers;
+- rejects HTML and unsupported extensions (`415`).
 
 After fetching, the browser constructs a `File` and runs the same local conversion path as drag-and-drop. Direct markdown/text URLs are fetched from the browser when CORS permits; document imports depend on `/api/fetch-document` being deployed.
+
+### `POST /api/fetch-webpage` — webpages and articles
+
+- accepts `http`/`https` URLs with no embedded credentials and a 4096-character limit;
+- additionally rejects URLs that resolve to FlatWrite itself (`SELF_TARGET`), so the importer cannot recurse into the app;
+- enforces the same SSRF/redirect/DNS rules as fetch-document but with webpage-sized limits: **4 MiB** cap and **20 second** upstream timeout;
+- accepts `text/html`, `application/xhtml+xml`, `text/markdown`, and `text/plain`-ish responses; other content types fail `415 UNSUPPORTED_CONTENT`;
+- classifies each response as `html` or `markdown` (via declared Content-Type plus a bounded body sniff) and reports it in `X-Flatwrite-Webpage-Kind` alongside `X-Flatwrite-Source-Url`, `X-Flatwrite-Source-Content-Type`, `X-Flatwrite-Upstream-Status`, and `X-Flatwrite-Redirect-Count`;
+- can be disabled wholesale with `WEBPAGE_IMPORT_ENABLED=0` (every request returns `503 DISABLED`).
+
+### Browser-local webpage conversion
+
+`public/webpage-import.js` converts the fetched bytes entirely in the browser:
+
+```text
+POST /api/fetch-webpage → ArrayBuffer
+  → TextDecoder (charset from Content-Type/meta)
+  → DOMParser (inert document; subresources never load)
+  → vendored Readability (article extraction)
+  → vendored Turndown + GFM plugin (Markdown)
+  → ensureMarkdownH1 + relative-URL rewrite + math normalization
+```
+
+Key properties:
+
+- The parsed document is inert — `DOMParser` output never executes scripts or fetches subresources, and conversion never attaches it to the live DOM.
+- `<base href>` is injected with the final source URL when the page lacks one, so Readability's relative-URI fixups resolve against the article's origin rather than the FlatWrite page URL.
+- Thin extraction, CAPTCHA/challenge pages, and JS-only shells are detected client-side and produce typed errors instead of empty documents.
+- Markdown responses bypass conversion entirely.
+- Vendored assets: `readability-0.6.0` (Mozilla Readability), `turndown-7.2.5`, `turndown-plugin-gfm-1.0.2`.
+
+### Deep links and the Load modal
+
+Two user entry points share the same fetch→convert→insert path:
+
+- **Deep link:** `flatwrite.md/<host>/<path>?<query>` (and the `/https:/…` compatibility repair) is parsed at boot by `public/url-routing.js` *before* `?s=` share handling, because embedded targets may carry their own query parameters. A persistent status toast shows progress with a Cancel button; success replaces the editor content ephemerally (no autosave until the user edits), failure opens the Load modal prefilled with the target and the error.
+- **Load modal:** the URL field accepts documents and webpages. Webpage-looking URLs route to `/api/fetch-webpage`; document-looking URLs keep the `/api/fetch-document` + local-conversion path, with one automatic retry through the webpage endpoint when the document endpoint reports the target is actually HTML.
+
+Both paths preserve FlatWrite `url` provenance (used for share hydration and GitHub blob→raw rewriting), run the dirty-confirm before replacing content, and invalidate in-flight imports when the user edits the editor.
+
+A DNS time-of-check/time-of-use gap remains because neither portability layer exposes connection-level IP pinning. Mitigations are deny-by-default resolution, redirect revalidation, bounded responses, and the recommendation that strict deployments add platform-level egress filtering.
 
 ## 6. Render, share, assist, and MCP
 
@@ -154,7 +195,8 @@ HMAC comparison is constant-time. Trusted origins include the apex, single-label
 Other security properties:
 
 - Interactive local conversion is structurally private: bytes never leave the browser for conversion.
-- `/api/fetch-document` is a byte proxy only and does not store fetched documents.
+- `/api/fetch-document` and `/api/fetch-webpage` are byte proxies only and do not store fetched content. Webpage import still exposes the *target URL* to FlatWrite's fetch path — the feature copy restricts it to publicly accessible pages and warns against token-bearing URLs.
+- `/api/fetch-webpage` rejects self-targets and embedded credentials, and webpage conversion runs on inert `DOMParser` documents, so imported markup cannot execute script or load subresources during extraction.
 - Browser preview iframes are sandboxed; rendered HTML is sanitized before injection.
 - Vendored copies of `marked` and `dompurify` avoid third-party runtime script execution in the apex origin.
 - `/api/render` expects an `INTERNAL_RENDER_KEY` HMAC signature when called through the render Worker.
@@ -192,7 +234,9 @@ Browser conversion maps the same codes into user-facing UI. Audio and blank-imag
 | `anydoc-0.2.4/` | 6.40 MiB | 2.79 MiB |
 | `pdf-inspector-1.26.1/` | 5.75 MiB | 2.45 MiB |
 | `tesseract-7.0.0/` | 14.14 MiB | 7.04 MiB |
-| all vendored assets | 26.37 MiB | 12.30 MiB |
+| `readability-0.6.0/` | 88 KiB | 25 KiB |
+| `turndown-7.2.5/` + `turndown-plugin-gfm-1.0.2/` | 32 KiB | 10 KiB |
+| all vendored assets | ~26.5 MiB | ~12.4 MiB |
 
 Versioned directory names are the cache-busting mechanism: upgrades change paths rather than mutating existing assets. `scripts/vendor-extract-assets.mjs` regenerates the WASM/OCR payload from pinned `node_modules` versions. Application cache-busting is manual and test-enforced through query versions in `public/index.html`.
 
@@ -210,8 +254,8 @@ Browser-side conversion has no equivalent request CPU ceiling; a reference PPTX 
 
 ## 11. Testing infrastructure
 
-- **Unit/golden tests:** `bun test ./test/*.test.js` currently passes **482 tests across 18 files**. Coverage includes the 30-file golden conversion corpus, error shapes, retired-secret absence, auth, rendering, math, import, share, and cache-version pins.
-- **End-to-end:** Playwright covers pagination visual baselines, security, URL import, and network traces proving interactive local conversion does not call a conversion backend.
+- **Unit/golden tests:** `bun test ./test/*.test.js` passes **875+ tests across 34 files**. Coverage includes the golden conversion corpus, URL-routing/webpage-import units, error shapes, retired-secret absence, auth, rendering, math, import, share, and cache-version pins.
+- **End-to-end:** Playwright covers pagination visual baselines, security, URL/document/webpage import (21 webpage-import scenarios), and network traces proving interactive local conversion does not call a conversion backend.
 - **HTTP collections:** Bruno collections are available through `bruno:run:api` and `bruno:run:webmcp`.
 - **Production smoke:** migration behavior was verified with scripted drops against the live site and raw curl probes of error contracts.
 
@@ -223,18 +267,22 @@ public/                     static SPA, conversion pipeline, vendored runtime as
   extract-core.js           shared engine-injected conversion logic
   extract-worker.js         Web Worker host for WASM conversion
   local-extract.js          browser facade and Tesseract orchestration
-  vendor/                   committed WASM/OCR/marked/DOMPurify assets
+  vendor/                   committed WASM/OCR/marked/DOMPurify/Readability/Turndown assets
   webmcp*.js                in-browser MCP tools
+  url-routing.js            markdown URL scanner/rewriter + embedded-target parser
+  webpage-import.js         browser-local HTML→Markdown conversion (lazy-loaded)
 worker/index.js             Cloudflare mirror: assets binding + /api routing shim
 api/                        canonical serverless handlers shared by Vercel/Worker shim
   fetch-document.js         SSRF-hardened remote document fetcher
+  fetch-webpage.js          SSRF-hardened webpage fetcher (HTML/Markdown bytes)
   import-url.js             retired endpoint; returns 410
   render.js                 canonical render handler
   share.js, s.js            Dustebin share creation/resolution
+core/                       shared render, typography, math, auth, URL-fetch, and utility logic
+  public-url-fetch.js       shared SSRF-safe public-URL fetch core
 workers/                    independent render/extract/assist/MCP/deliver Workers
   creds-billing.js          shared BillingRPC client (identify/quote/authorize/commit/release)
 mcp/                        stdio MCP server and MCP manual
-core/                       shared render, typography, math, auth, and utility logic
 scripts/                    vendoring, measurement, fixtures, and e2e helpers
 test/                       unit/golden tests, fixtures, and Playwright e2e
 bruno/                      HTTP API collections

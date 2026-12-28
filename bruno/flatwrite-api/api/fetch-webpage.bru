@@ -1,0 +1,44 @@
+meta {
+  name: Fetch webpage for local Markdown conversion (POST /api/fetch-webpage)
+  type: http
+  seq: 11
+  tags: [extract, api]
+}
+
+post {
+  url: {{webBaseUrl}}/api/fetch-webpage
+  body: json
+  auth: none
+}
+
+headers {
+  Content-Type: application/json
+}
+
+body:json {
+  {
+    "url": "https://example.com/articles/a-very-long-read"
+  }
+}
+
+tests {
+  test("returns webpage bytes or a structured error", function() {
+    expect([200, 400, 404, 405, 413, 415, 429, 502, 503, 504]).to.include(res.getStatus());
+    if (res.getStatus() === 200) {
+      expect(res.getHeader('x-flatwrite-webpage-kind')).to.be.oneOf(['html', 'markdown']);
+      expect(res.getHeader('x-flatwrite-source-url')).to.be.a('string');
+    } else {
+      const body = res.getBody();
+      expect(body).to.have.property('ok').that.equals(false);
+      expect(body).to.have.property('code').that.is.a('string');
+    }
+  });
+}
+
+docs {
+  Unauthenticated, rate-limited (20/min/IP). Fetches a public webpage URL
+  server-side with SSRF guards and returns raw HTML/Markdown bytes for
+  browser-local Readability + Turndown conversion — the server never
+  converts. Served on flatwrite.md, not the creds.im API host. Can be
+  disabled with WEBPAGE_IMPORT_ENABLED=0 (503 DISABLED).
+}

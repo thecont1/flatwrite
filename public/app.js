@@ -17,6 +17,25 @@
 (function () {
   "use strict";
 
+  /* Embedded webpage deep links (flatwrite.md/<target-url>) are parsed before
+     any app-mode decision so a target query can never be mistaken for a
+     FlatWrite `?s=` share key or `?appsurface=` experiment flag. The parser
+     lives in url-routing.js, which is deferred immediately before this file. */
+  var embeddedWebpageTarget = null;
+  if (typeof window !== "undefined" && window.FlatwriteUrlRouting &&
+      typeof window.FlatwriteUrlRouting.parseEmbeddedWebpageTarget === "function") {
+    try {
+      embeddedWebpageTarget = window.FlatwriteUrlRouting.parseEmbeddedWebpageTarget({
+        pathname: window.location.pathname,
+        search: window.location.search,
+        hash: window.location.hash,
+      });
+    } catch (_) {
+      embeddedWebpageTarget = null;
+    }
+  }
+  var embeddedWebpageImport = null;
+
   /* ==========================================================================
      IndexedDB persistence
      Database: flatwrite | Stores: activeDocument, preferences
@@ -98,6 +117,7 @@
                     footer: showFooter, math: mathMode },
       typography: { family: comfortFont, sizeStep: sizeStep, weightStep: weightStep, lineStep: lineStep },
       layout:     { contentWidth: contentWidth, zoomStep: zoomStep },
+      markdownUrl: currentMarkdownUrl || "",
       updated:    new Date().toISOString()
     };
     idbPut("activeDocument", "current", record).catch(function (err) {
@@ -287,7 +307,10 @@
     /* URL inside frontmatter (`url: ...`) is also a knob — mirror the
        global setMarkdownUrl side-effect the inline branch did. */
     if (typeof (v = fm.url) === "string" && (v = v.trim())) {
-      setMarkdownUrl(v);
+      /* Frontmatter `url:` is already canonical provenance (share envelopes
+         and restored records). Never re-apply GitHub blob→raw rewriting here
+         or webpage source URLs would be corrupted on the receiving client. */
+      setMarkdownUrl(v, { rewriteGitHub: false });
     }
     /* Once every knob is hydrated, push the new values into the form so
        the user immediately sees what the frontmatter asked for. Critically,
@@ -650,8 +673,12 @@
      the author, who opts in with ?appsurface=1 (persisted to localStorage
      so the experiment survives navigations; ?appsurface=0 revokes). While
      disabled, every App-only control (framework selector, components panel,
-     component modal) remains display:none via the .surface-doc CSS rule. */
-  var APP_SURFACE_EXPERIMENT = (function () {
+     component modal) remains display:none via the .surface-doc CSS rule.
+     The flag is resolved in init() only after the embedded-webpage decision:
+     a target URL's own `appsurface` parameter must never mutate this state. */
+  var APP_SURFACE_EXPERIMENT = false;
+
+  function resolveAppSurfaceExperiment() {
     try {
       var flag = new URLSearchParams(window.location.search).get("appsurface");
       if (flag === "1" || flag === "true") {
@@ -666,7 +693,7 @@
     } catch (_) {
       return false;
     }
-  })();
+  }
 
   var surfaceMode = "doc";  /* "doc" | "app" */
   var currentDocEngine = "none";
@@ -1038,18 +1065,16 @@
   var githubBaseUrl = "";
   var currentMarkdownUrl = "";
 
-  function setMarkdownUrl(url) {
+  function setMarkdownUrl(url, opts) {
+    opts = opts || {};
     currentMarkdownUrl = url || "";
-    if (!currentMarkdownUrl) {
-      githubBaseUrl = "";
-      return;
-    }
-    var m = currentMarkdownUrl.match(/^https?:\/\/github\.com\/([^\/]+)\/([^\/]+)\/blob\/([^\/]+)\/(.+)$/);
-    if (m) {
-      var raw = "https://raw.githubusercontent.com/" + m[1] + "/" + m[2] + "/" + m[3] + "/" + m[4];
-      githubBaseUrl = raw.replace(/\/[^/]*$/, '/');
-      currentMarkdownUrl = raw;
-      return;
+    githubBaseUrl = "";
+    if (!currentMarkdownUrl) return;
+    if (opts.rewriteGitHub !== false) {
+      var m = currentMarkdownUrl.match(/^https?:\/\/github\.com\/([^\/]+)\/([^\/]+)\/blob\/([^\/]+)\/(.+)$/);
+      if (m) {
+        currentMarkdownUrl = "https://raw.githubusercontent.com/" + m[1] + "/" + m[2] + "/" + m[3] + "/" + m[4];
+      }
     }
     if (/^https?:\/\//.test(currentMarkdownUrl)) {
       try {
@@ -1057,14 +1082,17 @@
       } catch (e) {
         githubBaseUrl = "";
       }
-    } else {
-      githubBaseUrl = "";
     }
   }
 
-  function rewriteGitHubUrl(url) {
-    setMarkdownUrl(url);
-    return currentMarkdownUrl || url;
+  /* Pure GitHub blob→raw rewrite for fetch probing. Unlike the old
+     rewriteGitHubUrl helper this must not touch provenance: the URL is only
+     known to be fetchable as raw Markdown after the probe/import succeeds. */
+  function rewriteGitHubFetchUrl(url) {
+    var value = String(url || "");
+    var m = value.match(/^https?:\/\/github\.com\/([^\/]+)\/([^\/]+)\/blob\/([^\/]+)\/(.+)$/);
+    if (!m) return value;
+    return "https://raw.githubusercontent.com/" + m[1] + "/" + m[2] + "/" + m[3] + "/" + m[4];
   }
 
   /**
@@ -1162,6 +1190,29 @@
     return "direct";
   }
 
+  function ensureMarkdownH1(markdown, title) {
+    if (window.FlatwriteUrlRouting && typeof window.FlatwriteUrlRouting.ensureMarkdownH1 === "function") {
+      return window.FlatwriteUrlRouting.ensureMarkdownH1(markdown, title);
+    }
+    return markdown;
+  }
+
+  function isWebpageContentType(contentType) {
+    var mime = String(contentType || "").split(";", 1)[0].trim().toLowerCase();
+    return mime === "text/html" || mime === "application/xhtml+xml" || mime === "application/html";
+  }
+
+  function isWebpageLikeUrl(url) {
+    try {
+      var parsed = new URL(String(url || ""));
+      var path = parsed.pathname || "";
+      try { path = decodeURIComponent(path); } catch (_) { /* keep raw path */ }
+      return /\.(?:x?html?)$/i.test(path);
+    } catch (_) {
+      return false;
+    }
+  }
+
   function isEditorDirty() {
     return editor.value !== initialEditorContent;
   }
@@ -1191,8 +1242,7 @@
         if (!ok || !isCurrentImport(thisGen)) return;
       }
       setEditorContent(reader.result);
-      currentMarkdownUrl = "";
-      githubBaseUrl = "";
+      setMarkdownUrl("");
       // Re-render the preview if we're not in Edit mode — without
       // this, dropping a .md in View or Read mode leaves a blank
       // preview pane (the textarea is hidden, so the new content
@@ -1231,8 +1281,7 @@
         if (!ok || !isCurrentImport(thisGen)) return;
       }
       setEditorContent(markdown);
-      currentMarkdownUrl = "";
-      githubBaseUrl = "";
+      setMarkdownUrl("");
       mathPromptDismissed = false;
       var opened = openTableWorkshopIfNeeded(markdown, { fileType: "csv" });
       if (!opened) {
@@ -1303,6 +1352,202 @@
     return "conversion failed";
   }
 
+  /* ==========================================================================
+     Webpage import — /api/fetch-webpage + browser-local conversion
+     ========================================================================== */
+
+  var WEBPAGE_IMPORT_MODULE_URL = "./webpage-import.js?v=4";
+  var WEBPAGE_IMPORT_MAX_BYTES = 2 * 1024 * 1024 + 16 * 1024;
+
+  function webpageAbortError() {
+    var err = new Error("Import cancelled");
+    err.name = "AbortError";
+    err.code = "ABORTED";
+    return err;
+  }
+
+  function throwIfWebpageAborted(signal) {
+    if (signal && signal.aborted) throw webpageAbortError();
+  }
+
+  function webpageImportErrorMessage(err) {
+    var code = err && err.code;
+    if (code === "ABORTED") return "Import cancelled.";
+    if (code === "PRIVATE_TARGET") return "FlatWrite cannot import local or private network URLs.";
+    if (code === "UNSUPPORTED_CONTENT") {
+      return "This URL is not a webpage or Markdown/plain-text page. For PDF, Office, or media files, use the document import flow.";
+    }
+    if (code === "TIMEOUT" || code === "UPSTREAM_ERROR" || code === "NETWORK_ERROR") {
+      return "The page could not be fetched. Check the URL or try again later.";
+    }
+    if (code === "SELF_TARGET") {
+      return "FlatWrite pages can't be imported as webpages. Open the page directly instead.";
+    }
+    if (code === "INVALID_URL" || code === "INVALID_REQUEST") {
+      return "This URL cannot be imported.";
+    }
+    if (code === "TOO_LARGE" || code === "OUTPUT_TOO_LARGE") {
+      return "The fetched page or converted Markdown exceeds FlatWrite's current import size limit.";
+    }
+    if (code === "TABLE_TOO_LARGE") {
+      return "A table in this page is too large to import cleanly.";
+    }
+    if (code === "RATE_LIMITED") {
+      var wait = err && err.retryAfter ? " Try again in " + err.retryAfter + "s." : " Try again shortly.";
+      return "Too many imports right now." + wait;
+    }
+    if (code === "DISABLED") return "Webpage import is temporarily unavailable.";
+    if (code === "CHALLENGE_PAGE") {
+      return "The site returned a verification or bot-check page instead of article content.";
+    }
+    if (code === "THIN_CONTENT") {
+      return "FlatWrite could not identify the main article content on this page.";
+    }
+    if (code === "EMPTY_EXTRACTION" || code === "MALFORMED_CONTENT" || code === "CONVERSION_FAILED") {
+      return "The page could not be converted cleanly. Try copying the content manually or try again later.";
+    }
+    return (err && (err.friendlyMessage || err.message)) || "Could not import this page. Check the URL and try again.";
+  }
+
+  async function fetchWebpageConversion(url, opts) {
+    opts = opts || {};
+    var onStage = typeof opts.onStage === "function" ? opts.onStage : function () {};
+    var signal = opts.signal || null;
+    onStage("Fetching webpage…");
+
+    /* Start the lazy vendor-script load concurrently with the network fetch;
+       conversion itself still waits for both. The extra catch branches only
+       mark the promises handled — awaiting the originals still rejects. */
+    var modulePromise = import(WEBPAGE_IMPORT_MODULE_URL);
+    var assetsPromise = modulePromise.then(function (mod) {
+      return mod.loadWebpageConverterAssets();
+    });
+    modulePromise.catch(function () {});
+    assetsPromise.catch(function () {});
+
+    var init = {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ url: url }),
+    };
+    if (signal) init.signal = signal;
+
+    var res;
+    try {
+      res = await fetch("/api/fetch-webpage", init);
+    } catch (err) {
+      if (err && (err.name === "AbortError" || (signal && signal.aborted))) throw webpageAbortError();
+      var network = new Error("Could not reach the webpage import service.");
+      network.code = "NETWORK_ERROR";
+      network.originalError = err;
+      throw network;
+    }
+
+    if (!res.ok) {
+      var data = null;
+      try { data = await res.json(); } catch (_) { data = null; }
+      var err = new Error((data && data.error) || "Could not import this page.");
+      err.code = data && data.code;
+      err.status = res.status;
+      err.retryAfter = data && data.retryAfter;
+      err.friendlyMessage = webpageImportErrorMessage(err);
+      throw err;
+    }
+
+    var finalUrl = res.headers.get("X-Flatwrite-Source-Url") || url;
+    var sourceContentType = res.headers.get("X-Flatwrite-Source-Content-Type") || "";
+    var kind = res.headers.get("X-Flatwrite-Webpage-Kind") || "";
+    onStage("Extracting article…");
+    var buffer = await res.arrayBuffer();
+    throwIfWebpageAborted(signal);
+
+    var mod = await modulePromise;
+    var libs = await assetsPromise;
+    throwIfWebpageAborted(signal);
+    onStage("Loading Markdown…");
+    var conversion = await mod.convertWebpageBytes({
+      bytes: buffer,
+      contentType: sourceContentType,
+      finalUrl: finalUrl,
+      kind: kind || undefined,
+      libs: libs,
+    });
+    throwIfWebpageAborted(signal);
+    return {
+      conversion: conversion,
+      finalUrl: finalUrl,
+      sourceContentType: sourceContentType,
+      kind: kind,
+    };
+  }
+
+  async function resolveWebpageTitle(result) {
+    var conversion = result.conversion || {};
+    var sourceUrl = result.finalUrl || "";
+    var title = "";
+    if (conversion.extraction && conversion.extraction.mode === "markdown-passthrough") {
+      try {
+        var core = await import("./extract-core.js");
+        var parsed = core.parseFrontmatter(conversion.markdown);
+        title = core.extractTitle(parsed.body, parsed.frontmatter, sourceUrl) || "";
+      } catch (titleErr) {
+        console.warn("[fetch-webpage] title extraction unavailable", titleErr);
+      }
+    }
+    if (!title && conversion.metadata) title = conversion.metadata.title || "";
+    if (!title) {
+      try { title = new URL(sourceUrl).hostname; } catch (_) { title = "Imported webpage"; }
+    }
+    return title;
+  }
+
+  function composeWebpageMarkdown(result, title) {
+    var markdown = String((result.conversion && result.conversion.markdown) || "");
+    markdown = rewriteMarkdownUrls(markdown, result.finalUrl);
+    markdown = ensureMarkdownH1(markdown, title);
+    var bytes = new TextEncoder().encode(markdown).length;
+    if (bytes > WEBPAGE_IMPORT_MAX_BYTES) {
+      var err = new Error("The converted Markdown exceeds FlatWrite's import size limit.");
+      err.code = "OUTPUT_TOO_LARGE";
+      throw err;
+    }
+    return markdown;
+  }
+
+  function setEphemeralEditorContent(text) {
+    editor.value = text;
+    initialEditorContent = text;
+    suppressAutosave = true;
+    clearTimeout(autosaveTimer);
+    try { editor.setSelectionRange(0, 0); } catch (_) { /* selection is best-effort */ }
+    lastScrollRatio = 0;
+    updateCharCount();
+    updateEditorScrollIndicator();
+  }
+
+  async function applyWebpageConversion(result, opts) {
+    opts = opts || {};
+    var stillCurrent = typeof opts.isCurrent === "function" ? opts.isCurrent : null;
+    var title = await resolveWebpageTitle(result);
+    if (stillCurrent && !stillCurrent()) return null;
+    var markdown = composeWebpageMarkdown(result, title);
+    if (stillCurrent && !stillCurrent()) return null;
+    if (typeof opts.beforeApply === "function") opts.beforeApply();
+    if (stillCurrent && !stillCurrent()) return null;
+    if (opts.ephemeral) {
+      setEphemeralEditorContent(markdown);
+    } else {
+      setEditorContent(markdown);
+    }
+    /* Webpage provenance is the fetched page URL, never a GitHub blob→raw
+       rewrite: an HTML page is not the Markdown file that helper targets. */
+    setMarkdownUrl(result.finalUrl, { rewriteGitHub: false });
+    mathPromptDismissed = false;
+    maybePromptMathMode(markdown);
+    if (mode !== "edit") renderPreview();
+    return { title: title, markdown: markdown };
+  }
+
   /**
    * Convert a dropped file locally and load the returned markdown into the
    * editor. Conversion happens in this browser; no file bytes leave the
@@ -1349,8 +1594,7 @@
       }
       if (!isCurrentImport(thisGen)) return;
       setEditorContent(result.markdown);
-      currentMarkdownUrl = "";
-      githubBaseUrl = "";
+      setMarkdownUrl("");
       mathPromptDismissed = false;
       maybePromptMathMode(result.markdown);
       var openedWorkshop = openTableWorkshopIfNeeded(result.markdown, result.metadata);
@@ -1875,9 +2119,14 @@
     marked.use({ html: true, gfm: true, breaks: true, async: false });
     document.querySelector(".app-shell").classList.add("mode-" + mode);
 
-    /* Mode B: shared link load (?s=<key>) */
-    var params = new URLSearchParams(window.location.search);
-    var shareKey = params.get("s");
+    /* Embedded webpage deep links (flatwrite.md/<target-url>) take precedence
+       over both `?s=` share keys and IndexedDB restore: the target URL's own
+       query string is FlatWrite's query string, so it must never be parsed
+       as app parameters. */
+    var shareKey = null;
+    if (!embeddedWebpageTarget) {
+      shareKey = new URLSearchParams(window.location.search).get("s");
+    }
 
     function finishInit() {
       initialEditorContent = editor.value;
@@ -1897,7 +2146,17 @@
       if (mode !== "edit") setMode(mode);
     }
 
-    if (shareKey) {
+    /* The App-surface experiment flag resolves only after the embedded
+       decision: in import mode the target URL's own `appsurface` parameter
+       must not be read from or persisted to this browser. */
+    APP_SURFACE_EXPERIMENT = embeddedWebpageTarget ? false : resolveAppSurfaceExperiment();
+
+    if (embeddedWebpageTarget) {
+      /* Import mode — blank ephemeral editor, no IDB restore, no ?s= lookup. */
+      suppressAutosave = true;
+      finishInit();
+      startEmbeddedWebpageImport(embeddedWebpageTarget);
+    } else if (shareKey) {
       /* Mode B — fetch shared document, suppress autosave until user edits */
       suppressAutosave = true;
       finishInit();
@@ -1975,6 +2234,167 @@
         console.error("[loadSharedDocument] failed:", e && e.stack || e);
         showError("Could not load shared document. Please try again.");
       });
+  }
+
+  /* ==========================================================================
+     Embedded webpage deep link — flatwrite.md/<target-url>
+     ==========================================================================
+     Runs with share-style ephemeral semantics: the editor starts blank,
+     autosave stays suppressed until the user edits, and the deep link is
+     rewritten to "/" on success, explicit cancel, or deliberate abandonment
+     (any real editor input). Failure keeps the deep link in the address bar
+     and opens the Load modal prefilled with the reconstructed target URL.
+     ========================================================================== */
+
+  function embeddedWebpageLinkActive() {
+    var job = embeddedWebpageImport;
+    return !!(embeddedWebpageTarget && job &&
+      (job.state === "pending" || job.state === "failed"));
+  }
+
+  function abandonEmbeddedWebpageImport() {
+    var job = embeddedWebpageImport;
+    if (job) {
+      job.state = "abandoned";
+      if (job.status) job.status.dismiss();
+      if (job.controller) {
+        try { job.controller.abort(); } catch (_) { /* already settled */ }
+      }
+      beginImport();
+    }
+    embeddedWebpageImport = null;
+    try { history.replaceState(null, "", "/"); } catch (_) { /* best-effort */ }
+  }
+
+  function supersedeEmbeddedWebpageImport() {
+    var job = embeddedWebpageImport;
+    if (!job) return;
+    job.settled = true;
+    job.state = "superseded";
+    embeddedWebpageImport = null;
+    if (job.status) job.status.dismiss();
+    if (job.controller) {
+      try { job.controller.abort(); } catch (_) { /* already settled */ }
+    }
+    try { history.replaceState(null, "", "/"); } catch (_) { /* best-effort */ }
+  }
+
+  function cancelEmbeddedWebpageImport(job) {
+    if (!job || job.settled) return;
+    job.settled = true;
+    job.state = "cancelled";
+    embeddedWebpageImport = null;
+    if (job.status) job.status.dismiss();
+    if (job.controller) {
+      try { job.controller.abort(); } catch (_) { /* already settled */ }
+    }
+    beginImport();
+    try { history.replaceState(null, "", "/"); } catch (_) { /* best-effort */ }
+  }
+
+  async function finishEmbeddedWebpageImport(job, result) {
+    if (!job || job.settled || embeddedWebpageImport !== job ||
+        job.state !== "pending") return;
+    if (job.generation !== currentImportGeneration) {
+      job.settled = true;
+      job.state = "superseded";
+      embeddedWebpageImport = null;
+      if (job.status) job.status.dismiss();
+      return;
+    }
+    var jobOwnsImport = function () {
+      return !job.settled && embeddedWebpageImport === job &&
+        job.state === "pending" && job.generation === currentImportGeneration;
+    };
+    var applied = await applyWebpageConversion(result, {
+      ephemeral: true,
+      isCurrent: jobOwnsImport,
+    });
+    if (!applied) {
+      if (!job.settled && embeddedWebpageImport === job) {
+        job.settled = true;
+        job.state = "superseded";
+        embeddedWebpageImport = null;
+        if (job.status) job.status.dismiss();
+      }
+      return;
+    }
+    if (job.settled || embeddedWebpageImport !== job || job.state !== "pending") return;
+    if (job.generation !== currentImportGeneration) {
+      job.settled = true;
+      job.state = "superseded";
+      embeddedWebpageImport = null;
+      if (job.status) job.status.dismiss();
+      return;
+    }
+    job.settled = true;
+    job.state = "done";
+    embeddedWebpageImport = null;
+    if (job.status) job.status.dismiss();
+    try { history.replaceState(null, "", "/"); } catch (_) { /* best-effort */ }
+    showToast("Imported \u201c" + (applied.title || job.targetUrl) + "\u201d");
+  }
+
+  function failEmbeddedWebpageImport(job, err) {
+    if (!job || job.settled || embeddedWebpageImport !== job || job.state !== "pending") return;
+    /* A newer import (manual load, drop, share) superseded this one — its
+       failure must not steal focus back with a retry modal. */
+    if (job.generation !== currentImportGeneration) {
+      job.settled = true;
+      job.state = "superseded";
+      embeddedWebpageImport = null;
+      if (job.status) job.status.dismiss();
+      return;
+    }
+    if (err && err.code === "ABORTED") {
+      /* Reached only when the abort did not come from our own Cancel button
+         (which settles the job first); treat it the same way. */
+      job.settled = true;
+      job.state = "cancelled";
+      embeddedWebpageImport = null;
+      if (job.status) job.status.dismiss();
+      try { history.replaceState(null, "", "/"); } catch (_) { /* best-effort */ }
+      return;
+    }
+    /* Keep the job in "failed" state: the deep link stays in the address bar
+       and the first real editor input still counts as abandonment. */
+    job.state = "failed";
+    if (job.status) job.status.dismiss();
+    loadFromUrlModal({
+      url: job.targetUrl,
+      status: webpageImportErrorMessage(err),
+      error: true,
+      ephemeral: true,
+      selectUrl: true,
+    });
+  }
+
+  function startEmbeddedWebpageImport(targetUrl) {
+    var controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    var job = {
+      targetUrl: targetUrl,
+      generation: beginImport(),
+      controller: controller,
+      state: "pending",
+      settled: false,
+      status: null,
+    };
+    embeddedWebpageImport = job;
+    job.status = showPersistentToast("Importing " + targetUrl + "…", {
+      onCancel: function () { cancelEmbeddedWebpageImport(job); },
+    });
+    fetchWebpageConversion(targetUrl, {
+      signal: controller ? controller.signal : null,
+      onStage: function (stage) {
+        if (embeddedWebpageImport === job && job.state === "pending" && job.status) {
+          job.status.update(stage);
+        }
+      },
+    }).then(function (result) {
+      return finishEmbeddedWebpageImport(job, result);
+    }).catch(function (err) {
+      failEmbeddedWebpageImport(job, err);
+    });
   }
 
   function showError(message) {
@@ -2508,6 +2928,12 @@
         legacy.marginsTB = dl.margins;
       }
       applyFrontmatter(legacy);
+      /* Active-document provenance is stored separately from share
+         frontmatter. Restore it verbatim (no GitHub blob→raw rewrite) so
+         webpage imports keep their real source URL while githubBaseUrl is
+         still recomputed for relative-resource resolution. Older records
+         without the field simply clear provenance. */
+      setMarkdownUrl(typeof record.markdownUrl === "string" ? record.markdownUrl : "", { rewriteGitHub: false });
       /* IDB restore is a document load — prompt once if math looks present. */
       mathPromptDismissed = false;
       maybePromptMathMode(editor && editor.value);
@@ -2915,8 +3341,12 @@
       appTitle.title = "Reset to blank document";
       appTitle.addEventListener("click", function () {
         if (!confirm("This will clear your current document and reset all settings. Continue?")) return;
+        /* A pending or failed deep-link import must not resurrect content
+           after the user deliberately resets to a blank document. */
+        if (embeddedWebpageLinkActive()) abandonEmbeddedWebpageImport();
         editor.value = "";
         initialEditorContent = "";
+        setMarkdownUrl("");
         currentDocEngine = "none";
         setDocEngine(currentDocEngine);
         pageSize = "A4";
@@ -3225,6 +3655,10 @@
     if (sbUrl)  sbUrl.addEventListener("click", shareDocument);
 
     editor.addEventListener("input", function () {
+      /* Any real edit while a deep link is still live (pending fetch or
+         failed-and-retrying) is deliberate abandonment: invalidate the
+         import, rewrite the address bar to "/", and resume autosave. */
+      if (embeddedWebpageLinkActive()) abandonEmbeddedWebpageImport();
       suppressAutosave = false;
       scheduleAutosave();
       updateCharCount();
@@ -5635,7 +6069,8 @@
      Load from URL modal
      ========================================================================== */
 
-  function loadFromUrlModal() {
+  function loadFromUrlModal(options) {
+    options = options || {};
     var overlay  = document.getElementById("load-modal-overlay");
     var urlInput = document.getElementById("load-url-input");
     var status   = document.getElementById("load-url-status");
@@ -5645,16 +6080,118 @@
     if (!overlay || !urlInput) return;
 
     var returnFocusTo = document.activeElement;
-    urlInput.value = "";
-    status.textContent = "";
-    status.className = "load-url-status";
+    /* Each open gets a fresh epoch; close() bumps it so async work started by
+       this invocation cannot insert after the user dismisses the dialog. */
+    var modalEpoch = 0;
+    var activeWebpageAbort = null;
+    var activeProbeAbort = null;
+    var probeGeneration = 0;
+    urlInput.value = options.url || "";
+    status.textContent = options.status || "";
+    status.className = options.error ? "load-url-status error" : "load-url-status";
     overlay.classList.remove("hidden");
     urlInput.focus();
+    if (options.selectUrl) {
+      try { urlInput.select(); } catch (_) { /* selection is best-effort */ }
+    }
+
+    function importStillCurrent(epoch, gen) {
+      return epoch === modalEpoch && isCurrentImport(gen);
+    }
+
+    function abortActiveProbe() {
+      if (!activeProbeAbort) return;
+      try { activeProbeAbort.abort(); } catch (_) { /* already settled */ }
+      activeProbeAbort = null;
+    }
 
     function close() {
+      modalEpoch++;
+      abortActiveProbe();
+      if (activeWebpageAbort) {
+        try { activeWebpageAbort.abort(); } catch (_) { /* already settled */ }
+        activeWebpageAbort = null;
+      }
       overlay.classList.add("hidden");
       if (returnFocusTo && typeof returnFocusTo.focus === "function") {
         returnFocusTo.focus();
+      }
+    }
+
+    function addImportRetry(url, run) {
+      var retry = document.createElement("button");
+      retry.type = "button";
+      retry.className = "btn btn-mode load-url-try-browser";
+      retry.textContent = "Retry";
+      retry.addEventListener("click", function () {
+        status.textContent = "";
+        status.className = "load-url-status";
+        run();
+      });
+      status.appendChild(document.createTextNode(" "));
+      status.appendChild(retry);
+    }
+
+    /**
+     * True webpage import: POST /api/fetch-webpage returns bounded public-web
+     * bytes, then public/webpage-import.js converts HTML/Markdown locally.
+     * `context.ephemeral` is set only by deep-link failure recovery so a
+     * successful retry keeps share-style autosave suppression.
+     */
+    async function doImportWebpage(url, context) {
+      context = context || {};
+      var epoch = modalEpoch;
+      status.textContent = "Fetching webpage…";
+      status.className = "load-url-status loading";
+      btnFetch.disabled = true;
+      var thisGen = beginImport();
+      var controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+      activeWebpageAbort = controller;
+
+      try {
+        var result = await fetchWebpageConversion(url, {
+          signal: controller ? controller.signal : null,
+          onStage: function (stage) {
+            if (importStillCurrent(epoch, thisGen)) status.textContent = stage;
+          },
+        });
+        if (!importStillCurrent(epoch, thisGen)) return;
+        if (!context.ephemeral && isEditorDirty()) {
+          var okReplace = confirm("Replace current content with imported page?");
+          if (!okReplace) {
+            status.textContent = "";
+            status.className = "load-url-status";
+            return;
+          }
+        }
+        if (!importStillCurrent(epoch, thisGen)) return;
+        var modalOwnsImport = function () { return importStillCurrent(epoch, thisGen); };
+        var applied = await applyWebpageConversion(result, {
+          ephemeral: !!context.ephemeral,
+          isCurrent: modalOwnsImport,
+          beforeApply: supersedeEmbeddedWebpageImport,
+        });
+        if (!applied || !importStillCurrent(epoch, thisGen)) return;
+        if (context.ephemeral) {
+          embeddedWebpageImport = null;
+          history.replaceState(null, "", "/");
+        }
+        close();
+        showToast("Imported \u201c" + (applied.title || result.finalUrl) + "\u201d");
+      } catch (err) {
+        if (!importStillCurrent(epoch, thisGen)) return;
+        if (err && err.code === "ABORTED") {
+          status.textContent = "";
+          status.className = "load-url-status";
+          return;
+        }
+        status.textContent = webpageImportErrorMessage(err);
+        status.className = "load-url-status error";
+        addImportRetry(url, function () { doImportWebpage(url, context); });
+        console.error("[fetch-webpage]", err && err.originalError ? err.originalError : err);
+      } finally {
+        if (activeWebpageAbort === controller) activeWebpageAbort = null;
+        btnFetch.disabled = false;
       }
     }
 
@@ -5668,24 +6205,11 @@
      *
      * Only document files supported by extract-core (PDF, DOCX, PPTX, XLSX,
      * images, audio, etc.) can be imported; HTML pages are rejected by the
-     * server. The browser/auto method distinction is retained only for the
-     * legacy retry UX — neither value is sent to the server.
+     * server with HTML_PAGE, which retries once through the webpage lane.
      */
-    function addBrowserRetry(url) {
-      // Both paths through doImportWebpage are the same server-fetch +
-      // browser-convert flow; the control is a plain retry, not a distinct
-      // browser-rendering mode.
-      var retry = document.createElement("button");
-      retry.type = "button";
-      retry.className = "btn btn-mode load-url-try-browser";
-      retry.textContent = "Retry";
-      retry.addEventListener("click", function () { doImportWebpage(url, "auto"); });
-      status.appendChild(document.createTextNode(" "));
-      status.appendChild(retry);
-    }
-
-    async function doImportWebpage(url, method) {
-      method = "auto";
+    async function doImportRemoteDocument(url, context) {
+      context = context || {};
+      var epoch = modalEpoch;
       status.textContent = "Fetching document…";
       status.className = "load-url-status loading";
       btnFetch.disabled = true;
@@ -5703,6 +6227,7 @@
           var serverMessage = (data && data.error) || "Could not import this page.";
           var serverError = new Error(serverMessage);
           serverError.friendlyMessage = serverMessage;
+          serverError.code = data && data.code;
           throw serverError;
         }
 
@@ -5719,7 +6244,7 @@
         var blob = await res.blob();
         var file = new File([blob], filename, {});
 
-        if (!isCurrentImport(thisGen)) return;
+        if (!importStillCurrent(epoch, thisGen)) return;
         status.textContent = "Converting document…";
 
         var conversion;
@@ -5756,17 +6281,19 @@
           console.warn("[fetch-document] title extraction unavailable", titleErr);
         }
 
-        if (!isCurrentImport(thisGen)) return;
+        if (!importStillCurrent(epoch, thisGen)) return;
         if (isEditorDirty()) {
           var okReplace = confirm("Replace current content with imported page?");
-          if (!okReplace) return;
+          if (!okReplace) {
+            status.textContent = "";
+            status.className = "load-url-status";
+            return;
+          }
         }
-        if (!isCurrentImport(thisGen)) return;
+        if (!importStillCurrent(epoch, thisGen)) return;
         close();
         var importedMarkdown = rewriteMarkdownUrls(markdown, sourceUrl);
-        if (window.FlatwriteUrlRouting) {
-          importedMarkdown = window.FlatwriteUrlRouting.ensureMarkdownH1(importedMarkdown, title);
-        }
+        importedMarkdown = ensureMarkdownH1(importedMarkdown, title);
         setEditorContent(importedMarkdown);
         // Root-relative and relative image/link paths can appear in
         // imported documents (e.g. "/library/originals/photo.jpg").
@@ -5780,10 +6307,14 @@
         if (mode !== "edit") renderPreview();
         showToast("Imported \u201c" + (title || sourceUrl) + "\u201d");
       } catch (err) {
-        if (!isCurrentImport(thisGen)) return;
+        if (!importStillCurrent(epoch, thisGen)) return;
+        if (err && err.code === "HTML_PAGE" && context.allowWebpageRetry !== false) {
+          await doImportWebpage(url, context);
+          return;
+        }
         status.textContent = (err && err.friendlyMessage) || "Could not import this page. Check the URL and try again.";
         status.className = "load-url-status error";
-        if (method === "auto") addBrowserRetry(url);
+        addImportRetry(url, function () { doImportRemoteDocument(url, context); });
         console.error("[fetch-document]", err && err.originalError ? err.originalError : err);
       } finally {
         btnFetch.disabled = false;
@@ -5797,11 +6328,32 @@
       // Capture the import generation when the request starts. If the user
       // kicks off a newer import while this probe is in flight, the stale
       // fallback must not supersede it.
+      abortActiveProbe();
       var fetchGen = currentImportGeneration;
+      var probeEpoch = modalEpoch;
+      var probeId = ++probeGeneration;
+      var probeStillCurrent = function () {
+        return probeEpoch === modalEpoch && probeId === probeGeneration && isCurrentImport(fetchGen);
+      };
+      /* Ephemeral (deep-link retry) semantics apply only while the prefilled
+         target URL is unchanged; editing it turns this into a normal import. */
+      var context = {
+        ephemeral: !!(options.ephemeral &&
+          urlInput.value.trim() === String(options.url || "").trim()),
+      };
 
       status.textContent = "Loading…";
       status.className = "load-url-status loading";
       btnFetch.disabled = true;
+
+      // Explicit HTML document URLs go straight to the webpage lane; there is
+      // no useful direct-browser probe for a page we already know is HTML.
+      // Deep-link retries (context.ephemeral) are webpage targets by
+      // definition, so they skip the probe as well.
+      if (context.ephemeral || isWebpageLikeUrl(url)) {
+        doImportWebpage(url, context);
+        return;
+      }
 
       // Derive a filename from the URL so we can route through the
       // same dispatcher as drops / disk picks. Falls back to "remote"
@@ -5809,25 +6361,55 @@
       var filename = deriveFilenameFromUrl(url);
 
       var initialRoute = decideUrlRoute(url, "");
-      if (initialRoute === "import") {
-        doImportWebpage(url);
+      if (initialRoute === "webpage") {
+        doImportWebpage(url, context);
+        return;
+      }
+      if (initialRoute === "document") {
+        doImportRemoteDocument(url, context);
         return;
       }
 
       // Fetch once so extensionless URLs can be routed by response
       // Content-Type. Known raw/file URLs still remain on the direct path.
-      fetch(rewriteGitHubUrl(url))
+      var probeController = typeof AbortController !== "undefined" ? new AbortController() : null;
+      activeProbeAbort = probeController;
+      fetch(rewriteGitHubFetchUrl(url), probeController ? { signal: probeController.signal } : undefined)
         .then(function (res) {
+          if (!probeStillCurrent()) {
+            if (res.body && typeof res.body.cancel === "function") {
+              res.body.cancel().catch(function () {});
+            }
+            return null;
+          }
           if (!res.ok) throw new Error("HTTP " + res.status);
-          var route = decideUrlRoute(url, res.headers.get("Content-Type") || "");
-          if (route === "import") {
-            doImportWebpage(url);
+          var contentType = res.headers.get("Content-Type") || "";
+          if (isWebpageContentType(contentType)) {
+            /* The probe only needed the Content-Type. Cancel the unused body
+               before the server fetch starts so large HTML pages are not
+               downloaded twice. */
+            if (res.body && typeof res.body.cancel === "function") {
+              res.body.cancel().catch(function () {});
+            }
+            doImportWebpage(url, context);
+            return null;
+          }
+          var route = decideUrlRoute(url, contentType);
+          if (route === "webpage") {
+            if (res.body && typeof res.body.cancel === "function") {
+              res.body.cancel().catch(function () {});
+            }
+            doImportWebpage(url, context);
+            return null;
+          }
+          if (route === "document") {
+            doImportRemoteDocument(url, context);
             return null;
           }
           return res.blob();
         })
         .then(function (blob) {
-          if (!blob) return;
+          if (!blob || !probeStillCurrent()) return;
           btnFetch.disabled = false;
           close();
           // Wrap the Blob in a File so the dispatcher's filename
@@ -5854,13 +6436,14 @@
           // fails (most commonly CORS): the server can still fetch the bytes,
           // while conversion remains browser-local. Plain markdown/text stays
           // direct-only because /api/fetch-document intentionally allows only
-          // extract-core conversion types.
-          if (!isCurrentImport(fetchGen)) return;
+          // extract-core conversion types; HTML pages discovered this way are
+          // retried once through /api/fetch-webpage by doImportRemoteDocument.
+          if (!probeStillCurrent()) return;
           var fallbackRoute = window.FlatwriteExtractDrop
             ? window.FlatwriteExtractDrop.routeDroppedFile(filename)
             : routeDroppedFileInline(filename);
           if (initialRoute === "probe" || fallbackRoute === "extract" || fallbackRoute === "csv") {
-            doImportWebpage(url);
+            doImportRemoteDocument(url, context);
             return;
           }
           btnFetch.disabled = false;
@@ -5869,6 +6452,9 @@
             + (detail ? " (" + detail + ")" : "");
           status.className = "load-url-status error";
           console.error("[load-url]", err);
+        })
+        .finally(function () {
+          if (activeProbeAbort === probeController) activeProbeAbort = null;
         });
     }
 
@@ -5974,6 +6560,55 @@
     }, 2500);
   }
 
+  /* Persistent variant for long-running work (deep-link webpage import).
+     Unlike showToast it never auto-dismisses, keeps its changing text in a
+     live region, and exposes Cancel as a real button. dismiss() is idempotent
+     so completion/failure/cancellation can each call it safely. */
+  function showPersistentToast(message, opts) {
+    opts = opts || {};
+    var toast = document.createElement("div");
+    toast.className = "fw-toast fw-toast-persistent fw-toast-visible";
+
+    var text = document.createElement("span");
+    text.className = "fw-toast-text";
+    text.setAttribute("role", "status");
+    text.setAttribute("aria-live", "polite");
+    text.setAttribute("aria-atomic", "true");
+    text.textContent = message || "";
+
+    var cancel = document.createElement("button");
+    cancel.type = "button";
+    cancel.className = "fw-toast-cancel";
+    cancel.textContent = opts.cancelLabel || "Cancel";
+
+    toast.appendChild(text);
+    toast.appendChild(cancel);
+    getToastStack().appendChild(toast);
+    toast.offsetHeight;
+
+    var dismissed = false;
+    function dismiss() {
+      if (dismissed) return;
+      dismissed = true;
+      toast.classList.remove("fw-toast-visible");
+      setTimeout(function () { if (toast.parentNode) toast.remove(); }, 300);
+    }
+    function update(nextMessage) {
+      if (dismissed) return;
+      text.textContent = nextMessage || "";
+    }
+    cancel.addEventListener("click", function () {
+      dismiss();
+      if (typeof opts.onCancel === "function") opts.onCancel();
+    });
+
+    return {
+      element: toast,
+      update: update,
+      dismiss: dismiss,
+    };
+  }
+
   /* ==========================================================================
      WebMCP editor bridge — exposes editor state and actions to
      webmcp.js via window.__flatwrite so browser-side MCP tools
@@ -6024,6 +6659,11 @@
     if (opts.isShare) {
       var parsed = parseShareYaml(content);
       documentContent = parsed.body;
+      /* applyFrontmatter restores `url:` provenance verbatim (no GitHub
+         blob→raw rewrite); only clear provenance when the envelope carries
+         no url of its own, otherwise the clear would undo the hydration. */
+      var shareHasUrl = !!(parsed.frontmatter &&
+        typeof parsed.frontmatter.url === "string" && parsed.frontmatter.url.trim());
       if (parsed.frontmatter) {
         /* Share path uses the same hydration helper as loadSharedDocument
            so a typo or unknown key silently keeps the prior state instead
@@ -6032,7 +6672,7 @@
         applyFrontmatter(parsed.frontmatter);
         setDocEngine(currentDocEngine);
       }
-      setMarkdownUrl("");
+      if (!shareHasUrl) setMarkdownUrl("");
     } else {
       setMarkdownUrl(sourceUrl);
     }
@@ -6076,6 +6716,7 @@
     createDocument: function (markdown, title) {
       editor.value = markdown || "";
       initialEditorContent = markdown || "";
+      setMarkdownUrl("");
       fwDocumentId = "";
       fwEnsureDocumentId();
       editor.dispatchEvent(new Event("input"));

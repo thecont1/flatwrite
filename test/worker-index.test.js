@@ -27,6 +27,7 @@
 
 import { describe, test, expect, beforeEach, afterEach, mock } from "bun:test";
 import { fileURLToPath } from "node:url";
+import { readFileSync } from "node:fs";
 import path from "node:path";
 const dns = require("dns");
 
@@ -364,6 +365,55 @@ describe("worker/index.js — /api/fetch-document (canonical handler via shim)",
     const { default: worker } = await loadWorker();
     const resp = await worker.fetch(wreq("GET", "/api/fetch-document"), {}, {});
     expect(resp.status).toBe(405);
+  });
+});
+
+describe("worker/index.js — /api/fetch-webpage (canonical handler via shim)", () => {
+  test("valid HTML URL → 200 with webpage admission headers", async () => {
+    globalThis.fetch = mock(async (url) => {
+      if (String(url) === "https://example.com/article") {
+        return new Response("<!doctype html><html><body><article><h1>Hi</h1><p>Body</p></article></body></html>", {
+          status: 200,
+          headers: { "Content-Type": "text/html; charset=utf-8" },
+        });
+      }
+      return new Response("nope", { status: 404 });
+    });
+    const { default: worker } = await loadWorker();
+    const resp = await worker.fetch(
+      wreq("POST", "/api/fetch-webpage", {
+        body: { url: "https://example.com/article" },
+        headers: { "content-type": "application/json", "cf-connecting-ip": "203.0.113.201" },
+      }),
+      {},
+      {},
+    );
+    expect(resp.status).toBe(200);
+    expect(resp.headers.get("Content-Type")).toBe("application/octet-stream");
+    expect(resp.headers.get("X-Flatwrite-Webpage-Kind")).toBe("html");
+    expect(resp.headers.get("X-Flatwrite-Source-Url")).toBe("https://example.com/article");
+    expect(resp.headers.get("Cache-Control")).toBe("no-store");
+  });
+
+  test("GET → 405 METHOD_NOT_ALLOWED", async () => {
+    const { default: worker } = await loadWorker();
+    const resp = await worker.fetch(wreq("GET", "/api/fetch-webpage"), {}, {});
+    expect(resp.status).toBe(405);
+    expect((await resp.json()).code).toBe("METHOD_NOT_ALLOWED");
+  });
+
+  test("exact /api path returns API JSON 404, not the SPA", async () => {
+    const { default: worker } = await loadWorker();
+    const resp = await worker.fetch(wreq("GET", "/api"), { ASSETS: makeAssetsBinding() }, {});
+    expect(resp.status).toBe(404);
+    expect(resp.headers.get("Content-Type")).toContain("application/json");
+    expect(await resp.json()).toEqual({ error: "not_found" });
+  });
+
+
+  test("wrangler routes exact /api through the Worker before static assets", () => {
+    const wrangler = readFileSync(path.resolve(__dirname, "..", "wrangler.jsonc"), "utf8");
+    expect(wrangler).toMatch(/run_worker_first"\s*:\s*\[\s*"\/api"\s*,\s*"\/api\/\*"/);
   });
 });
 

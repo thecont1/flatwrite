@@ -2121,6 +2121,43 @@ body {
   transform: translateY(0);
 }
 
+/* Persistent variant (deep-link webpage import): stays until dismissed,
+   re-enables pointer events for its Cancel button, and lays the status text
+   and button out in a row. */
+.fw-toast-persistent {
+  pointer-events: auto;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  max-width: min(90vw, 420px);
+}
+
+.fw-toast-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.fw-toast-cancel {
+  flex: none;
+  padding: 3px 10px;
+  font-family: var(--font-body);
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--accent);
+  background: transparent;
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
+  border-radius: 999px;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.fw-toast-cancel:hover,
+.fw-toast-cancel:focus-visible {
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  color: var(--accent);
+  outline: none;
+}
+
 /* ==========================================================================
    Reduced motion — respect prefers-reduced-motion: reduce.
    Collapse transitions/animations so vestibular-sensitive users don't get

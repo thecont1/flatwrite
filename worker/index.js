@@ -39,8 +39,8 @@
 // nodejs_compat for compatibility dates >= 2025-04-01, so the handlers'
 // process.env.INTERNAL_RENDER_KEY / TRUST_PROXY reads work unchanged.
 //
-// Static assets: assets.run_worker_first is limited to /api/* in
-// wrangler.jsonc, so every non-API request is served directly by the
+// Static assets: assets.run_worker_first is limited to exact /api and
+// /api/* in wrangler.jsonc, so every non-API request is served directly by the
 // assets layer (including _redirects/_headers processing) without invoking
 // this Worker at all. env.ASSETS.fetch() here is only the fallback for
 // requests that somehow reach the Worker on a non-API path.
@@ -56,6 +56,7 @@ import handleAgentRender from '../api/agent-render.js';
 import handleAgentAssist from '../api/agent-assist.js';
 import handleImportUrl from '../api/import-url.js';
 import handleFetchDocument from '../api/fetch-document.js';
+import handleFetchWebpage from '../api/fetch-webpage.js';
 import { setAssetReader } from '../core/inline-assets.js';
 import { setFontFileExists } from '../core/font-loader.js';
 
@@ -234,6 +235,7 @@ function makeRequestShim(request, maxBodyBytes) {
   return {
     method: request.method,
     url: url.pathname + url.search,
+    host: url.host,
     headers,
     socket: { remoteAddress: ip },
     // Positive proof this request transited the Cloudflare edge: only
@@ -343,8 +345,8 @@ async function handleFetchShared(request) {
 }
 
 /* ── Fetch handler ────────────────────────────────────────────────────────
- * run_worker_first is scoped to /api/*, so this handler only sees API
- * requests in production; env.ASSETS.fetch() covers the rest defensively.
+ * run_worker_first is scoped to exact /api and /api/*, so this handler only
+ * sees API requests in production; env.ASSETS.fetch() covers the rest defensively.
  */
 export default {
   async fetch(request, env, ctx) {
@@ -356,7 +358,8 @@ export default {
        _headers). Only reached in production via direct ASSETS binding use
        or misconfiguration; a plain pass-through keeps behaviour identical
        to the asset-first routing. */
-    if (!pathname.startsWith('/api/')) {
+    const isApiPath = pathname === '/api' || pathname.startsWith('/api/');
+    if (!isApiPath) {
       if (env && env.ASSETS) {
         return env.ASSETS.fetch(request);
       }
@@ -400,6 +403,13 @@ export default {
       await handleFetchDocument(makeRequestShim(request, 8 * 1024), res);
       return toWorkerResponse(state);
     }
+    if (pathname === '/api/fetch-webpage') {
+      // Same all-methods contract as fetch-document; the 8 KiB shim cap
+      // matches the Node handler's request-body limit.
+      const { res, state } = makeResponseShim();
+      await handleFetchWebpage(makeRequestShim(request, 8 * 1024), res);
+      return toWorkerResponse(state);
+    }
     if (pathname === '/api/import-url') {
       if (request.method === 'POST') {
         const { res, state } = makeResponseShim();
@@ -409,10 +419,8 @@ export default {
       return Response.json({ error: 'POST only' }, { status: 405 });
     }
 
-    /* Unknown /api/* path. _redirects has a `/* → /index.html 200` proxy
-       rule, but redirects never apply to Worker-served responses, so
-       match the previous Vercel behaviour for unknown API paths: 404 JSON
-       (api/*.js 404'd on Vercel; index.js had no /api/* catch-all). */
+    /* Unknown exact /api or /api/* path: match the other serving surfaces
+       with API-style 404 JSON rather than the SPA fallback. */
     return Response.json({ error: 'not_found' }, { status: 404 });
   },
 };

@@ -5,10 +5,10 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>flatwrite.md — pretty damn good markdown</title>
   <meta name="description" content="A minimalist markdown editor with live preview, paged document layout, and one-click export to HTML, PDF, or shareable URL." />
-  <link rel="icon" href="assets/favicon.svg" type="image/svg+xml" />
-  <link rel="icon" href="assets/favicon-32.png" sizes="32x32" type="image/png" />
-  <link rel="icon" href="assets/favicon-16.png" sizes="16x16" type="image/png" />
-  <link rel="apple-touch-icon" href="assets/apple-touch-icon.png" />
+  <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml" />
+  <link rel="icon" href="/assets/favicon-32.png" sizes="32x32" type="image/png" />
+  <link rel="icon" href="/assets/favicon-16.png" sizes="16x16" type="image/png" />
+  <link rel="apple-touch-icon" href="/assets/apple-touch-icon.png" />
 
   <!-- ===== Open Graph (Facebook, LinkedIn, WhatsApp, Discord, Telegram, Reddit) ===== -->
   <meta property="og:type" content="website" />
@@ -32,14 +32,14 @@
   <meta property="og:image:type" content="image/png" />
 
   <!-- Self-hosted fonts (single source of truth: core/font-inventory.js via scripts/build-fonts-css.mjs) -->
-  <link rel="stylesheet" href="fonts.css?v=3" />
+  <link rel="stylesheet" href="/fonts.css?v=3" />
 
   <!-- Google Fonts preconnect (used by preview iframe / exports and lazy-loaded dropdown) -->
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
 
   <!-- Base app styles -->
-  <link rel="stylesheet" href="styles.css?v=130" />
+  <link rel="stylesheet" href="/styles.css?v=131" />
 
   <!-- WebMCP tool discovery — declarative manifest pointers so agents
        can enumerate this site's tools without executing webmcp.js. -->
@@ -58,15 +58,15 @@
        third-party CDN script execution in this origin is a supply-chain
        surface, and a CDN hiccup must not silently disable sanitization. -->
   <script src="/vendor/marked-14.1.4/marked.min.js" defer></script>
-  <script src="/vendor/dompurify-3.2.4/purify.min.js" defer></script>
-  <script src="math-render.js?v=5" defer></script>
-  <script type="module" src="webmcp.js?v=11"></script>
-  <script src="extract-drop.js?v=2" defer></script>
-  <script src="structured-print.js?v=2" defer></script>
-  <script src="table-model.js?v=3" defer></script>
-  <script src="url-routing.js?v=1" defer></script>
-  <script src="local-extract.js?v=1" defer></script>
-  <script src="app.js?v=145" defer></script>
+  <script src="/vendor/dompurify-3.5.0/purify.min.js" defer></script>
+  <script src="/math-render.js?v=5" defer></script>
+  <script type="module" src="/webmcp.js?v=11"></script>
+  <script src="/extract-drop.js?v=2" defer></script>
+  <script src="/structured-print.js?v=2" defer></script>
+  <script src="/table-model.js?v=3" defer></script>
+  <script src="/url-routing.js?v=3" defer></script>
+  <script src="/local-extract.js?v=1" defer></script>
+  <script src="/app.js?v=151" defer></script>
 
 </head>
 <body>
@@ -127,8 +127,8 @@
           <label class="sidebar-section-label">Engine</label>
           <div class="engine-toggle" id="engine-toggle" role="group" aria-label="Document engine">
             <button class="engine-btn active" data-engine="none" type="button" title="No pagination. WYSIWYG preview for quick edits. PDF export disabled." aria-label="Plain CSS" aria-pressed="true">Plain</button>
-            <button class="engine-btn" data-engine="pagedjs" type="button" title="Fast pagination. Best for text-heavy documents. Basic table support (may break mid-row). Running headers unreliable across page breaks. ~70KB." aria-label="Paged.js" aria-pressed="false"><img src="assets/pagedjs-logo.svg" alt="" class="engine-logo" /></button>
-            <button class="engine-btn" data-engine="vivliostyle" type="button" title="Professional publishing. Full CSS Table support, reliable running headers via string-set/string(), accurate page counters. Best for books and complex layouts. ~1.2MB." aria-label="Vivliostyle" aria-pressed="false"><img src="assets/vivliostyle-logo.svg" alt="" class="engine-logo" /></button>
+            <button class="engine-btn" data-engine="pagedjs" type="button" title="Fast pagination. Best for text-heavy documents. Basic table support (may break mid-row). Running headers unreliable across page breaks. ~70KB." aria-label="Paged.js" aria-pressed="false"><img src="/assets/pagedjs-logo.svg" alt="" class="engine-logo" /></button>
+            <button class="engine-btn" data-engine="vivliostyle" type="button" title="Professional publishing. Full CSS Table support, reliable running headers via string-set/string(), accurate page counters. Best for books and complex layouts. ~1.2MB." aria-label="Vivliostyle" aria-pressed="false"><img src="/assets/vivliostyle-logo.svg" alt="" class="engine-logo" /></button>
             <span class="engine-slider" id="engine-slider"></span>
           </div>
           <div class="doc-controls" id="doc-controls">
@@ -271,7 +271,7 @@
                     <button class="md-btn hl-btn" aria-label="Highlight" aria-haspopup="true" aria-expanded="false" type="button" data-tooltip=""><svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 11-6 6v3h9l3-3" /><path d="m22 12-4.6 4.6a2 2 0 0 1-2.8 0l-5.2-5.2a2 2 0 0 1 0-2.8L14 4" /></svg></button>
                     <div class="hl-menu" id="hl-menu" role="menu" aria-label="Highlight colours">
                       <div class="hl-header">
-                        <img src="assets/STABILO-Logo_RGB_72dpi.webp" alt="STABILO" class="hl-logo" width="96" height="auto" />
+                        <img src="/assets/STABILO-Logo_RGB_72dpi.webp" alt="STABILO" class="hl-logo" width="96" height="auto" />
                         <span class="hl-title">Highlighter</span>
                       </div>
                       <button class="hl-swatch" type="button" role="menuitem" data-hl-colour="mint" data-hl-name="Hint of Mint" title="Hint of Mint" aria-label="Hint of Mint" data-tooltip=""><span class="hl-swatch-dot" style="background:#A7E8C8"></span>Hint of Mint</button>
@@ -434,7 +434,8 @@
   </div>
 
   <!-- Load from URL modal (supports any file the extract endpoint
-       accepts: PDF, PPTX, DOCX, XLSX, CSV, JSON, images, audio, etc.) -->
+       accepts: PDF, PPTX, DOCX, XLSX, CSV, JSON, images, audio, etc.,
+       plus public webpages converted to Markdown in the browser) -->
   <div class="load-modal-overlay hidden" id="load-modal-overlay">
     <div class="load-modal" id="load-modal" role="dialog" aria-modal="true" aria-labelledby="load-modal-title">
       <div class="load-modal-header">
@@ -442,9 +443,9 @@
         <button class="load-modal-close" id="load-modal-close" type="button" title="Close" aria-label="Close load dialog">&times;</button>
       </div>
       <div class="load-modal-body" id="load-modal-body">
-          <label for="load-url-input" class="load-modal-label">Document or webpage URL</label>
+          <label for="load-url-input" class="load-modal-label">Document or public webpage URL</label>
           <input type="url" id="load-url-input" class="load-url-input" placeholder="https://example.com/article" autocomplete="off" />
-          <p class="modal-hint">FlatWrite loads document files directly and converts webpages to Markdown automatically.</p>
+          <p class="modal-hint">FlatWrite fetches public webpages through its server and converts them in your browser. Avoid URLs containing private tokens.</p>
           <p class="load-url-status" id="load-url-status" role="status" aria-live="polite"></p>
         </div>
       <div class="load-modal-footer">

@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Math Fixture</title></head>
+<body>
+<main>
+<article>
+<h1>Math fixture</h1>
+<p>Inline TeX: <script type="math/tex">E = mc^2</script> and display TeX:</p>
+<script type="math/tex; mode=display">\int_0^1 x^2 \, dx = \frac{1}{3}</script>
+<p>MathJax markup <span class="math inline">\(a^2 + b^2 = c^2\)</span> and
+<span class="math display">\[\sum_{i=1}^n i = \frac{n(n+1)}{2}\]</span>.</p>
+<div class="math math-display"><span class="mjx-chtml"><math xmlns="http://www.w3.org/1998/Math/MathML" display="block">
+<semantics><mrow><mi>x</mi></mrow><annotation encoding="application/x-tex">x_{display}</annotation></semantics>
+</math></span></div>
+<math><semantics><mrow><mi>y</mi></mrow><annotation encoding="application/x-tex">y_{inline}</annotation></semantics></math>
+<p>Backslashes \alpha \beta must survive ordinary prose, while code stays fenced:</p>
+<pre><code>const fakeTeX = "\\frac{not}{math}";</code></pre>
+<p>Final prose gives the article enough text for extraction.</p>
+</article>
+</main>
+</body>
+</html>

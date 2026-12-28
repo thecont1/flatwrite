@@ -51,6 +51,9 @@ async function main() {
 
   const markedVersion = await packageVersion('marked');
   const dompurifyVersion = await packageVersion('dompurify');
+  const readabilityVersion = await packageVersion('@mozilla/readability');
+  const turndownVersion = await packageVersion('turndown');
+  const turndownPluginGfmVersion = await packageVersion('turndown-plugin-gfm');
 
   await rm(VENDOR_DIR, { recursive: true, force: true });
   await mkdir(VENDOR_DIR, { recursive: true });
@@ -81,6 +84,46 @@ async function main() {
   dompurifyFiles['LICENSE'] = {
     path: publicRelative(path.join(dompurifyDir, 'LICENSE')),
     sizeBytes: dompurifyLicenseSize,
+  };
+
+  // Webpage-import conversion assets are browser scripts, not extraction
+  // assets. They are vendored here so the wipe/regenerate pipeline cannot
+  // leave index.html or webpage-import.js pointing at missing files.
+  const readabilityDir = path.join(VENDOR_DIR, `readability-${readabilityVersion}`);
+  const readabilityFiles = await copyNamed(
+    ['Readability.js', 'LICENSE.md'],
+    path.join(ROOT, 'node_modules', '@mozilla', 'readability'),
+    readabilityDir,
+  );
+
+  const turndownDir = path.join(VENDOR_DIR, `turndown-${turndownVersion}`);
+  const turndownFiles = await copyNamed(
+    ['turndown.js'],
+    path.join(ROOT, 'node_modules', 'turndown', 'dist'),
+    turndownDir,
+  );
+  const turndownLicenseSize = await copyIn(
+    path.join(ROOT, 'node_modules', 'turndown', 'LICENSE'),
+    path.join(turndownDir, 'LICENSE'),
+  );
+  turndownFiles['LICENSE'] = {
+    path: publicRelative(path.join(turndownDir, 'LICENSE')),
+    sizeBytes: turndownLicenseSize,
+  };
+
+  const turndownPluginGfmDir = path.join(VENDOR_DIR, `turndown-plugin-gfm-${turndownPluginGfmVersion}`);
+  const turndownPluginGfmFiles = await copyNamed(
+    ['turndown-plugin-gfm.js'],
+    path.join(ROOT, 'node_modules', 'turndown-plugin-gfm', 'dist'),
+    turndownPluginGfmDir,
+  );
+  const turndownPluginGfmLicenseSize = await copyIn(
+    path.join(ROOT, 'node_modules', 'turndown-plugin-gfm', 'LICENSE'),
+    path.join(turndownPluginGfmDir, 'LICENSE'),
+  );
+  turndownPluginGfmFiles['LICENSE'] = {
+    path: publicRelative(path.join(turndownPluginGfmDir, 'LICENSE')),
+    sizeBytes: turndownPluginGfmLicenseSize,
   };
 
   const anydocDir = path.join(VENDOR_DIR, `anydoc-${anydocVersion}`);
@@ -139,6 +182,12 @@ async function main() {
     'eng.traineddata.gz': { path: publicRelative(engTarget), sizeBytes: engSize },
   };
 
+  const conversionFiles = {
+    ...readabilityFiles,
+    ...turndownFiles,
+    ...turndownPluginGfmFiles,
+  };
+
   const manifest = {
     versions: {
       anydoc: anydocVersion,
@@ -146,6 +195,23 @@ async function main() {
       tesseract: tesseractVersion,
       tesseractCore: tesseractCoreVersion,
       eng: engVersion,
+      readability: readabilityVersion,
+      turndown: turndownVersion,
+      turndownPluginGfm: turndownPluginGfmVersion,
+    },
+    webpageImport: {
+      readability: {
+        dir: publicRelative(readabilityDir),
+        script: readabilityFiles['Readability.js'].path,
+      },
+      turndown: {
+        dir: publicRelative(turndownDir),
+        script: turndownFiles['turndown.js'].path,
+      },
+      turndownPluginGfm: {
+        dir: publicRelative(turndownPluginGfmDir),
+        script: turndownPluginGfmFiles['turndown-plugin-gfm.js'].path,
+      },
     },
     anydoc: {
       dir: publicRelative(anydocDir),
@@ -175,7 +241,7 @@ async function main() {
   );
 
   const editorFiles = { ...markedFiles, ...dompurifyFiles };
-  const allFiles = { ...files, ...editorFiles };
+  const allFiles = { ...files, ...editorFiles, ...conversionFiles };
   const totalBytes = Object.values(allFiles).reduce((sum, file) => sum + file.sizeBytes, 0);
   console.log(`vendored ${Object.keys(allFiles).length} browser assets (${totalBytes} bytes) into ${publicRelative(VENDOR_DIR)}/`);
   for (const [file, value] of Object.entries(allFiles)) {
