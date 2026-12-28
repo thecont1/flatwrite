@@ -39,8 +39,8 @@
 // nodejs_compat for compatibility dates >= 2025-04-01, so the handlers'
 // process.env.INTERNAL_RENDER_KEY / TRUST_PROXY reads work unchanged.
 //
-// Static assets: assets.run_worker_first is limited to /api/* in
-// wrangler.jsonc, so every non-API request is served directly by the
+// Static assets: assets.run_worker_first is limited to exact /api and
+// /api/* in wrangler.jsonc, so every non-API request is served directly by the
 // assets layer (including _redirects/_headers processing) without invoking
 // this Worker at all. env.ASSETS.fetch() here is only the fallback for
 // requests that somehow reach the Worker on a non-API path.
@@ -345,8 +345,8 @@ async function handleFetchShared(request) {
 }
 
 /* ── Fetch handler ────────────────────────────────────────────────────────
- * run_worker_first is scoped to /api/*, so this handler only sees API
- * requests in production; env.ASSETS.fetch() covers the rest defensively.
+ * run_worker_first is scoped to exact /api and /api/*, so this handler only
+ * sees API requests in production; env.ASSETS.fetch() covers the rest defensively.
  */
 export default {
   async fetch(request, env, ctx) {
@@ -419,10 +419,8 @@ export default {
       return Response.json({ error: 'POST only' }, { status: 405 });
     }
 
-    /* Unknown /api/* path. public/_redirects has no SPA catch-all (only
-       the .well-known passthroughs), so match the Vercel behaviour for
-       unknown API paths: 404 JSON — api/*.js 404'd on Vercel and
-       index.js has no /api/* catch-all. */
+    /* Unknown exact /api or /api/* path: match the other serving surfaces
+       with API-style 404 JSON rather than the SPA fallback. */
     return Response.json({ error: 'not_found' }, { status: 404 });
   },
 };

@@ -27,6 +27,7 @@
 
 import { describe, test, expect, beforeEach, afterEach, mock } from "bun:test";
 import { fileURLToPath } from "node:url";
+import { readFileSync } from "node:fs";
 import path from "node:path";
 const dns = require("dns");
 
@@ -407,6 +408,12 @@ describe("worker/index.js — /api/fetch-webpage (canonical handler via shim)", 
     expect(resp.status).toBe(404);
     expect(resp.headers.get("Content-Type")).toContain("application/json");
     expect(await resp.json()).toEqual({ error: "not_found" });
+  });
+
+
+  test("wrangler routes exact /api through the Worker before static assets", () => {
+    const wrangler = readFileSync(path.resolve(__dirname, "..", "wrangler.jsonc"), "utf8");
+    expect(wrangler).toMatch(/run_worker_first"\s*:\s*\[\s*"\/api"\s*,\s*"\/api\/\*"/);
   });
 });
 

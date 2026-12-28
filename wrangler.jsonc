@@ -20,7 +20,7 @@
     // Only API paths invoke the Worker; every other request is served
     // directly by the static assets layer (with _redirects/_headers
     // processing), without a Worker invocation.
-    "run_worker_first": ["/api/*"]
+    "run_worker_first": ["/api", "/api/*"]
   },
   // nodejs_compat (compat date >= 2025-04-01 auto-populates process.env with
   // Worker env vars/secrets) is required by api/render.js, api/fetch-document.js,
